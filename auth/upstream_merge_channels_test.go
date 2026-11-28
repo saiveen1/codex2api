@@ -27,7 +27,8 @@ func TestAPIKeyRowAllowsAccountChannelIsolation(t *testing.T) {
 		{"web rejects native kiro", database.UpstreamChannelChatGPTWeb, kiro, false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			row := &database.APIKeyRow{ID: 42, AllowedGroupIDs: []int64{3}, Limits: database.APIKeyLimits{UpstreamChannel: tt.channel, PlanAllow: []string{"free"}}}
+			// Admit both plan keys so a plan mismatch cannot mask a channel isolation failure.
+			row := &database.APIKeyRow{ID: 42, AllowedGroupIDs: []int64{3}, Limits: database.APIKeyLimits{UpstreamChannel: tt.channel, PlanAllow: []string{"free", "kiro free"}}}
 			if got := APIKeyRowAllowsAccount(row, tt.account); got != tt.want {
 				t.Fatalf("APIKeyRowAllowsAccount = %v, want %v", got, tt.want)
 			}
