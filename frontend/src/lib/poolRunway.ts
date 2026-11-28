@@ -1,4 +1,4 @@
-import { isPremiumUsagePlan, normalizePlanType } from './accountPlans.ts'
+import { isPremiumUsagePlan as isSharedPremiumUsagePlan, normalizePlanType } from './accountPlans.ts'
 
 /**
  * 号池可支撑时间（Pool Runway）与限流压力预测。
@@ -608,6 +608,14 @@ function clamp(value: number, min: number, max: number): number {
 
 function normalizeNumber(value?: number | null): number {
   return typeof value === 'number' && Number.isFinite(value) ? value : 0
+}
+
+export function isPremiumUsagePlan(planType?: string): boolean {
+  const plan = normalizePlanType(planType)
+  if (plan.includes('business')) {
+    return ['business', 'self_serve_business_usage_based', 'self_serve_business_prolite'].includes(plan)
+  }
+  return isSharedPremiumUsagePlan(planType)
 }
 
 /** Claude OAuth 的订阅档位，按 profile 归一化后的 plan_type 匹配。 */

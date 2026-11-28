@@ -27,6 +27,7 @@
     "supportedModels": "支援的模型"
   },
   "status": {
+    "forbidden": "禁止存取",
     "unavailable": "暫不可用"
   },
   "keyUsage": {
@@ -36,6 +37,7 @@
     }
   },
   "keyUsageAccounts": {
+    "usageSampled": "用量取樣時間",
     "reauthReloadPending": "授權已儲存，但帳號尚未重新載入。請重新整理帳號清單，不要重複提交回呼。",
     "reauthorize": "重新授權",
     "keyRequests": "此 Key 請求數",
@@ -356,6 +358,46 @@
       }
     }
   },
+  "systemUpdate": {
+    "title": "系統更新",
+    "description": "檢查版本、查看發佈說明並執行線上更新",
+    "application": "應用套件更新",
+    "currentVersionLabel": "目前版本",
+    "latestVersionLabel": "最新版本",
+    "buildLabel": "建置",
+    "deploymentLabel": "部署",
+    "platformLabel": "平台",
+    "publishedAtLabel": "發佈日期",
+    "channelLabel": "通道",
+    "releasePage": "發佈頁",
+    "releaseNotes": "發佈說明",
+    "emptyReleaseNotes": "暫無發佈說明，可前往發佈頁查看完整變更紀錄。",
+    "channelStable": "Stable",
+    "releaseSource": "GitHub Releases",
+    "status": {
+      "available": "有可用更新",
+      "checking": "檢查中…",
+      "warning": "警告",
+      "notChecked": "未檢查"
+    },
+    "buildTypes": {
+      "release": "正式建置",
+      "dev": "開發建置",
+      "custom": "自訂建置"
+    },
+    "deploymentModes": {
+      "docker": "Docker",
+      "binary": "二進位"
+    },
+    "actions": {
+      "check": "檢查更新"
+    },
+    "feedback": {
+      "available": "發現可用更新 {{version}}",
+      "upToDate": "目前已是最新版本",
+      "checkFailed": "檢查更新失敗，請稍後重試"
+    }
+  },
   "common": {
     "frontendBuildVersion": "前端建置：{{version}}",
     "versionMismatch": "前端資源與服務版本不一致，建議重新建置前端後再編譯程式。",
@@ -439,6 +481,7 @@
       "upstreamChannelClaude": "Claude",
       "upstreamChannelChatGPTWeb": "ChatGPT Web",
       "upstreamChannelKiro": "Kiro",
+      "upstreamChannelOpenCode": "OpenCode",
       "upstreamChannelAutoTab": "自動",
       "upstreamChannelHint": {
         "chatgpt_web": "同一個 Web Key 可用於對話和生圖。生圖請求中的精確尺寸、遮罩等不支援的選項會明確拒絕；一次請求多張圖片時，部分圖片可能失敗。",
@@ -497,6 +540,7 @@
     "operationUsageRefreshResultsTitle": "用量更新結果",
     "lastTokenRefresh": "最近 Token 續期",
     "tokenRefreshNotice": "授權續期提示",
+    "nextTokenRefreshRetry": "下次自動重試",
     "todayStats": "今日統計",
     "todayStatsHint": "今日(0 點起)經由本閘道的請求數、Token 與成本",
     "largePoolSortDisabled": "後台正在聚合查詢中，請稍後再試",
@@ -659,6 +703,7 @@
     },
     "providerViewClaude": "Claude",
     "providerViewKiro": "Kiro",
+    "providerViewOpenCode": "OpenCode",
     "testProxySuccess": "代理可用",
     "testProxyFailed": "代理測試失敗",
     "proxyPoolEmpty": "代理池為空(可在「代理」頁新增)",
@@ -754,6 +799,9 @@
     "importUsageProbeDesc": "預設開啟。成功匯入後在背景取樣一次用量，不阻礙資料寫入；已於匯入驗證取得額度的管道不重複取樣。遵循各管道策略及現有 Responses 回退開關，可能消耗額度。關閉不影響必要的憑據驗證、手動重新整理或定期檢查。",
     "codexOAuthKeepalive": "惰性模式下保持 Codex 授權",
     "codexOAuthKeepaliveDesc": "開啟後，惰性模式仍會為即將到期的 Codex Token 續期，包括額度冷卻中的帳號；不會解除冷卻或發送生成請求。預設關閉。",
+    "claudeOAuthKeepalive": "惰性模式下保持 Claude 授權",
+    "claudeOAuthKeepaliveDesc": "開啟後，惰性模式仍會為具有效 RT 且臨期（到期前 30 分鐘內）的 Claude OAuth 帳號自動續期，包括額度冷卻中的帳號；跳過 API Key、Setup Token、人工停用和已失效帳號，不會解除冷卻或發送探測請求。預設關閉。",
+    "quietHoursKeepaliveNotice": "目前已設定背景靜默時段：靜默時段優先級高於 OAuth 保活，靜默期間會暫停 Codex/Claude 背景續期；若靜默時長涵蓋 Claude AT 有效期，AT 將在靜默結束後或首次請求時按需續期。",
     "codexTelemetry": "用戶端遙測（實驗性）",
     "codexTelemetryDesc": "使用所選用戶端身分傳送模擬的 Codex 分析事件與 OTLP 指標。事件為合成，並非來自真實工具呼叫。預設關閉；可用 CODEX_TELEMETRY_ENABLED=false 在部署層強制關閉。",
     "codexTelemetryTiming": "遙測計時探針（臨時）",
@@ -912,7 +960,9 @@
     "claudeMaxToolSchemaBytesDesc": "0 表示不設閘道 Schema 上限；請求體仍受系統大小與上游限制。",
     "nav": {
       "kiro": "Kiro",
-      "kiroDesc": "Kiro 上游網域、本地用量模擬與連通性測試"
+      "kiroDesc": "Kiro 上游網域、本地用量模擬與連通性測試",
+      "opencode": "OpenCode",
+      "opencodeDesc": "OpenCode Go / Zen 渠道連通性測試與預設探測參數"
     },
     "accountDefaults": {
       "title": "帳號預設值",
@@ -937,7 +987,8 @@
       "saved": "帳號預設值已儲存"
     },
     "channelTest": {
-      "kiroDesc": "Kiro 帳號頁「測試連線」與批次測試預設使用的探測模型與測活內容。模型留空時依帳號目錄自動選擇（優先 haiku）。"
+      "kiroDesc": "Kiro 帳號頁「測試連線」與批次測試預設使用的探測模型與測活內容。模型留空時依帳號目錄自動選擇（優先 haiku）。",
+      "opencodeDesc": "OpenCode 帳號頁「測試連線」與批次測試預設使用的探測模型與測活內容。模型留空時依帳號目錄自動選擇。"
     },
     "kiro": {
       "title": "Kiro 渠道",
@@ -2176,6 +2227,19 @@
     "internalScheduledActivation": "定時啟用",
     "internalScheduledActivationTooltip": "伺服器依目前帳號儲存的計畫傳送的連線測試請求",
     "usageAnalysis": "用量分析",
+    "insightsDeckLabel": "觀測與多維診斷矩陣",
+    "insightsHealthTitle": "請求健康度趨勢",
+    "insightsHealthDesc": "依時間區間拆分成功、4xx 用戶端錯誤與 5xx 服務故障",
+    "insightsDiagnosticsTitle": "多維交叉診斷",
+    "insightsDiagnosticsDesc": "依模型、端點或金鑰橫向對比流量、異常與費用，點擊可快速篩選",
+    "diagnosticsNameCol": "維度項",
+    "insightsPerformanceTitle": "延遲與首字耗時趨勢",
+    "insightsPerformanceDesc": "對比平均總耗時與首字延遲（TTFT）變化",
+    "insightsPeakLatency": "峰值耗時",
+    "insightsCostTitle": "成本效率與快取收益",
+    "insightsCostDesc": "雙帳本費用對比與快取命中率走勢",
+    "insightsCostTabBilling": "雙帳本費用",
+    "insightsCostTabCache": "快取趨勢",
     "modelStatsDesc": "主要模型的請求、Token 與金額分布。",
     "modelStatsScope": "占比依金額排名前 10 的模型計算。",
     "modelSubtotal": "主要模型合計",

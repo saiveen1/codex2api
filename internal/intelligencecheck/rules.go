@@ -55,6 +55,8 @@ func (r Rule) apply(s Settings) Settings {
 			s.AntigravityModel = r.Model
 		case "kiro":
 			s.KiroModel = r.Model
+		case "opencode":
+			s.OpenCodeModel = r.Model
 		}
 	}
 	if r.ReasoningEffort != "" {

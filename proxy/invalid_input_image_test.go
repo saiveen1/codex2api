@@ -96,4 +96,11 @@ func TestInvalidInputImageGuardPreservesOtherRetries(t *testing.T) {
 			t.Fatalf("unrelated selected status %d no longer retries", status)
 		}
 	}
+	// Without an explicit selector a transient failure still consumes only its finite retry budget.
+	general, rate := 0, 0
+	body := []byte(`{"error":{"code":"server_error"}}`)
+	if !shouldRetryHTTPStatus(503, body, &general, &rate, 1, 0, database.ContinuousRetryPolicy{}) ||
+		shouldRetryHTTPStatus(503, body, &general, &rate, 1, 0, database.ContinuousRetryPolicy{}) || general != 1 {
+		t.Fatal("ordinary 503 did not retain its single finite retry")
+	}
 }

@@ -70,8 +70,8 @@ func TestCodexRestartPreservesUnauthorizedUntilVerified(t *testing.T) {
 	}
 	store.Stop()
 	row, err = db.GetAccountByID(ctx, unauthorized)
-	if err != nil || row.CooldownReason != "unauthorized" || !row.CooldownUntil.Time.After(time.Now()) {
-		t.Fatal("rejected recovery probe must persist a new 401 deadline", err)
+	if err != nil || row.CooldownReason != "unauthorized" || !row.CooldownUntil.Time.After(time.Now()) || row.ErrorMessage != "still unauthorized" {
+		t.Fatal("rejected recovery probe must persist a new 401 deadline and error", err)
 	}
 	// Let the persisted cooldown expire between processes, not just in memory.
 	if err := db.SetCooldown(ctx, unauthorized, "unauthorized", deadline); err != nil {
@@ -91,6 +91,21 @@ func TestCodexRestartPreservesUnauthorizedUntilVerified(t *testing.T) {
 	row, err = db.GetAccountByID(ctx, unauthorized)
 	if err != nil || row.CooldownReason != "" || row.CooldownUntil.Valid {
 		t.Fatal("verified recovery did not clear persisted cooldown", err)
+	}
+}
+
+func TestExpiredCodex401CannotBeReplacedByUsageCooldown(t *testing.T) {
+	now := time.Now()
+	expired := now.Add(-time.Second)
+	a := &Account{AccessToken: "fixture"}
+	a.SetCooldownUntil(expired, "unauthorized")
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for _, observation := range []string{"rate_limited", premium5hCooldownReason, ResponsesRateLimitedCooldownReason} {
+		until, reason, changed := a.usageCooldownTargetLocked(now, now.Add(time.Hour), observation)
+		if changed || !until.Equal(expired) || reason != "unauthorized" {
+			t.Fatalf("%s replaced an expired 401: (%v, %q, %t)", observation, until, reason, changed)
+		}
 	}
 }
 

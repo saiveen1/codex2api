@@ -1492,6 +1492,7 @@ func (db *DB) migrate(ctx context.Context) error {
 	ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS auto_clean_expired BOOLEAN DEFAULT FALSE;
 	ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS lazy_mode BOOLEAN DEFAULT FALSE;
 	ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS codex_oauth_keepalive_enabled BOOLEAN DEFAULT FALSE;
+	ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS claude_oauth_keepalive_enabled BOOLEAN DEFAULT FALSE;
 	ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS model_mapping TEXT DEFAULT '{}';
 	ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS codex_model_mapping TEXT DEFAULT '{}';
 	ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS payload_rules TEXT DEFAULT '{}';
@@ -1980,7 +1981,17 @@ const (
 	UpstreamChannelClaude      = "claude"
 	UpstreamChannelChatGPTWeb  = "chatgpt_web"
 	UpstreamChannelKiro        = "kiro"
+	UpstreamChannelOpenCode    = "opencode"
 )
+
+// IsValidUpstreamChannel 判断是否为已注册的非空上游渠道标识。
+func IsValidUpstreamChannel(channel string) bool {
+	switch strings.ToLower(strings.TrimSpace(channel)) {
+	case UpstreamChannelCodex, UpstreamChannelGrok, UpstreamChannelAntigravity, UpstreamChannelClaude, UpstreamChannelKiro, UpstreamChannelOpenCode:
+		return true
+	}
+	return false
+}
 
 // ResolveUpstreamChannel 归一 Key 的上游渠道限定；未知值一律视为不限（auto）。
 func (l APIKeyLimits) ResolveUpstreamChannel() string {
@@ -1997,6 +2008,8 @@ func (l APIKeyLimits) ResolveUpstreamChannel() string {
 		return UpstreamChannelChatGPTWeb
 	case UpstreamChannelKiro:
 		return UpstreamChannelKiro
+	case UpstreamChannelOpenCode:
+		return UpstreamChannelOpenCode
 	}
 	return UpstreamChannelAuto
 }
@@ -2013,9 +2026,11 @@ func accountChannelFilterSQL(channel, upstreamTypeExpr string) string {
 		return ` AND ` + upstreamTypeExpr + ` = 'claude'`
 	case UpstreamChannelKiro:
 		return ` AND ` + upstreamTypeExpr + ` = 'kiro'`
+	case UpstreamChannelOpenCode:
+		return ` AND ` + upstreamTypeExpr + ` = 'opencode'`
 	case UpstreamChannelCodex:
 		// Blank legacy rows and OpenAI Responses relays remain in the Codex view.
-		return ` AND ` + upstreamTypeExpr + ` NOT IN ('grok', 'antigravity', 'claude', 'kiro')`
+		return ` AND ` + upstreamTypeExpr + ` NOT IN ('grok', 'antigravity', 'claude', 'kiro', 'opencode')`
 	default:
 		return ""
 	}
@@ -2486,6 +2501,7 @@ type SystemSettings struct {
 	AutoCleanExpired                   bool
 	LazyMode                           bool
 	CodexOAuthKeepaliveEnabled         bool
+	ClaudeOAuthKeepaliveEnabled        bool
 	ProxyPoolEnabled                   bool
 	FastSchedulerEnabled               bool
 	SchedulerEngine                    string
@@ -2857,7 +2873,8 @@ func (db *DB) GetSystemSettings(ctx context.Context) (*SystemSettings, error) {
 		       COALESCE(codex_telemetry_timing_debug, false),
 		       COALESCE(auto_reset_credits_on_exhaustion_enabled, false),
 		       COALESCE(codex_ws_downstream_keepalive_slots, 8),
-		       COALESCE(background_quiet_hours, '[]')
+		       COALESCE(background_quiet_hours, '[]'),
+		       COALESCE(claude_oauth_keepalive_enabled, false)
 			FROM system_settings WHERE id = 1
 		`).Scan(
 		&s.SiteName, &s.SiteLogo,
@@ -2946,7 +2963,7 @@ func (db *DB) GetSystemSettings(ctx context.Context) (*SystemSettings, error) {
 		&s.CodexOAuthKeepaliveEnabled,
 		&s.CodexTelemetryTimingDebug,
 		&s.AutoResetCreditsOnExhaustionEnabled,
-		&s.CodexWSDownstreamKeepaliveSlots, &s.BackgroundQuietHours,
+		&s.CodexWSDownstreamKeepaliveSlots, &s.BackgroundQuietHours, &s.ClaudeOAuthKeepaliveEnabled,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
@@ -3230,9 +3247,10 @@ func updateSystemSettingsWithExecer(ctx context.Context, execer systemSettingsEx
 					auto_reset_credits_on_exhaustion_enabled,
 					codex_ws_downstream_keepalive_slots,
 					import_usage_probe_enabled,
-					background_quiet_hours
-					)
-					VALUES (1, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, $39, $40, $41, $42, $43, $44, $45, $46, $47, $48, $49, $50, $51, $52, $53, $54, $55, $56, $57, $58, $59, $60, $61, $62, $63, $64, $65, $66, $67, $68, $69, $70, $71, $72, $73, $74, $75, $76, $77, $78, $79, $80, $81, $82, $83, $84, $85, $86, $87, $88, $89, $90, $91, $92, $93, $94, $95, $96, $97, $98, $99, $100, $101, $102, $103, $104, $105, $106, $107, $108, $109, $110, $111, $112, $113, $114, $115, $116, $117, $118, $119, $120, $121, $122, $123, $124, $125, $126, $127, $130, $131, $132)
+					background_quiet_hours,
+					claude_oauth_keepalive_enabled
+				)
+				VALUES (1, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, $39, $40, $41, $42, $43, $44, $45, $46, $47, $48, $49, $50, $51, $52, $53, $54, $55, $56, $57, $58, $59, $60, $61, $62, $63, $64, $65, $66, $67, $68, $69, $70, $71, $72, $73, $74, $75, $76, $77, $78, $79, $80, $81, $82, $83, $84, $85, $86, $87, $88, $89, $90, $91, $92, $93, $94, $95, $96, $97, $98, $99, $100, $101, $102, $103, $104, $105, $106, $107, $108, $109, $110, $111, $112, $113, $114, $115, $116, $117, $118, $119, $120, $121, $122, $123, $124, $125, $126, $127, $130, $131, $132, $133)
 				ON CONFLICT (id) DO UPDATE SET
 				site_name               = EXCLUDED.site_name,
 				site_logo               = EXCLUDED.site_logo,
@@ -3360,7 +3378,8 @@ func updateSystemSettingsWithExecer(ctx context.Context, execer systemSettingsEx
 					codex_telemetry_timing_debug = EXCLUDED.codex_telemetry_timing_debug,
 					auto_reset_credits_on_exhaustion_enabled = EXCLUDED.auto_reset_credits_on_exhaustion_enabled,
 					codex_ws_downstream_keepalive_slots = EXCLUDED.codex_ws_downstream_keepalive_slots,
-					background_quiet_hours = EXCLUDED.background_quiet_hours
+					background_quiet_hours = EXCLUDED.background_quiet_hours,
+					claude_oauth_keepalive_enabled = EXCLUDED.claude_oauth_keepalive_enabled
 			`, NormalizeSiteName(s.SiteName), strings.TrimSpace(s.SiteLogo),
 		s.MaxConcurrency, s.GlobalRPM, s.TestModel, testContent, s.TestConcurrency, s.ProxyURL, s.PgMaxConns, s.RedisPoolSize,
 		s.AutoCleanUnauthorized, s.AutoCleanRateLimited, s.AdminSecret, s.AutoCleanFullUsage, s.ProxyPoolEnabled,
@@ -3419,7 +3438,7 @@ func updateSystemSettingsWithExecer(ctx context.Context, execer systemSettingsEx
 		s.AutoResetCreditsOnExhaustionEnabled,
 		s.PreservePromptFilterCustomPatterns,
 		s.PreservePromptFilterReviewAPIKey, NormalizeCodexWSDownstreamKeepaliveSlots(s.CodexWSDownstreamKeepaliveSlots),
-		s.ImportUsageProbeEnabled == nil || *s.ImportUsageProbeEnabled, quietHours)
+		s.ImportUsageProbeEnabled == nil || *s.ImportUsageProbeEnabled, quietHours, s.ClaudeOAuthKeepaliveEnabled)
 	return err
 }
 
@@ -5920,18 +5939,25 @@ type ChartTimelinePoint struct {
 	Bucket          string  `json:"bucket"`
 	Requests        int64   `json:"requests"`
 	AvgLatency      float64 `json:"avg_latency"`
+	AvgFirstTokenMs float64 `json:"avg_first_token_ms"`
 	InputTokens     int64   `json:"input_tokens"`
 	OutputTokens    int64   `json:"output_tokens"`
 	ReasoningTokens int64   `json:"reasoning_tokens"`
 	CachedTokens    int64   `json:"cached_tokens"`
 	Errors4xx       int64   `json:"errors_4xx"`
 	Errors5xx       int64   `json:"errors_5xx"`
+	UserBilled      float64 `json:"user_billed"`
+	AccountBilled   float64 `json:"account_billed"`
 }
 
 // ChartModelPoint 模型排行聚合点
 type ChartModelPoint struct {
-	Model    string `json:"model"`
-	Requests int64  `json:"requests"`
+	Model           string  `json:"model"`
+	Requests        int64   `json:"requests"`
+	Tokens          int64   `json:"tokens,omitempty"`
+	ErrorCount      int64   `json:"error_count,omitempty"`
+	UserBilled      float64 `json:"user_billed,omitempty"`
+	AvgFirstTokenMs float64 `json:"avg_first_token_ms,omitempty"`
 }
 
 // ChartAggregation 仪表盘图表聚合结果
@@ -6040,7 +6066,8 @@ func (db *DB) GetChartAggregation(ctx context.Context, start, end time.Time, buc
 		SELECT
 			TO_TIMESTAMP(FLOOR(EXTRACT(EPOCH FROM created_at) / ($3 * 60)) * ($3 * 60)) AS bucket,
 			COALESCE(NULLIF(effective_model, ''), NULLIF(model, ''), 'unknown') AS model_name,
-			duration_ms, input_tokens, output_tokens, reasoning_tokens, cached_tokens, status_code
+			duration_ms, first_token_ms, input_tokens, output_tokens, reasoning_tokens, cached_tokens, status_code,
+			user_billed, account_billed
 		FROM usage_logs
 		WHERE created_at >= $1 AND created_at < $2
 		  AND status_code <> 499
@@ -6054,12 +6081,15 @@ func (db *DB) GetChartAggregation(ctx context.Context, start, end time.Time, buc
 		END AS row_key,
 		COUNT(*) AS requests,
 		COALESCE(AVG(duration_ms), 0) AS avg_latency,
+		COALESCE(AVG(CASE WHEN first_token_ms > 0 THEN first_token_ms END), 0) AS avg_first_token_ms,
 		COALESCE(SUM(input_tokens), 0) AS input_tokens,
 		COALESCE(SUM(output_tokens), 0) AS output_tokens,
 		COALESCE(SUM(reasoning_tokens), 0) AS reasoning_tokens,
 		COALESCE(SUM(cached_tokens), 0) AS cached_tokens,
 		COALESCE(SUM(CASE WHEN status_code >= 400 AND status_code < 500 THEN 1 ELSE 0 END), 0) AS errors_4xx,
-		COALESCE(SUM(CASE WHEN status_code >= 500 AND status_code < 600 THEN 1 ELSE 0 END), 0) AS errors_5xx
+		COALESCE(SUM(CASE WHEN status_code >= 500 AND status_code < 600 THEN 1 ELSE 0 END), 0) AS errors_5xx,
+		COALESCE(SUM(user_billed), 0) AS user_billed,
+		COALESCE(SUM(account_billed), 0) AS account_billed
 	FROM filtered
 	GROUP BY GROUPING SETS ((bucket), (model_name))
 	ORDER BY GROUPING(bucket), bucket, requests DESC, row_key`
@@ -6077,19 +6107,31 @@ func (db *DB) GetChartAggregation(ctx context.Context, start, end time.Time, buc
 	for rows.Next() {
 		var rowKind, rowKey string
 		var requests int64
-		var avgLatency float64
+		var avgLatency, avgFirstTokenMs, userBilled, accountBilled float64
 		var inputTokens, outputTokens, reasoningTokens, cachedTokens, errors4xx, errors5xx int64
-		if err := rows.Scan(&rowKind, &rowKey, &requests, &avgLatency, &inputTokens, &outputTokens, &reasoningTokens, &cachedTokens, &errors4xx, &errors5xx); err != nil {
+		if err := rows.Scan(
+			&rowKind, &rowKey, &requests, &avgLatency, &avgFirstTokenMs,
+			&inputTokens, &outputTokens, &reasoningTokens, &cachedTokens,
+			&errors4xx, &errors5xx, &userBilled, &accountBilled,
+		); err != nil {
 			return nil, err
 		}
 		if rowKind == "model" {
-			result.Models = append(result.Models, ChartModelPoint{Model: rowKey, Requests: requests})
+			result.Models = append(result.Models, ChartModelPoint{
+				Model:           rowKey,
+				Requests:        requests,
+				Tokens:          inputTokens + outputTokens,
+				ErrorCount:      errors4xx + errors5xx,
+				UserBilled:      userBilled,
+				AvgFirstTokenMs: avgFirstTokenMs,
+			})
 			continue
 		}
 		result.Timeline = append(result.Timeline, ChartTimelinePoint{
-			Bucket: rowKey, Requests: requests, AvgLatency: avgLatency,
+			Bucket: rowKey, Requests: requests, AvgLatency: avgLatency, AvgFirstTokenMs: avgFirstTokenMs,
 			InputTokens: inputTokens, OutputTokens: outputTokens, ReasoningTokens: reasoningTokens,
 			CachedTokens: cachedTokens, Errors4xx: errors4xx, Errors5xx: errors5xx,
+			UserBilled: userBilled, AccountBilled: accountBilled,
 		})
 	}
 	if err := rows.Err(); err != nil {
@@ -8906,6 +8948,15 @@ func (db *DB) SetCooldownWithError(ctx context.Context, id int64, reason string,
 	return db.withSQLiteWriteLock(ctx, func() error {
 		query := `UPDATE accounts SET cooldown_reason = $1, cooldown_until = $2, error_message = $3, updated_at = CURRENT_TIMESTAMP WHERE id = $4`
 		_, err := db.conn.ExecContext(ctx, query, reason, until, errorMsg, id)
+		return err
+	})
+}
+
+// ReplaceErrorWithCooldown publishes a pending error clear and the current
+// cooldown in one write. Ordinary cooldown updates must not clear terminal errors.
+func (db *DB) ReplaceErrorWithCooldown(ctx context.Context, id int64, reason string, until time.Time, errorMsg string) error {
+	return db.withSQLiteWriteLock(ctx, func() error {
+		_, err := db.conn.ExecContext(ctx, `UPDATE accounts SET status = 'active', cooldown_reason = $1, cooldown_until = $2, error_message = $3, updated_at = CURRENT_TIMESTAMP WHERE id = $4 AND status IN ('active','error') AND COALESCE(error_message,'') <> 'deleted'`, reason, until, errorMsg, id)
 		return err
 	})
 }

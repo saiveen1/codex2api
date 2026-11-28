@@ -7,6 +7,7 @@ import {
   getAccountWindowMs,
   hasBurnPrediction,
   isClaudeUsagePlan,
+  isWindowRateLimitLike,
   selectPoolRunway,
   selectPoolRunwayFromAnalysis,
 } from "./poolRunway.ts";
@@ -40,8 +41,12 @@ test("Business aliases use the Codex 5h window only when observed", () => {
     const account = baseAccount({ plan_type: plan });
     assert.equal(hasBurnPrediction(account, "5h"), false);
     assert.equal(hasBurnPrediction({ ...account, usage_percent_5h: 40 }, "5h"), true);
+    assert.equal(isWindowRateLimitLike(account, "5h"), false);
+    assert.equal(isWindowRateLimitLike({ ...account, usage_percent_5h: 100 }, "5h"), true);
   }
-  assert.equal(hasBurnPrediction(baseAccount({ plan_type: "free", usage_percent_5h: 40 }), "5h"), false);
+  for (const plan of ["free", "not_business", "self_serve_business_unknown"]) {
+    assert.equal(hasBurnPrediction(baseAccount({ plan_type: plan, usage_percent_5h: 40 }), "5h"), false);
+  }
 });
 
 test("Claude Max plans participate in native 5h burn prediction", () => {

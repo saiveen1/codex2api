@@ -334,7 +334,7 @@ async function assertActionsFollowStatus(scope) {
  const history = scope.getByRole('button', {name: '检测记录', exact: true})
  await detect.waitFor()
  const group = detect.locator('..').locator('..')
- const badge = group.locator('[data-slot="badge"]').first()
+ const badge = group.locator('[data-slot="status-badge"]').first()
  const [statusBox, detectBox, historyBox] = await Promise.all([badge.boundingBox(), detect.boundingBox(), history.boundingBox()])
  assert.ok(detectBox.x > statusBox.x + statusBox.width, 'detect follows the status badge')
  assert.ok(historyBox.x > detectBox.x, 'history follows detect')
@@ -419,9 +419,10 @@ test('account bar shows recovery progress and persisted next probe', async t => 
 test('source switches preserve legacy defaults, change independently and save without altering adaptive policy', async t => {
  const page = await fixture(t)
  const source = label => page.getByRole('switch', {name: label + ' 自动降智检测', exact: true})
- for (const [label, value] of [['GPT / Codex','true'],['Claude','true'],['Grok','false'],['Antigravity','false']]) {
+ for (const [label, value] of [['GPT / Codex','true'],['Claude','true'],['Grok','false'],['Antigravity','false'],['OpenCode','false']]) {
   assert.equal(await source(label).getAttribute('aria-checked'), value)
  }
+ await source('OpenCode').click()
  await source('Claude').click()
  assert.equal(await source('GPT / Codex').getAttribute('aria-checked'), 'true')
  assert.equal(await source('Antigravity').getAttribute('aria-checked'), 'false')
@@ -432,7 +433,7 @@ test('source switches preserve legacy defaults, change independently and save wi
  await page.getByRole('button',{name:'保存配置',exact:true}).click()
  await page.getByRole('button',{name:'保存配置',exact:true,disabled:true}).waitFor()
  const config = await page.evaluate(()=>window.__config)
- assert.deepEqual(config.channels, {codex:true,claude:false,grok:true,antigravity:false})
+ assert.deepEqual(config.channels, {codex:true,claude:false,grok:true,antigravity:false,opencode:true})
  assert.equal(config.grok_model,'grok-4.7')
  assert.equal(config.enabled,false)
  assert.equal(config.pause_initial_seconds,1800)

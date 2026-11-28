@@ -255,6 +255,8 @@ type Account struct {
 	ClaudeClientVersionOverride  string
 	// Kiro 是 upstream_type=kiro 账号的专有凭据投影（见 kiro_account.go）。
 	Kiro KiroCredential
+	// OpenCode 是 upstream_type=opencode 账号的专有凭据投影（见 opencode_account.go）。
+	OpenCode OpenCodeCredential
 	// claudeSessionWindow 是 Claude 账号的全局默认并发会话窗口数(装载时从系统设置
 	// 快照,>0 时作为无账号级/分组覆盖时的基础并发回退)。
 	claudeSessionWindow int64
@@ -435,6 +437,10 @@ type Account struct {
 	// 仅内存态。刷新成功或人工清理(ClearCooldown)清零;达到
 	// permanentRefreshFailureTerminalLimit 后转 error 终态并退出恢复探测轮换。
 	PermanentRefreshFailures int
+	// claudeRefreshFailures / claudeRefreshNextRetryAt 记录 Claude OAuth
+	// 后台续期的瞬时错误退避状态（受 a.mu 保护）。刷新成功、凭据变更或人工清理后清零。
+	claudeRefreshFailures    int
+	claudeRefreshNextRetryAt time.Time
 	// LastFailureKind 记录最近一次失败的归因（与 ReportRequestFailure 的 kind
 	// 同义），仅内存态。用于把"传输层抖动"与"账号自身有问题"区分开，见
 	// recomputeSchedulerLocked 里对孤立断流的豁免。
@@ -637,6 +643,9 @@ func (a *Account) hasDispatchCredentialLocked() bool {
 	if a.isGrokAPILocked() {
 		// API Key 直接可调度；OAuth 需等 AT 刷出（RT-only 由后台/lazy 刷新补齐）
 		return strings.TrimSpace(a.APIKey) != "" || strings.TrimSpace(a.AccessToken) != ""
+	}
+	if a.isOpenCodeLocked() {
+		return strings.TrimSpace(a.APIKey) != ""
 	}
 	if a.isCodexAgentIdentityLocked() {
 		// Agent Identity 无 AT：私钥即凭据，可直接调度（task_id 于请求前惰性注册）。
@@ -2498,7 +2507,10 @@ func cooldownMatchesReset(cooldownUntil, resetAt time.Time) bool {
 // Authentication failures retain the higher priority used by the runtime cache.
 // The caller must hold a.mu.
 func (a *Account) usageCooldownTargetLocked(now, resetAt time.Time, reason string) (time.Time, string, bool) {
-	if a.hasCodexAuthorizationCooldownLocked() {
+	// An expired 401 is eligible for verification, not for replacement by a
+	// quota cooldown. While it is active, the normal max-deadline rule below
+	// can extend it without changing the authorization reason.
+	if a.hasCodexAuthorizationCooldownLocked() && !now.Before(a.CooldownUtil) {
 		return a.CooldownUtil, a.CooldownReason, false
 	}
 	if a.Status == StatusCooldown && now.Before(a.CooldownUtil) {
@@ -2766,20 +2778,26 @@ func (a *Account) MarkUsageFrameObserved(kind string, at time.Time) {
 // It intentionally avoids GetSchedulerDebugSnapshot and other recomputing
 // getters, which are too expensive for a one-second cadence over a large page.
 type AccountLiveUsageSnapshot struct {
-	QuotaPauseWindow    string
-	Status              string
-	UsingCredits        bool
-	PlanType            string
-	CreditsValid        bool
-	Credits             CreditBalanceSnapshot
-	UsagePercent5h      float64
-	UsagePercent5hValid bool
-	Reset5hAt           time.Time
-	UsageUpdatedAt5h    time.Time
-	UsagePercent7d      float64
-	UsagePercent7dValid bool
-	Reset7dAt           time.Time
-	UsageUpdatedAt      time.Time
+	CooldownUntil          time.Time
+	Window7dSeconds        int64
+	UsagePercentSpark      float64
+	UsagePercentSparkValid bool
+	ResetSparkAt           time.Time
+	UsageUpdatedAtSpark    time.Time
+	QuotaPauseWindow       string
+	Status                 string
+	UsingCredits           bool
+	PlanType               string
+	CreditsValid           bool
+	Credits                CreditBalanceSnapshot
+	UsagePercent5h         float64
+	UsagePercent5hValid    bool
+	Reset5hAt              time.Time
+	UsageUpdatedAt5h       time.Time
+	UsagePercent7d         float64
+	UsagePercent7dValid    bool
+	Reset7dAt              time.Time
+	UsageUpdatedAt         time.Time
 	// UsageFrameLastAt/Kind record the last WS quota frame ingested for this
 	// account, as opposed to snapshots that only advance on WHAM probes.
 	UsageFrameLastAt   time.Time
@@ -2796,22 +2814,28 @@ func (a *Account) GetAccountLiveUsageSnapshot() AccountLiveUsageSnapshot {
 	defer a.mu.RUnlock()
 	now := time.Now()
 	return AccountLiveUsageSnapshot{
-		QuotaPauseWindow:    a.quotaAutoPauseWindowLocked(now),
-		Status:              a.runtimeStatusLocked(now),
-		UsingCredits:        a.usingCreditsLocked(now),
-		PlanType:            a.PlanType,
-		CreditsValid:        a.CreditsValid,
-		Credits:             a.creditSnapshotLocked(),
-		UsagePercent5h:      a.UsagePercent5h,
-		UsagePercent5hValid: a.UsagePercent5hValid,
-		Reset5hAt:           a.Reset5hAt,
-		UsageUpdatedAt5h:    a.UsageUpdatedAt5h,
-		UsagePercent7d:      a.UsagePercent7d,
-		UsagePercent7dValid: a.UsagePercent7dValid,
-		Reset7dAt:           a.Reset7dAt,
-		UsageUpdatedAt:      a.UsageUpdatedAt,
-		UsageFrameLastAt:    a.usageFrameLastAt,
-		UsageFrameLastKind:  a.usageFrameLastKind,
+		CooldownUntil:          a.CooldownUtil,
+		Window7dSeconds:        a.Window7dSeconds,
+		UsagePercentSpark:      a.UsagePercentSpark,
+		UsagePercentSparkValid: a.UsagePercentSparkValid,
+		ResetSparkAt:           a.ResetSparkAt,
+		UsageUpdatedAtSpark:    a.UsageUpdatedAtSpark,
+		QuotaPauseWindow:       a.quotaAutoPauseWindowLocked(now),
+		Status:                 a.runtimeStatusLocked(now),
+		UsingCredits:           a.usingCreditsLocked(now),
+		PlanType:               a.PlanType,
+		CreditsValid:           a.CreditsValid,
+		Credits:                a.creditSnapshotLocked(),
+		UsagePercent5h:         a.UsagePercent5h,
+		UsagePercent5hValid:    a.UsagePercent5hValid,
+		Reset5hAt:              a.Reset5hAt,
+		UsageUpdatedAt5h:       a.UsageUpdatedAt5h,
+		UsagePercent7d:         a.UsagePercent7d,
+		UsagePercent7dValid:    a.UsagePercent7dValid,
+		Reset7dAt:              a.Reset7dAt,
+		UsageUpdatedAt:         a.UsageUpdatedAt,
+		UsageFrameLastAt:       a.usageFrameLastAt,
+		UsageFrameLastKind:     a.usageFrameLastKind,
 	}
 }
 
@@ -3780,7 +3804,7 @@ func (a *Account) NeedsUsageProbe(maxAge time.Duration) bool {
 		return false // wham 探针是 ChatGPT 专属；中转/Grok 账号没有该端点
 	}
 	if a.hasCodexAuthorizationCooldownLocked() || (a.Status == StatusCooldown && a.CooldownReason == "unauthorized" && (a.CooldownUtil.IsZero() || now.Before(a.CooldownUtil))) {
-		return false // token 失效，wham 也会 401，探针无意义
+		return false // Native Codex 401s are verified by the dedicated recovery probe.
 	}
 	// Claude uses the native Messages endpoint rather than WHAM and may legally
 	// omit both unified quota windows. In that case the shared 7d validity bits
@@ -4055,6 +4079,7 @@ type Store struct {
 	autoCleanExpired                   atomic.Bool
 	lazyMode                           atomic.Bool
 	codexOAuthKeepalive                atomic.Bool
+	claudeOAuthKeepalive               atomic.Bool
 	autoCleanupBatch                   atomic.Bool
 	maxRetries                         atomic.Int64 // 请求失败最大重试次数（换号重试）
 	maxRateLimitRetries                atomic.Int64 // 429 最大换号重试次数
@@ -4901,6 +4926,7 @@ func NewStore(db *database.DB, tc cache.TokenCache, settings *database.SystemSet
 	s.autoCleanExpired.Store(settings.AutoCleanExpired)
 	s.lazyMode.Store(settings.LazyMode)
 	s.codexOAuthKeepalive.Store(settings.CodexOAuthKeepaliveEnabled)
+	s.claudeOAuthKeepalive.Store(settings.ClaudeOAuthKeepaliveEnabled)
 	retries := int64(settings.MaxRetries)
 	if retries <= 0 {
 		retries = 2 // 默认重试 2 次
@@ -6340,11 +6366,12 @@ func (s *Store) buildAccountFromRow(ctx context.Context, row *database.AccountRo
 	isGrokAccount := strings.EqualFold(strings.TrimSpace(upstreamType), UpstreamGrok) && (strings.TrimSpace(apiKey) != "" || rt != "" || at != "")
 	isAntigravityAccount := strings.EqualFold(strings.TrimSpace(upstreamType), UpstreamAntigravity) && (strings.TrimSpace(apiKey) != "" || rt != "" || at != "")
 	isKiroAccount := strings.EqualFold(strings.TrimSpace(upstreamType), UpstreamKiro) && (strings.TrimSpace(apiKey) != "" || rt != "" || at != "")
+	isOpenCodeAccount := strings.EqualFold(strings.TrimSpace(upstreamType), UpstreamOpenCode) && strings.TrimSpace(apiKey) != ""
 	// Agent Identity：无 AT/RT，凭 agent_private_key 动态签名，不能被下面的空凭据 guard 拒绝。
 	isAgentIdentityAccount := strings.EqualFold(strings.TrimSpace(row.GetCredential("auth_mode")), CodexAuthModeAgentIdentity) &&
 		strings.TrimSpace(row.GetCredential("agent_runtime_id")) != "" &&
 		strings.TrimSpace(row.GetCredential("agent_private_key")) != ""
-	if rt == "" && st == "" && at == "" && !isOpenAIResponsesAccount && !isGrokAccount && !isAntigravityAccount && !isKiroAccount && !isAgentIdentityAccount {
+	if rt == "" && st == "" && at == "" && !isOpenAIResponsesAccount && !isGrokAccount && !isAntigravityAccount && !isKiroAccount && !isOpenCodeAccount && !isAgentIdentityAccount {
 		log.Printf("[账号 %d] 缺少 refresh_token、session_token 和 access_token，跳过", row.ID)
 		return nil
 	}
@@ -6389,6 +6416,11 @@ func (s *Store) buildAccountFromRow(ctx context.Context, row *database.AccountRo
 				account.MarkClaudeUsageObservation(observedAt)
 			} else {
 				log.Printf("[账号 %d] 解析 claude_usage_probe_at 失败: %v", row.ID, parseErr)
+			}
+		}
+		if nextRetryRaw := strings.TrimSpace(row.GetCredential(ClaudeRefreshNextRetryAtCredentialKey)); nextRetryRaw != "" {
+			if nextRetryAt := parseOAuthCredentialExpiry(nextRetryRaw); !nextRetryAt.IsZero() {
+				account.claudeRefreshNextRetryAt = nextRetryAt
 			}
 		}
 	}
@@ -6557,6 +6589,9 @@ func (s *Store) buildAccountFromRow(ctx context.Context, row *database.AccountRo
 	if isKiroAccount {
 		account.applyKiroRowLocked(row)
 	}
+	if isOpenCodeAccount {
+		account.applyOpenCodeRowLocked(row)
+	}
 	if subExp := row.GetCredential("subscription_expires_at"); subExp != "" {
 		if parsed, err := time.Parse(time.RFC3339, subExp); err == nil {
 			account.SubscriptionExpiresAt = parsed
@@ -6564,8 +6599,8 @@ func (s *Store) buildAccountFromRow(ctx context.Context, row *database.AccountRo
 	}
 	account.subscriptionMeta = SubscriptionMetaFromCredentials(row.GetCredential)
 	if row.CooldownUntil.Valid && account.Status != StatusError {
-		// For native Codex a 401 deadline permits a recovery probe, not dispatch.
-		keepUnauthorized := row.CooldownReason == "unauthorized" && !account.IsRelayStyle() && !isAgentIdentityAccount
+		// An expired native Codex 401 permits verification, not dispatch.
+		keepUnauthorized := row.CooldownReason == "unauthorized" && account.isNativeCodexBearerLocked()
 		if keepUnauthorized || time.Now().Before(row.CooldownUntil.Time) {
 			account.SetCooldownUntil(row.CooldownUntil.Time, row.CooldownReason)
 			account.ErrorMsg = row.ErrorMessage
@@ -7002,7 +7037,7 @@ func (s *Store) StartBackgroundRefresh() {
 				catalogTimer.Reset(antigravityCatalogRefreshInterval)
 			case <-refreshTimer.C:
 				if s.GetLazyMode() {
-					if s.GetCodexOAuthKeepalive() {
+					if s.GetCodexOAuthKeepalive() || s.GetClaudeOAuthKeepalive() {
 						s.parallelRefreshAll(backgroundCtx)
 					}
 					s.TriggerUsageProbeAsync()
@@ -10529,7 +10564,7 @@ func (s *Store) SetAPIKeyUpstreamChannel(apiKeyID int64, channel string) {
 		return
 	}
 	channel = strings.ToLower(strings.TrimSpace(channel))
-	if channel != database.UpstreamChannelCodex && channel != database.UpstreamChannelGrok && channel != database.UpstreamChannelAntigravity && channel != database.UpstreamChannelClaude && channel != database.UpstreamChannelChatGPTWeb && channel != database.UpstreamChannelKiro {
+	if channel != database.UpstreamChannelChatGPTWeb && !database.IsValidUpstreamChannel(channel) {
 		channel = ""
 	}
 	s.apiKeyGroupsMu.Lock()
@@ -10682,7 +10717,7 @@ func apiKeyAccountConstraintReason(acc *Account, allowedGroups, noAffinityGroups
 			return "channel_mismatch"
 		}
 	case database.UpstreamChannelCodex:
-		if acc.IsGrokAPI() || acc.IsAntigravityAPI() || acc.IsClaudeOAuth() || acc.IsKiro() {
+		if acc.IsGrokAPI() || acc.IsAntigravityAPI() || acc.IsClaudeOAuth() || acc.IsKiro() || acc.IsOpenCode() {
 			return "channel_mismatch"
 		}
 	case database.UpstreamChannelAntigravity:
@@ -10695,6 +10730,10 @@ func apiKeyAccountConstraintReason(acc *Account, allowedGroups, noAffinityGroups
 		}
 	case database.UpstreamChannelKiro:
 		if !acc.IsKiro() {
+			return "channel_mismatch"
+		}
+	case database.UpstreamChannelOpenCode:
+		if !acc.IsOpenCode() {
 			return "channel_mismatch"
 		}
 	}
@@ -11629,6 +11668,8 @@ func (s *Store) ClearCooldown(acc *Account) {
 	acc.CooldownReason = ""
 	// 人工清理即重新给自愈机会:重置死 RT 判定,恢复探测资格随之恢复。
 	acc.PermanentRefreshFailures = 0
+	acc.claudeRefreshFailures = 0
+	acc.claudeRefreshNextRetryAt = time.Time{}
 	acc.transientRateLimitBackoff = 0
 	acc.transientRateLimitUntil = time.Time{}
 	if acc.transientRateLimitTimer != nil {
@@ -12935,8 +12976,11 @@ func (s *Store) parallelRefreshAll(ctx context.Context) {
 	sem := make(chan struct{}, 10)
 	var wg sync.WaitGroup
 
+	lazyMode := s.GetLazyMode()
+	codexKeepalive := !lazyMode || s.GetCodexOAuthKeepalive()
+	claudeKeepalive := !lazyMode || s.GetClaudeOAuthKeepalive()
 	for i, acc := range accounts {
-		if !s.shouldBackgroundRefresh(acc, s.GetLazyMode()) {
+		if !s.shouldBackgroundRefreshForPolicy(acc, lazyMode, codexKeepalive, claudeKeepalive) {
 			continue
 		}
 
@@ -12992,6 +13036,9 @@ func (s *Store) refreshAccountWithOptions(ctx context.Context, acc *Account, for
 	}
 	if acc.IsKiro() {
 		return s.refreshKiroAccount(ctx, acc, forceRefresh)
+	}
+	if acc.IsOpenCode() {
+		return nil
 	}
 	return s.refreshCodexAccount(ctx, acc, forceRefresh)
 }

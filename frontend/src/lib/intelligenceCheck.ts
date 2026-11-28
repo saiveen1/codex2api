@@ -14,9 +14,9 @@ export interface IntelligenceQuestion {
   max_duration_ms: number;
   enabled: boolean;
 }
-export type IntelligenceChannel = "codex" | "claude" | "grok" | "antigravity" | "kiro";
+export type IntelligenceChannel = "codex" | "claude" | "grok" | "antigravity" | "kiro" | "opencode";
 export const intelligenceChannels: Record<IntelligenceChannel, string> = {
-  codex: "GPT / Codex", claude: "Claude", grok: "Grok", antigravity: "Antigravity", kiro: "Kiro",
+  codex: "GPT / Codex", claude: "Claude", grok: "Grok", antigravity: "Antigravity", kiro: "Kiro", opencode: "OpenCode",
 };
 export interface IntelligenceRule {
   id: string;
@@ -92,6 +92,7 @@ export interface IntelligenceSettings {
   grok_model?: string;
   antigravity_model?: string;
   kiro_model?: string;
+  opencode_model?: string;
   adaptive_enabled: boolean;
   pause_initial_seconds: number;
   pause_max_seconds: number;

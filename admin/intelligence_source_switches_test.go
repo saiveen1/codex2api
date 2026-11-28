@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"github.com/codex2api/auth"
+	ic "github.com/codex2api/internal/intelligencecheck"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -13,6 +14,18 @@ import (
 )
 
 const intelligenceSwitchWire = "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"21\"}]}]}}\n\n"
+
+func TestIntelligenceSourceSwitchesOpenCodeRule(t *testing.T) {
+	account := &auth.Account{UpstreamType: auth.UpstreamOpenCode, APIKey: "fixture"}
+	channel := intelligenceAccountChannel(account)
+	s := ic.DefaultSettings()
+	s.Rules = []ic.Rule{{ID: "oc", Channel: "opencode", Model: "first,second"}}
+	resolved, rule := s.Resolve(channel, "", nil)
+	model, effort := resolved.ModelForChannel(channel)
+	if rule.ID != "oc" || model != "first,second" || effort != "" || resolved.GPTModel != s.GPTModel {
+		t.Fatalf("channel=%q rule=%q model=%q effort=%q GPT=%q", channel, rule.ID, model, effort, resolved.GPTModel)
+	}
+}
 
 // TestIntelligenceSourceSwitchesGrokUsesResponsesExecutor covers the default Grok Responses backend.
 func TestIntelligenceSourceSwitchesGrokUsesResponsesExecutor(t *testing.T) {

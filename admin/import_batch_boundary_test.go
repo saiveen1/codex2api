@@ -132,7 +132,14 @@ func TestFolderImportOAuthConflictAcrossBatches(t *testing.T) {
 	const key = "folder-fixture-admin"
 	ctx := context.Background()
 	entry := func(email, workspace, token string) string {
-		return fmt.Sprintf(`{"credentials":{"email":%q,"workspace_id":%q,"refresh_token":%q,"access_token":%q,"chatgpt_account_id":"shared-export-id"}}`, email, workspace, "rt-"+token, "at-"+token)
+		// Cover JWT-derived identity and fork imports with only an exported workspace ID.
+		idToken := ""
+		exportedWorkspace := workspace
+		if workspace == "workspace-absent" {
+			idToken = makeOAuthTestIDToken(strings.ToLower(strings.TrimSpace(email)), workspace, "team")
+			exportedWorkspace = ""
+		}
+		return fmt.Sprintf(`{"credentials":{"email":%q,"workspace_id":%q,"id_token":%q,"refresh_token":%q,"access_token":%q,"chatgpt_account_id":"shared-export-id"}}`, email, exportedWorkspace, idToken, "fixture-rt-"+token, "fixture-at-"+token)
 	}
 	doc := func(accounts ...string) string { return `{"accounts":[` + strings.Join(accounts, ",") + `]}` }
 	for _, tc := range []struct {
@@ -154,10 +161,11 @@ func TestFolderImportOAuthConflictAcrossBatches(t *testing.T) {
 				probeUsage: func(context.Context, *auth.Account) error { return nil },
 			}
 			router := testFolderImportRouter(h)
+			h.store.SetLazyMode(true)
 			t.Cleanup(h.store.Stop)
 			existingID, err := db.InsertAccountWithCredentials(ctx, "existing", map[string]any{
 				"email": "existing@example.invalid", "workspace_id": "workspace-existing",
-				"refresh_token": "rt-existing-original", "access_token": "at-existing-original",
+				"refresh_token": "fixture-rt-existing-original", "access_token": "fixture-at-existing-original",
 			}, "")
 			if err != nil {
 				t.Fatal(err)
@@ -201,7 +209,7 @@ func TestFolderImportOAuthConflictAcrossBatches(t *testing.T) {
 						t.Fatalf("prepare %d status = %d: %s", i, prepared.Code, prepared.Body.String())
 					}
 				}
-				if rows, err := db.ListActive(ctx); err != nil || len(rows) != 1 || rows[0].GetCredential("access_token") != "at-existing-original" {
+				if rows, err := db.ListActive(ctx); err != nil || len(rows) != 1 || rows[0].GetCredential("access_token") != "fixture-at-existing-original" {
 					t.Fatalf("preflight mutated accounts: rows=%d err=%v", len(rows), err)
 				}
 				for i := range 2 {
@@ -223,21 +231,21 @@ func TestFolderImportOAuthConflictAcrossBatches(t *testing.T) {
 			seen := map[string]bool{}
 			for _, row := range rows {
 				seen[row.GetCredential("access_token")] = true
-				if row.ID == existingID && row.GetCredential("refresh_token") != "rt-existing-original" {
+				if row.ID == existingID && row.GetCredential("refresh_token") != "fixture-rt-existing-original" {
 					t.Fatal("existing refresh token was overwritten")
 				}
 				if tc.format == "json_at" && row.ID != existingID && row.GetCredential("refresh_token") != "" {
 					t.Fatal("AT-only folder import kept a refresh token")
 				}
 			}
-			if !seen["at-existing-original"] || !seen["at-normal"] || !seen["at-other"] {
+			if !seen["fixture-at-existing-original"] || !seen["fixture-at-normal"] || !seen["fixture-at-other"] {
 				t.Fatal("distinct workspaces with the same export ID must survive, and old credentials must be unchanged")
 			}
 			// A later explicit, unambiguous API import can still update this identity.
 			explicit := doc(entry("existing@example.invalid", "workspace-existing", "explicit-update"))
 			updated := testFolderImportResult(t, testFolderImportRequest(t, router, key, "", "", 0, []string{explicit}, opts))
 			row, err := db.GetAccountByID(ctx, existingID)
-			if err != nil || updated.Updated != 1 || row.GetCredential("access_token") != "at-explicit-update" {
+			if err != nil || updated.Updated != 1 || row.GetCredential("access_token") != "fixture-at-explicit-update" {
 				t.Fatalf("explicit API import did not update the original row: result %+v err %v", updated, err)
 			}
 		})
@@ -272,5 +280,67 @@ func TestFolderImportPrepareAndCancelDoNotPersistProxies(t *testing.T) {
 	}
 	if len(proxyURLsInTable(t, rawDB)) != 0 || h.accountImportFolders.bytes != 0 {
 		t.Fatal("abandoned folder retained proxies or retained budget")
+	}
+	if rows, err := h.db.ListActive(context.Background()); err != nil || len(rows) != 0 {
+		t.Fatalf("abandoned folder changed accounts: rows=%d err=%v", len(rows), err)
+	}
+}
+
+func TestFolderImportUsesEffectiveWorkspaceRoute(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	const key = "folder-fixture-admin"
+	db := newTestAdminDB(t)
+	router := testFolderImportRouter(&Handler{db: db, adminSecretEnv: key})
+	const email = "routed@example.invalid"
+	file := func(workspace, route, rt string) string {
+		return fmt.Sprintf(`{"email":%q,"id_token":%q,"refresh_token":%q,"custom_headers":{"chatgpt-account-id":%q}}`, email, makeOAuthTestIDToken(email, workspace, "team"), rt, route)
+	}
+	opts := map[string]string{"format": "json", "custom_headers": `{"ChatGPT-Account-ID":"chosen-workspace"}`, "allow_duplicate": "true"}
+	first := testFolderImportRequest(t, router, key, "stage", "", 0, []string{file("jwt-one", "file-route-one", "fixture-one")}, opts)
+	session := first.Header().Get(accountImportSessionHeader)
+	if first.Code != http.StatusNoContent || session == "" {
+		t.Fatalf("first stage: %d %s", first.Code, first.Body.String())
+	}
+	defer testFolderImportRequest(t, router, key, "cancel", session, 0, nil, nil)
+	if last := testFolderImportRequest(t, router, key, "stage-last", session, 1, []string{file("jwt-two", "file-route-two", "fixture-two")}, nil); last.Code != http.StatusNoContent {
+		t.Fatalf("last stage: %d %s", last.Code, last.Body.String())
+	}
+	for i := range 2 {
+		if prepared := testFolderImportRequest(t, router, key, "prepare", session, i, nil, nil); prepared.Code != http.StatusNoContent {
+			t.Fatalf("prepare %d: %d %s", i, prepared.Code, prepared.Body.String())
+		}
+	}
+	for i := range 2 {
+		got := testFolderImportResult(t, testFolderImportRequest(t, router, key, "commit", session, i, nil, nil))
+		if got.Total != 1 || got.Duplicate != 1 || got.Success != 0 || got.Updated != 0 || got.Failed != 0 {
+			t.Fatalf("batch %d did not skip the routed identity: %+v", i, got)
+		}
+	}
+	if rows, err := db.ListActive(context.Background()); err != nil || len(rows) != 0 {
+		t.Fatalf("conflicting routed identity persisted: rows=%d err=%v", len(rows), err)
+	}
+}
+
+func TestFolderImportBatchSize(t *testing.T) {
+	header := func(size int64) *multipart.FileHeader { return &multipart.FileHeader{Size: size} }
+	atFileLimit := make([]*multipart.FileHeader, 100)
+	for i := range atFileLimit {
+		atFileLimit[i] = header(1)
+	}
+	const MiB = 1 << 20
+	for _, tc := range []struct {
+		files  []*multipart.FileHeader
+		bytes  int64
+		status int
+	}{
+		{atFileLimit, 100, 0},
+		{append(atFileLimit, header(1)), 0, http.StatusBadRequest},
+		{[]*multipart.FileHeader{header(149 * MiB), header(MiB)}, 150 * MiB, 0},
+		{[]*multipart.FileHeader{header(149 * MiB), header(MiB + 1)}, 0, http.StatusRequestEntityTooLarge},
+		{[]*multipart.FileHeader{header(151 * MiB)}, 151 * MiB, 0},
+	} {
+		if bytes, status := folderImportBatchSize(tc.files); bytes != tc.bytes || status != tc.status {
+			t.Fatalf("%d files: got (%d, %d), want (%d, %d)", len(tc.files), bytes, status, tc.bytes, tc.status)
+		}
 	}
 }

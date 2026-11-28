@@ -29,6 +29,7 @@ const (
 	modelBackingAntigravity
 	modelBackingClaude
 	modelBackingKiro
+	modelBackingOpenCode
 )
 
 type scopedModelRecord struct {
@@ -84,6 +85,8 @@ func scopedModelOwner(record *scopedModelRecord) string {
 		return "anthropic"
 	case modelBackingKiro:
 		return "kiro"
+	case modelBackingOpenCode:
+		return "opencode"
 	default:
 		return "codex2api"
 	}
@@ -283,6 +286,12 @@ func (h *Handler) buildScopedModelCatalog(ctx context.Context, row *database.API
 				if record := records[key]; record != nil {
 					record.imageInput = true
 				}
+				addTarget(id)
+			}
+
+		case account.IsOpenCode():
+			for _, id := range OpenCodeAccountModelIDs(account) {
+				addScopedModel(records, id, modelBackingOpenCode, time.Time{}, false)
 				addTarget(id)
 			}
 

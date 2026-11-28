@@ -1,7 +1,7 @@
 package admin
 
 import (
-	"context"
+	"mime/multipart"
 	"net/http"
 	"strconv"
 	"sync"
@@ -22,6 +22,7 @@ const (
 	folderImportMaxSessions = 4
 	folderImportMaxBatches  = 100
 	folderImportMaxFiles    = 100
+	folderImportBatchBytes  = 150 << 20
 	// Shared by all live sessions; includes upload bytes and a charge for parsed records.
 	folderImportMaxBytes = 2 * security.DefaultMaxImportBodySize
 )
@@ -52,9 +53,7 @@ type accountImportFolder struct {
 	batches        [][]importToken
 	proxies        []importProxyPlan
 	plannedProxies []string
-	exportIDs      map[string]bool
-	identities     map[[32]byte]importOAuthIdentityState
-	seen           map[[32]byte]bool
+	identities     *importOAuthIdentityGuard
 }
 
 func (s *accountImportFolderStore) acquire(id string, owner [32]byte, create bool) (string, *accountImportFolder, int) {
@@ -163,7 +162,7 @@ func (h *Handler) importAccountFolder(c *gin.Context) {
 
 	switch phase {
 	case "stage", "stage-last":
-		if folder.sealed || index != len(folder.batches) {
+		if folder.sealed || index != len(folder.batches) || (index == folderImportMaxBatches-1 && phase != "stage-last") {
 			break
 		}
 		keep = h.stageAccountImportBatch(c, folder, phase == "stage-last")
@@ -182,7 +181,7 @@ func (h *Handler) importAccountFolder(c *gin.Context) {
 			proxyPlan = planImportedProxies(tokens)
 			folder.plannedProxies = append(folder.plannedProxies, proxyPlan.urls...)
 		}
-		if !h.prepareAccountImportIdentity(c, tokens, folder.settings, folder.exportIDs, folder.plannedProxies) || c.Request.Context().Err() != nil {
+		if !h.prepareAccountImportIdentity(c, tokens, folder.settings, folder.identities.exportIDs, folder.plannedProxies) || c.Request.Context().Err() != nil {
 			keep = false
 			return
 		}
@@ -198,7 +197,7 @@ func (h *Handler) importAccountFolder(c *gin.Context) {
 			writeError(c, http.StatusRequestEntityTooLarge, "文件夹导入暂存空间不足")
 			return
 		}
-		collectImportOAuthIdentities(folder.identities, tokens, folder.exportIDs)
+		folder.identities.collect(tokens)
 		folder.proxies = append(folder.proxies, proxyPlan)
 		folder.prepared++
 		if folder.prepared == len(folder.batches) {
@@ -210,16 +209,15 @@ func (h *Handler) importAccountFolder(c *gin.Context) {
 		if !folder.sealed || folder.prepared != len(folder.batches) || index != folder.committed || index >= len(folder.batches) {
 			break
 		}
-		proxyCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		outcome, err := h.commitImportedProxyPlan(proxyCtx, folder.proxies[index])
-		cancel()
-		if err != nil {
+		if c.Request.Context().Err() != nil {
 			keep = false
-			writeError(c, http.StatusInternalServerError, "导入代理失败，未写入本批次账号")
 			return
 		}
 		c.Set(importGroupIDsContextKey, folder.groupIDs)
-		h.writeImportedAccounts(c, folder.batches[index], folder.settings, outcome, folder.exportIDs, folder.identities, folder.seen)
+		if !h.commitAccountImportBatch(c, folder.batches[index], folder.settings, folder.identities, &folder.proxies[index]) {
+			keep = false
+			return
+		}
 		folder.batches[index] = nil
 		folder.proxies[index] = importProxyPlan{}
 		folder.committed++
@@ -234,6 +232,12 @@ func (h *Handler) importAccountFolder(c *gin.Context) {
 }
 
 func (h *Handler) stageAccountImportBatch(c *gin.Context, folder *accountImportFolder, last bool) bool {
+	files, err := jsonImportFiles(c)
+	if err != nil {
+		writeError(c, http.StatusBadRequest, err.Error())
+		return false
+	}
+	defer c.Request.MultipartForm.RemoveAll()
 	if len(folder.batches) == 0 {
 		format, settings, ok := h.accountImportOptions(c)
 		if !ok {
@@ -247,19 +251,14 @@ func (h *Handler) stageAccountImportBatch(c *gin.Context, folder *accountImportF
 		folder.settings = settings
 		folder.groupIDs = importGroupIDsFromContext(c)
 	}
-	files, err := jsonImportFiles(c)
-	if err != nil {
-		writeError(c, http.StatusBadRequest, err.Error())
+	fileBytes, status := folderImportBatchSize(files)
+	if status == http.StatusBadRequest {
+		writeError(c, status, "每个文件夹导入批次最多 100 个文件")
 		return false
 	}
-	defer c.Request.MultipartForm.RemoveAll()
-	if len(files) > folderImportMaxFiles {
-		writeError(c, http.StatusBadRequest, "每个文件夹导入批次最多 100 个文件")
+	if status == http.StatusRequestEntityTooLarge {
+		writeError(c, status, "多个文件的导入批次不得超过 150 MiB")
 		return false
-	}
-	var fileBytes int64
-	for _, file := range files {
-		fileBytes += file.Size
 	}
 	s := &h.accountImportFolders
 	if !s.reserve(folder, fileBytes) {
@@ -284,9 +283,21 @@ func (h *Handler) stageAccountImportBatch(c *gin.Context, folder *accountImportF
 	folder.batches = append(folder.batches, tokens)
 	if last {
 		folder.sealed = true
-		folder.exportIDs = conflictingImportChatGPTIDs(folder.batches...)
-		folder.identities = make(map[[32]byte]importOAuthIdentityState)
-		folder.seen = make(map[[32]byte]bool)
+		folder.identities = newImportOAuthIdentityGuard(conflictingImportChatGPTIDs(folder.batches...), folder.settings.customHeaders)
 	}
 	return true
+}
+
+func folderImportBatchSize(files []*multipart.FileHeader) (int64, int) {
+	if len(files) > folderImportMaxFiles {
+		return 0, http.StatusBadRequest
+	}
+	var fileBytes int64
+	for _, file := range files {
+		fileBytes += file.Size
+	}
+	if len(files) > 1 && fileBytes > folderImportBatchBytes {
+		return 0, http.StatusRequestEntityTooLarge
+	}
+	return fileBytes, 0
 }

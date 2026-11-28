@@ -1,5 +1,13 @@
 # Codex2API · saiveen1 fork
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/banner.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/banner-light.svg">
+    <img src="assets/banner.svg" alt="Codex2API" width="100%">
+  </picture>
+</p>
+
 **English** | [中文](README.zh-CN.md)
 
 A personal fork of Codex2API, an OpenAI / Anthropic-compatible gateway. This README focuses on the features and fixes maintained in **[saiveen1/codex2api](https://github.com/saiveen1/codex2api)** rather than repeating the upstream feature catalog.

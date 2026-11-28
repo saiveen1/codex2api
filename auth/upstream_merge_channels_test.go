@@ -9,6 +9,7 @@ import (
 func TestAPIKeyRowAllowsAccountChannelIsolation(t *testing.T) {
 	codex := &Account{DBID: 17, GroupIDs: []int64{3}, PlanType: "free"}
 	kiro := &Account{DBID: 18, UpstreamType: UpstreamKiro, AccessToken: "synthetic-kiro-token", GroupIDs: []int64{3}, PlanType: "free"}
+	opencode := &Account{DBID: 19, UpstreamType: UpstreamOpenCode, APIKey: "synthetic-opencode-key", GroupIDs: []int64{3}, PlanType: "free"}
 	for _, tt := range []struct {
 		name    string
 		channel string
@@ -19,6 +20,9 @@ func TestAPIKeyRowAllowsAccountChannelIsolation(t *testing.T) {
 		{"codex rejects kiro", database.UpstreamChannelCodex, kiro, false},
 		{"kiro accepts kiro", database.UpstreamChannelKiro, kiro, true},
 		{"kiro rejects codex", database.UpstreamChannelKiro, codex, false},
+		{"codex rejects opencode", database.UpstreamChannelCodex, opencode, false},
+		{"opencode accepts opencode", database.UpstreamChannelOpenCode, opencode, true},
+		{"opencode rejects codex", database.UpstreamChannelOpenCode, codex, false},
 		{"web rejects native codex", database.UpstreamChannelChatGPTWeb, codex, false},
 		{"web rejects native kiro", database.UpstreamChannelChatGPTWeb, kiro, false},
 	} {
@@ -51,12 +55,17 @@ func TestChatGPTWebSharedConstraintsPreserveAdmissionBoundary(t *testing.T) {
 	}
 }
 
-func TestSetAPIKeyUpstreamChannelPreservesKiroAndWeb(t *testing.T) {
+func TestSetAPIKeyUpstreamChannelPreservesKiroOpenCodeAndWeb(t *testing.T) {
 	s, codex := chatGPTWebAuthFixture()
 	kiro := &Account{DBID: 18, UpstreamType: UpstreamKiro, AccessToken: "synthetic-kiro-token"}
 	s.SetAPIKeyUpstreamChannel(42, " Kiro ")
 	if s.APIKeyUpstreamChannel(42) != database.UpstreamChannelKiro || !s.APIKeyAllowsAccount(42, kiro) || s.APIKeyAllowsAccount(42, codex) {
 		t.Fatal("runtime key update lost the Kiro channel boundary")
+	}
+	opencode := &Account{DBID: 19, UpstreamType: UpstreamOpenCode, APIKey: "synthetic-opencode-key"}
+	s.SetAPIKeyUpstreamChannel(42, " OpenCode ")
+	if s.APIKeyUpstreamChannel(42) != database.UpstreamChannelOpenCode || !s.APIKeyAllowsAccount(42, opencode) || s.APIKeyAllowsAccount(42, codex) {
+		t.Fatal("runtime key update lost the OpenCode channel boundary")
 	}
 	s.SetAPIKeyUpstreamChannel(42, " ChatGPT_Web ")
 	if s.APIKeyUpstreamChannel(42) != database.UpstreamChannelChatGPTWeb || s.APIKeyAllowsAccount(42, codex) || !s.apiKeyAllowsAccount(42, codex, true) {

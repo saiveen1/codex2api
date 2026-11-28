@@ -1,6 +1,8 @@
 import { useProxyPool } from "../hooks/useProxyPool";
 import ChatGPTWebAccountBadge from "../components/ChatGPTWebAccountBadge";
 import type { ChatGPTWebState } from "../api";
+import { CooldownTimer, UsingCreditsBadge } from "../components/AccountStatusIndicators";
+import AccountResetCreditBadge from "../components/AccountResetCreditBadge";
 import AccountReauthorizationForm from "../components/AccountReauthorizationForm";
 import { parseOAuthCallbackParams } from "../utils/oauthCallback";
 import { copyTextToClipboard } from "../utils/copyTextToClipboard";
@@ -9,9 +11,15 @@ import { AccountCardSurface, AccountCardHeader, AccountCardBody, AccountCardDeta
 import AccountUsageBar from "../components/AccountUsageBar";
 import AccountUAStatus from "../components/AccountUAStatus";
 import APIKeyMultiSelect from "../components/APIKeyMultiSelect";
-import PlanBadge from "../components/AccountPlanBadge";
+import PlanBadge, { isSparkUsagePlan } from "../components/AccountPlanBadge";
 import { isPremiumUsagePlan, normalizePlanType } from "../lib/accountPlans";
-import { sendAccountImportBatches, splitAccountImportFiles } from "../lib/accountImportBatches";
+import {
+  exceedsFolderImportBatchLimit,
+  MAX_FOLDER_IMPORT_BATCHES,
+  runMixedAccountImport,
+  sendAccountImportBatches,
+  splitAccountImportFiles,
+} from "../lib/accountImportBatches";
 import { useIntelligenceBars } from "../hooks/useIntelligenceBars";
 import AccountIntelligenceBar, { AccountIntelligenceActions } from "../components/AccountIntelligenceBar";
 import type { IntelligenceBar } from "../lib/intelligenceCheck";
@@ -54,6 +62,7 @@ import GrokAccounts from "./GrokAccounts";
 import AntigravityAccounts from "./AntigravityAccounts";
 import ClaudeAccounts from "./ClaudeAccounts";
 import KiroAccounts from "./KiroAccounts";
+import OpenCodeAccounts from "./OpenCodeAccounts";
 import { mergeAccountLiveState, useAccountLiveState } from "../hooks/useAccountLiveState";
 import PageHeader from "../components/PageHeader";
 import {
@@ -1138,41 +1147,6 @@ interface AccountRowActions {
   usageRefreshed: () => void;
 }
 
-function formatCountdownRemaining(untilMs: number, nowMs: number): string {
-  const diff = Math.max(0, untilMs - nowMs);
-  if (diff <= 0) return "";
-  const hours = Math.floor(diff / 3600000);
-  const minutes = Math.floor((diff % 3600000) / 60000);
-  const seconds = Math.floor((diff % 60000) / 1000);
-  if (hours > 0) {
-    return `${hours}h ${String(minutes).padStart(2, "0")}m ${String(seconds).padStart(2, "0")}s`;
-  }
-  if (minutes > 0) {
-    return `${minutes}m ${String(seconds).padStart(2, "0")}s`;
-  }
-  return `${seconds}s`;
-}
-
-function useCountdownRemaining(until?: string): string {
-  const [remaining, setRemaining] = useState("");
-
-  useEffect(() => {
-    if (!until) {
-      setRemaining("");
-      return;
-    }
-    const target = new Date(until).getTime();
-    const update = () => {
-      setRemaining(formatCountdownRemaining(target, Date.now()));
-    };
-    update();
-    const id = setInterval(update, 1000);
-    return () => clearInterval(id);
-  }, [until]);
-
-  return remaining;
-}
-
 // memo 边界:宿主 Accounts 组件有上百个 state,任何弹窗/表单/进度条状态变化都会
 // 整树重渲染;行数据没变时这里直接跳过,交互卡顿的大头就在这。
 const AccountTableRow = memo(function AccountTableRow({
@@ -1864,7 +1838,9 @@ export default function Accounts() {
         ? "claude"
         : normalizedPath.endsWith("/accounts/kiro")
           ? "kiro"
-          : "codex";
+          : normalizedPath.endsWith("/accounts/opencode")
+            ? "opencode"
+            : "codex";
   const [webStates, setWebStates] = useState<Record<number, ChatGPTWebState> | null>(null);
   useEffect(() => {
     if (providerView !== "codex") return;
@@ -1900,7 +1876,9 @@ export default function Accounts() {
               ? "/accounts/claude"
               : view === "kiro"
                 ? "/accounts/kiro"
-                : "/accounts",
+                : view === "opencode"
+                  ? "/accounts/opencode"
+                  : "/accounts",
       );
     },
     [navigate],
@@ -4291,10 +4269,11 @@ export default function Accounts() {
     const reader = res.body?.getReader();
     if (!reader) {
       setImportProgress((p) => ({ ...p, done: markDoneOnComplete }));
-      return;
+      return false;
     }
     const decoder = new TextDecoder();
     let buffer = "";
+    let complete = false;
     // 本批最后一次事件的终值,用于结束后累加进 baseline。
     let last = {
       current: 0,
@@ -4326,6 +4305,7 @@ export default function Accounts() {
             proxies_skipped?: number;
             warning?: string;
           };
+          if (event.type === "complete") complete = true;
           if (event.type === "complete" && createdIDs && event.created_ids?.length) {
             createdIDs.push(...event.created_ids);
           }
@@ -4363,7 +4343,7 @@ export default function Accounts() {
         }
       }
     }
-    if (baseline) {
+    if (baseline && complete) {
       baseline.current += last.current;
       baseline.total += last.total;
       baseline.success += last.success;
@@ -4371,6 +4351,7 @@ export default function Accounts() {
       baseline.duplicate += last.duplicate;
       baseline.failed += last.failed;
     }
+    return complete;
   };
 
   const importFiles = async (
@@ -4403,7 +4384,18 @@ export default function Accounts() {
     }
 
     if (!files.length) return false;
+    const isJSON = format === "json" || format === "json_at";
     const batches = splitAccountImportFiles(files);
+    if (exceedsFolderImportBatchLimit(batches, isJSON)) {
+      showToast(
+        t("accounts.importTooManyBatches", {
+          count: batches.length,
+          max: MAX_FOLDER_IMPORT_BATCHES,
+        }),
+        "error",
+      );
+      return false;
+    }
 
     setImporting(true);
     setImportProgress({
@@ -4430,7 +4422,6 @@ export default function Accounts() {
     const importedAccountIDs: number[] = [];
     // 本次导入注册进代理池的代理统计,跨批累加后在结束 toast 里汇报。
     const proxySummary = { imported: 0, skipped: 0, warnings: [] as string[] };
-    const isJSON = format === "json" || format === "json_at";
     // 只有 JSON 系格式的文件才可能携带代理,后端也只对这两种格式认这个开关。
     const carriesFileProxies = importFileProxies && isJSON;
 
@@ -4457,6 +4448,7 @@ export default function Accounts() {
       return formData;
     };
 
+    let completedBatches = 0;
     try {
       const adminKey = getAdminKey();
       const responses = sendAccountImportBatches(
@@ -4474,24 +4466,44 @@ export default function Accounts() {
       for await (const res of responses) {
         // 只有最后一批完成后才标记 done,让进度条在多批之间保持运行态。
         const isLastBatch = ++batchIndex === batches.length;
-        if (res.headers.get("content-type")?.includes("text/event-stream")) {
-          await readImportSSE(
+        if (res.ok && res.headers.get("content-type")?.includes("text/event-stream")) {
+          const complete = await readImportSSE(
             res,
             totals,
             isLastBatch,
             importedAccountIDs,
             proxySummary,
           );
+          if (!complete) {
+            throw new Error(t("accounts.importStreamInterrupted", { defaultValue: "Import stream ended before completion" }));
+          }
+          completedBatches++;
         } else {
-          const data = await res.json();
+          const data = res.ok ? await res.json() : await res.json().catch(() => ({}));
           if (!res.ok) {
-            setImportProgress((p) => ({ ...p, show: false }));
-            showToast(
-              data.error
-                ? t("accounts.importFailedWithReason", { error: data.error })
-                : t("accounts.importFailed"),
-              "error",
-            );
+            if (completedBatches > 0) {
+              setImportProgress({ show: true, ...totals, done: true });
+              void reload();
+              showToast(
+                data.error
+                  ? t("accounts.importPartialFailedWithReason", {
+                      completed: completedBatches,
+                      error: data.error,
+                    })
+                  : t("accounts.importPartialFailed", {
+                      completed: completedBatches,
+                    }),
+                "error",
+              );
+            } else {
+              setImportProgress((p) => ({ ...p, show: false }));
+              showToast(
+                data.error
+                  ? t("accounts.importFailedWithReason", { error: data.error })
+                  : t("accounts.importFailed"),
+                "error",
+              );
+            }
             return false;
           }
           totals.current += data.total ?? 0;
@@ -4506,27 +4518,21 @@ export default function Accounts() {
           if (data.warning && !proxySummary.warnings.includes(data.warning)) {
             proxySummary.warnings.push(data.warning);
           }
+          completedBatches++;
           setImportProgress({ show: true, ...totals, done: isLastBatch });
           if (isLastBatch) void reload();
         }
       }
       // Toast 只有一个槽位,连续调用会互相顶掉——代理结果和告警必须拼进同一条。
+      const parts = [t("accounts.importCompleted")];
       if (carriesFileProxies) {
-        const parts = [
-          t("accounts.importCompleted"),
-          t("accounts.importProxySummary", {
-            imported: proxySummary.imported,
-            skipped: proxySummary.skipped,
-          }),
-          ...proxySummary.warnings,
-        ];
-        showToast(
-          parts.join(" "),
-          proxySummary.warnings.length > 0 ? "error" : "success",
-        );
-      } else {
-        showToast(t("accounts.importCompleted"));
+        parts.push(t("accounts.importProxySummary", {
+          imported: proxySummary.imported,
+          skipped: proxySummary.skipped,
+        }));
       }
+      parts.push(...proxySummary.warnings);
+      showToast(parts.join(" "), proxySummary.warnings.length > 0 ? "error" : "success");
       // 引导只在有新建账号时触发;开关状态由后端判定,前端拿到 enabled=false
       // 就不展示,避免把开关语义复制两份。
       if (importedAccountIDs.length > 0) {
@@ -4534,6 +4540,9 @@ export default function Accounts() {
       }
       return true;
     } catch (error) {
+      if (completedBatches > 0) {
+        void reload();
+      }
       setImportProgress({
         show: true,
         current: Math.max(totals.current, 1),
@@ -4545,7 +4554,12 @@ export default function Accounts() {
         done: true,
       });
       showToast(
-        t("accounts.importFailedWithReason", { error: getErrorMessage(error) }),
+        completedBatches > 0
+          ? t("accounts.importPartialFailedWithReason", {
+              completed: completedBatches,
+              error: getErrorMessage(error),
+            })
+          : t("accounts.importFailedWithReason", { error: getErrorMessage(error) }),
         "error",
       );
       return false;
@@ -4652,12 +4666,12 @@ export default function Accounts() {
         (f) => f.name.split(".").pop()?.toLowerCase() === "json",
       );
 
-      if (jsonFiles.length > 0) {
-        await importFiles(jsonFiles, "json");
-      }
-      if (txtFiles.length > 0) {
-        await importFiles(txtFiles, "txt");
-      }
+      await runMixedAccountImport(
+        jsonFiles.length > 0,
+        txtFiles.length > 0,
+        () => importFiles(jsonFiles, "json"),
+        () => importFiles(txtFiles, "txt"),
+      );
       return;
     }
 
@@ -4677,12 +4691,12 @@ export default function Accounts() {
       }
     }
 
-    if (jsonFiles.length > 0) {
-      await importFiles(jsonFiles, "json");
-    }
-    if (txtFiles.length > 0) {
-      await importFiles(txtFiles, "txt");
-    }
+    await runMixedAccountImport(
+      jsonFiles.length > 0,
+      txtFiles.length > 0,
+      () => importFiles(jsonFiles, "json"),
+      () => importFiles(txtFiles, "txt"),
+    );
   };
 
   const fileImportOptions = {
@@ -4754,14 +4768,16 @@ export default function Accounts() {
       (f) => f.name.split(".").pop()?.toLowerCase() === "json",
     );
 
-    if (jsonFiles.length > 0) {
-      await importFiles(jsonFiles, "json", fileImportOptions);
+    try {
+      await runMixedAccountImport(
+        jsonFiles.length > 0,
+        txtFiles.length > 0,
+        () => importFiles(jsonFiles, "json", fileImportOptions),
+        () => importFiles(txtFiles, "txt", fileImportOptions),
+      );
+    } finally {
+      if (folderInputRef.current) folderInputRef.current.value = "";
     }
-    if (txtFiles.length > 0) {
-      await importFiles(txtFiles, "txt", fileImportOptions);
-    }
-
-    if (folderInputRef.current) folderInputRef.current.value = "";
   };
 
   const handlePasteImport = async () => {
@@ -5376,11 +5392,15 @@ export default function Accounts() {
 
   const handleQuickGroupSave = async () => {
     if (!quickGroupAccount) return;
+    const changes = accountGroupChanges(quickGroupAccount.group_ids ?? [], quickGroupIds);
+    if (!changes.group_ids) {
+      setQuickGroupAccount(null);
+      setQuickGroupIds([]);
+      return;
+    }
     setQuickGroupSubmitting(true);
     try {
-      await api.updateAccountScheduler(quickGroupAccount.id, {
-        group_ids: quickGroupIds,
-      });
+      await api.updateAccountScheduler(quickGroupAccount.id, changes);
       showToast(t("accounts.groupQuickSaveDone"));
       await Promise.all([reload(), reloadGroups()]);
       setQuickGroupAccount(null);
@@ -6398,14 +6418,19 @@ export default function Accounts() {
           ["antigravity", t("accounts.providerViewAntigravity")],
           ["claude", t("accounts.providerViewClaude")],
           ["kiro", t("accounts.providerViewKiro")],
+          ["opencode", t("accounts.providerViewOpenCode", { defaultValue: "OpenCode" })],
         ] as const
       ).filter(([key]) => visibleChannels.includes(key)),
     [t, visibleChannels],
   );
+  const providerSwitcherMaxWidth = Math.max(260, providerSwitcherOptions.length * 144);
   const providerSwitcher = useMemo(() => (
     <div
-      className="relative grid w-full max-w-[680px] items-center rounded-lg border border-border bg-muted/40 p-0.5"
-      style={{ gridTemplateColumns: `repeat(${providerSwitcherOptions.length}, minmax(0, 1fr))` }}
+      className="relative grid w-full max-w-full items-center rounded-lg border border-border bg-muted/40 p-0.5"
+      style={{
+        maxWidth: `${providerSwitcherMaxWidth}px`,
+        gridTemplateColumns: `repeat(${providerSwitcherOptions.length}, minmax(0, 1fr))`,
+      }}
     >
       <span
         aria-hidden
@@ -6421,8 +6446,9 @@ export default function Accounts() {
           type="button"
           onClick={() => setProviderView(key)}
           aria-pressed={providerView === key}
+          title={label}
           className={cn(
-            "relative z-10 inline-flex min-w-0 items-center justify-center gap-1 rounded-md px-1.5 py-2 text-xs font-semibold transition-all duration-200 active:scale-[0.97] sm:gap-2 sm:px-3 sm:text-sm",
+            "relative z-10 inline-flex min-w-0 items-center justify-center gap-1 rounded-md px-1.5 py-2 text-xs font-semibold transition-all duration-200 active:scale-[0.97] sm:gap-1.5 sm:px-2.5 sm:text-sm",
             providerView === key
               ? "text-foreground"
               : "text-muted-foreground opacity-75 grayscale hover:opacity-100 hover:grayscale-0 hover:text-foreground",
@@ -6433,7 +6459,7 @@ export default function Accounts() {
         </button>
       ))}
     </div>
-  ), [providerView, setProviderView, t, providerSwitcherOptions]);
+  ), [providerView, setProviderView, t, providerSwitcherOptions, providerSwitcherMaxWidth]);
 
   if (providerView === "grok") {
     // key 触发渠道切换时整块内容淡入过渡，切换器由 headerSlot 常驻不闪。
@@ -6492,6 +6518,14 @@ export default function Accounts() {
     return (
       <div key="provider-kiro" className="animate-channel-switch-in">
         <KiroAccounts headerSlot={providerSwitcher} />
+      </div>
+    );
+  }
+
+  if (providerView === "opencode") {
+    return (
+      <div key="provider-opencode" className="animate-channel-switch-in">
+        <OpenCodeAccounts headerSlot={providerSwitcher} />
       </div>
     );
   }
@@ -6562,8 +6596,13 @@ export default function Accounts() {
             actionsBelow
             autoRefresh={accountAutoRefresh}
             titleAdornment={
-              <div className="flex max-w-full flex-wrap items-center gap-2">
-                <div className="min-w-0 max-w-full">{providerSwitcher}</div>
+              <div className="flex w-full max-w-full flex-wrap items-center gap-2">
+                <div
+                  className="w-full min-w-0 max-w-full"
+                  style={{ maxWidth: `${providerSwitcherMaxWidth}px` }}
+                >
+                  {providerSwitcher}
+                </div>
                 <Select
                   className="w-auto shrink-0"
                   compact
@@ -13018,26 +13057,6 @@ function getSchedulerPriority(account: AccountRow): number {
     : 0;
 }
 
-// UsingCreditsBadge 紧跟在限流徽章后面：账号显示仍是「限流」（用量窗口客观上确实打满了），
-// 这个积分徽章表示"正在用积分顶替限流，因此仍在参与调度"。
-// 后端 using_credits 已经算过全部前提（两个开关 + 当下确有余额 + 窗口真打满），
-// 这里只负责显示，不重算，避免两边判定漂移。
-function UsingCreditsBadge({ account }: { account: AccountRow }) {
-  const { t } = useTranslation();
-  if (!account.using_credits) return null;
-  // 纯图标：余额已经在邮箱下方的徽章里显示过，这里再写一遍是重复信息，
-  // 而且会把「限流 | 7d」和倒计时之间撑开。语义靠 title / aria-label 承载。
-  return (
-    <span
-      className="inline-flex size-5 shrink-0 items-center justify-center rounded-md border border-teal-500/30 bg-teal-500/10 text-teal-700 dark:text-teal-300"
-      title={t("accounts.usingCreditsBadgeTooltip")}
-      aria-label={t("accounts.usingCreditsBadge")}
-    >
-      <Coins className="size-3" />
-    </span>
-  );
-}
-
 function SchedulerPriorityBadge({ account }: { account: AccountRow }) {
   const { t } = useTranslation();
   const priority = getSchedulerPriority(account);
@@ -13095,10 +13114,6 @@ function isActiveAutoPauseWindowReached(
     return false;
   }
   return value / 100 >= threshold;
-}
-
-function isSparkUsagePlan(planType?: string): boolean {
-  return normalizePlanType(planType) === "pro";
 }
 
 type RateLimitWindow = "5h" | "7d";
@@ -14086,17 +14101,7 @@ function AccountMobileCard({
                 </>
               )}
               <DaybreakBadge models={account.daybreak_models} />
-              {isFullCard && resetCredits > 0 && (
-                <button
-                  type="button"
-                  onClick={onUsage}
-                  className="codex-account-card__flag codex-account-card__flag--clickable"
-                  title={t("accounts.resetCreditsBadge", { count: resetCredits })}
-                >
-                  <RotateCcw className="size-3" />
-                  {resetCredits}
-                </button>
-              )}
+              {isFullCard && <AccountResetCreditBadge count={resetCredits} onClick={onUsage} />}
               {isFullCard && creditBalance !== null && (
                 <button
                   type="button"
@@ -15024,23 +15029,6 @@ function AccountStatusCountdown({ account }: { account: AccountRow }) {
   const until = getAccountStatusCountdownUntil(account);
   if (!until) return null;
   return <CooldownTimer until={until} />;
-}
-
-// 冷却倒计时组件
-function CooldownTimer({ until }: { until: string }) {
-  const remaining = useCountdownRemaining(until);
-  const title = formatBeijingTime(until);
-
-  if (!remaining) return null;
-  return (
-    <span
-      className="inline-flex h-6 min-w-[112px] shrink-0 items-center justify-center gap-1.5 rounded-full bg-amber-50 px-2 text-[11px] font-mono leading-none tabular-nums text-amber-700 ring-1 ring-inset ring-amber-200/70 dark:bg-amber-950/40 dark:text-amber-300 dark:ring-amber-400/20"
-      title={title}
-    >
-      <Hourglass className="size-3 shrink-0" aria-hidden="true" />
-      {remaining}
-    </span>
-  );
 }
 
 // 自助提交待审核面板:列出 enabled=false 且带 self-service 标签的账号,

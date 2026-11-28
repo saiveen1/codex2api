@@ -254,6 +254,7 @@ func (db *DB) writeCodexCredentials(ctx context.Context, tx *sql.Tx, row Account
 	if advance {
 		status = ", status='active', error_message=''"
 		if preserveUnauthorized {
+			// Credential publication is not proof that the upstream 401 is gone.
 			status = ", status=CASE WHEN cooldown_reason='unauthorized' THEN status ELSE 'active' END" +
 				", error_message=CASE WHEN cooldown_reason='unauthorized' THEN error_message ELSE '' END"
 		}
@@ -299,7 +300,8 @@ func (db *DB) ClearCodexAuthorizationCooldown(ctx context.Context, id, generatio
 		}
 		row := AccountRow{Credentials: decodeCredentials(credentials)}
 		upstream := strings.ToLower(strings.TrimSpace(row.GetCredential("upstream_type")))
-		if !currentUntil.Valid || !currentUntil.Time.Equal(until) || (upstream != "" && upstream != "codex") || row.GetCredential("access_token") != accessToken {
+		if !currentUntil.Valid || !currentUntil.Time.Equal(until) || (upstream != "" && upstream != "codex") ||
+			strings.EqualFold(strings.TrimSpace(row.GetCredential("auth_mode")), "agentIdentity") || row.GetCredential("access_token") != accessToken {
 			return nil
 		}
 		if _, err = tx.ExecContext(ctx, `UPDATE accounts SET cooldown_reason='', cooldown_until=NULL, error_message='', updated_at=CURRENT_TIMESTAMP WHERE id=$1`, id); err != nil {

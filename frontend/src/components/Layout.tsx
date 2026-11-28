@@ -1,10 +1,10 @@
 import { type CSSProperties, type PropsWithChildren, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { NavLink, useLocation } from 'react-router-dom'
-import { LayoutDashboard, Users, Activity, Settings, Server, Languages, Globe, BookOpen, KeyRound, Image as ImageIcon, ShieldAlert, ExternalLink, ChevronLeft, Palette, Sun, Moon, LogOut, Download, Loader2, RefreshCw, Menu, X, CircleDollarSign, Braces, FlaskConical, RadioTower } from 'lucide-react'
+import { LayoutDashboard, Users, Activity, Settings, Server, Languages, Globe, BookOpen, KeyRound, Image as ImageIcon, ShieldAlert, ChevronLeft, Palette, Sun, Moon, LogOut, Menu, X, CircleDollarSign, Braces, FlaskConical, RadioTower, Search } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import { api, resetAdminAuthState } from '../api'
-import { DEFAULT_SITE_LOGO, isBrandingVideo, useBranding } from '../branding'
+import { isBrandingVideo, useBranding } from '../branding'
 import { useVersionCheck } from '../hooks/useVersionCheck'
 import { buildVersionLabel } from '../lib/buildVersion'
 import { useTheme } from '../hooks/useTheme'
@@ -12,35 +12,51 @@ import { useToast } from '../hooks/useToast'
 import { getErrorMessage } from '../utils/error'
 import SecurityBanner from './SecurityBanner'
 import GrokImportProgressHost from './GrokImportProgressHost'
+import CommandPalette from './CommandPalette'
+import SystemUpdateModal from './SystemUpdateModal'
+import { GlideMenu } from '@/components/ui/beautiful'
 import { cn } from '@/lib/utils'
 import { CinematicThemeSwitcher } from '@/components/ui/cinematic-theme-switcher'
+
+type NavGroupId = 'overview' | 'assets' | 'tools' | 'system'
 
 type NavDef = {
   to: string
   labelKey: string
   icon: ReactNode
+  group: NavGroupId
   end?: boolean
   activePrefix?: string
 }
 
+const navGroups: readonly { id: NavGroupId; labelKey: string }[] = [
+  { id: 'overview', labelKey: 'nav.group.overview' },
+  { id: 'assets', labelKey: 'nav.group.assets' },
+  { id: 'tools', labelKey: 'nav.group.tools' },
+  { id: 'system', labelKey: 'nav.group.system' },
+]
+
 const navDefs: NavDef[] = [
-  { to: '/', labelKey: 'nav.dashboard', icon: <LayoutDashboard className="size-[18px]" />, end: true },
-  { to: '/accounts', labelKey: 'nav.accounts', icon: <Users className="size-[18px]" /> },
-  { to: '/gateways', labelKey: 'nav.gateways', icon: <RadioTower className="size-[18px]" /> },
-  { to: '/api-keys', labelKey: 'nav.apiKeys', icon: <KeyRound className="size-[18px]" /> },
-  { to: '/proxies', labelKey: 'nav.proxies', icon: <Globe className="size-[18px]" /> },
-  { to: '/images/studio', labelKey: 'nav.images', icon: <ImageIcon className="size-[18px]" />, activePrefix: '/images' },
-  { to: '/intelligence-check', labelKey: 'nav.intelligenceCheck', icon: <FlaskConical className="size-[18px]" /> },
-  { to: '/quality-test', labelKey: 'nav.qualityTest', icon: <FlaskConical className="size-[18px]" /> },
-  { to: '/prompt-filter/overview', labelKey: 'nav.promptFilter', icon: <ShieldAlert className="size-[18px]" />, activePrefix: '/prompt-filter' },
-  { to: '/ops/overview', labelKey: 'nav.ops', icon: <Server className="size-[18px]" />, activePrefix: '/ops' },
-  { to: '/usage', labelKey: 'nav.usage', icon: <Activity className="size-[18px]" /> },
-  { to: '/channel-monitor', labelKey: 'nav.channelMonitor', icon: <RadioTower className="size-[18px]" /> },
-  { to: '/model-pricing', labelKey: 'nav.modelPricing', icon: <CircleDollarSign className="size-[18px]" /> },
-  { to: '/payload-rules/editor', labelKey: 'nav.payloadRules', icon: <Braces className="size-[18px]" />, activePrefix: '/payload-rules' },
-  { to: '/theme', labelKey: 'nav.theme', icon: <Palette className="size-[18px]" /> },
-  { to: '/settings', labelKey: 'nav.settings', icon: <Settings className="size-[18px]" /> },
-  { to: '/docs', labelKey: 'nav2.docs', icon: <BookOpen className="size-[18px]" /> },
+  { to: '/', labelKey: 'nav.dashboard', icon: <LayoutDashboard className="size-[17px] shrink-0" />, group: 'overview', end: true },
+  { to: '/usage', labelKey: 'nav.usage', icon: <Activity className="size-[17px] shrink-0" />, group: 'overview' },
+  { to: '/channel-monitor', labelKey: 'nav.channelMonitor', icon: <RadioTower className="size-[17px] shrink-0" />, group: 'overview' },
+  { to: '/ops/overview', labelKey: 'nav.ops', icon: <Server className="size-[17px] shrink-0" />, group: 'overview', activePrefix: '/ops' },
+
+  { to: '/accounts', labelKey: 'nav.accounts', icon: <Users className="size-[17px] shrink-0" />, group: 'assets' },
+  { to: '/gateways', labelKey: 'nav.gateways', icon: <RadioTower className="size-[17px] shrink-0" />, group: 'assets' },
+  { to: '/api-keys', labelKey: 'nav.apiKeys', icon: <KeyRound className="size-[17px] shrink-0" />, group: 'assets' },
+  { to: '/proxies', labelKey: 'nav.proxies', icon: <Globe className="size-[17px] shrink-0" />, group: 'assets' },
+  { to: '/model-pricing', labelKey: 'nav.modelPricing', icon: <CircleDollarSign className="size-[17px] shrink-0" />, group: 'assets' },
+
+  { to: '/images/studio', labelKey: 'nav.images', icon: <ImageIcon className="size-[17px] shrink-0" />, group: 'tools', activePrefix: '/images' },
+  { to: '/intelligence-check', labelKey: 'nav.intelligenceCheck', icon: <FlaskConical className="size-[17px] shrink-0" />, group: 'tools' },
+  { to: '/quality-test', labelKey: 'nav.qualityTest', icon: <FlaskConical className="size-[17px] shrink-0" />, group: 'tools' },
+  { to: '/prompt-filter/overview', labelKey: 'nav.promptFilter', icon: <ShieldAlert className="size-[17px] shrink-0" />, group: 'tools', activePrefix: '/prompt-filter' },
+  { to: '/payload-rules/editor', labelKey: 'nav.payloadRules', icon: <Braces className="size-[17px] shrink-0" />, group: 'tools', activePrefix: '/payload-rules' },
+
+  { to: '/theme', labelKey: 'nav.theme', icon: <Palette className="size-[17px] shrink-0" />, group: 'system' },
+  { to: '/settings', labelKey: 'nav.settings', icon: <Settings className="size-[17px] shrink-0" />, group: 'system' },
+  { to: '/docs', labelKey: 'nav2.docs', icon: <BookOpen className="size-[17px] shrink-0" />, group: 'system' },
 ]
 
 // Explicit mobile primary order: dashboard → accounts → usage → ops.
@@ -55,14 +71,17 @@ export default function Layout({ children }: PropsWithChildren) {
   const location = useLocation()
   const { t, i18n } = useTranslation()
   const { currentVersion, frontendVersion, versionMismatch, isCustomBuild, hasUpdate, latestVersion, updateInfo, refreshVersion } = useVersionCheck(location.pathname)
-  const { siteName, siteLogo, backgroundImage, backgroundOpacity, backgroundBlur, backgroundGlassOpacity, backgroundGlassBlur } = useBranding()
+  const { siteName, siteLogo, defaultLogo, backgroundImage, backgroundOpacity, backgroundBlur, backgroundGlassOpacity, backgroundGlassBlur } = useBranding()
   const { theme, toggle } = useTheme()
   const { showToast } = useToast()
   const [spinning, setSpinning] = useState(false)
-  const logoSrc = siteLogo || DEFAULT_SITE_LOGO
-  const [showVersionPopover, setShowVersionPopover] = useState(false)
+  const logoSrc = siteLogo || defaultLogo
+  const [showUpdateModal, setShowUpdateModal] = useState(false)
+  const [checkingUpdate, setCheckingUpdate] = useState(false)
+  const [showCheckFeedback, setShowCheckFeedback] = useState(false)
   const [updatingVersion, setUpdatingVersion] = useState(false)
   const [restartingAfterUpdate, setRestartingAfterUpdate] = useState(false)
+  const [updateError, setUpdateError] = useState<string | null>(null)
   const restartPollRef = useRef<number | null>(null)
   const restartPollActiveRef = useRef(false)
   // 侧栏折叠状态。lg+ 屏才生效;collapsed=true 时只显示 icon,列宽从 264 → 64。
@@ -76,6 +95,18 @@ export default function Layout({ children }: PropsWithChildren) {
     }
   })
   const [mobileMoreOpen, setMobileMoreOpen] = useState(false)
+  const [commandOpen, setCommandOpen] = useState(false)
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
+        event.preventDefault()
+        setCommandOpen((prev) => !prev)
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [])
   const toggleSidebarCollapsed = () => {
     setSidebarCollapsed((prev) => {
       const next = !prev
@@ -87,14 +118,10 @@ export default function Layout({ children }: PropsWithChildren) {
       return next
     })
   }
-  const versionPopoverRef = useRef<HTMLDivElement | null>(null)
-  const versionButtonRef = useRef<HTMLButtonElement | null>(null)
-  const [versionPopoverPos, setVersionPopoverPos] = useState<{ top: number; left: number } | null>(null)
   const releaseURL = updateInfo?.release_url || (latestVersion
     ? `https://github.com/james-6-23/codex2api/releases/tag/${encodeURIComponent(latestVersion)}`
     : undefined)
-  const canApplyUpdate = hasUpdate && updateInfo?.has_update === true && updateInfo.supported !== false
-  const updateUnavailableReason = updateInfo?.unsupported_reason
+  const canApplyUpdate = !checkingUpdate && hasUpdate && updateInfo?.has_update === true && updateInfo.supported !== false
 
   const stopRestartPolling = useCallback(() => {
     restartPollActiveRef.current = false
@@ -140,9 +167,48 @@ export default function Layout({ children }: PropsWithChildren) {
     scheduleNext(2500)
   }, [stopRestartPolling, showToast, t])
 
+  const openUpdateModal = () => {
+    setShowUpdateModal(true)
+    if (updateInfo || checkingUpdate) return
+    setCheckingUpdate(true)
+    void refreshVersion(true, { includeDev: true }).finally(() => setCheckingUpdate(false))
+  }
+
+  const handleCheckUpdates = async () => {
+    if (checkingUpdate || updatingVersion || restartingAfterUpdate) return
+    setCheckingUpdate(true)
+    setUpdateError(null)
+    try {
+      const info = await refreshVersion(true, { includeDev: true, forceUpstream: true })
+      if (!info) {
+        showToast(t('systemUpdate.feedback.checkFailed'), 'error')
+      } else if (!info.warning) {
+        setShowCheckFeedback(true)
+      }
+    } catch (error) {
+      showToast(getErrorMessage(error, t('systemUpdate.feedback.checkFailed')), 'error')
+    } finally {
+      setCheckingUpdate(false)
+    }
+  }
+
+  useEffect(() => {
+    if (!showCheckFeedback) return
+    setShowCheckFeedback(false)
+    // Use the effective version after the health probe, not the raw release response.
+    if (isCustomBuild) {
+      showToast(t('common.versionCustomBuildHint'), 'info')
+    } else if (latestVersion) {
+      showToast(hasUpdate
+        ? t('systemUpdate.feedback.available', { version: latestVersion })
+        : t('systemUpdate.feedback.upToDate'), 'success')
+    }
+  }, [hasUpdate, isCustomBuild, latestVersion, showCheckFeedback, showToast, t])
+
   const handleApplyUpdate = async () => {
     if (!canApplyUpdate || updatingVersion || restartingAfterUpdate) return
     setUpdatingVersion(true)
+    setUpdateError(null)
     try {
       const result = await api.performSystemUpdate()
       showToast(result.message || t('common.updateApplied'), 'success')
@@ -150,52 +216,16 @@ export default function Layout({ children }: PropsWithChildren) {
       if (result.restarting) {
         pollForUpdatedVersion(result.latest_version)
       } else {
-        void refreshVersion(true)
+        void refreshVersion(true, { includeDev: true })
       }
     } catch (error) {
-      showToast(getErrorMessage(error, t('common.updateFailed')), 'error')
+      const message = getErrorMessage(error, t('common.updateFailed'))
+      setUpdateError(message)
+      showToast(message, 'error')
     } finally {
       setUpdatingVersion(false)
     }
   }
-
-  useEffect(() => {
-    if (showVersionPopover && hasUpdate && !updateInfo) {
-      void refreshVersion(true)
-    }
-  }, [showVersionPopover, hasUpdate, updateInfo, refreshVersion])
-
-  useEffect(() => {
-    if (!showVersionPopover) return
-
-    const updatePosition = () => {
-      const rect = versionButtonRef.current?.getBoundingClientRect()
-      if (!rect) return
-      setVersionPopoverPos({ top: rect.bottom + 8, left: Math.max(8, Math.min(rect.left, window.innerWidth - 248)) })
-    }
-    updatePosition()
-
-    const handlePointerDown = (event: PointerEvent) => {
-      const target = event.target instanceof Node ? event.target : null
-      if (target && versionPopoverRef.current?.contains(target)) return
-      if (target && versionButtonRef.current?.contains(target)) return
-      setShowVersionPopover(false)
-    }
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') setShowVersionPopover(false)
-    }
-
-    document.addEventListener('pointerdown', handlePointerDown)
-    document.addEventListener('keydown', handleKeyDown)
-    window.addEventListener('resize', updatePosition)
-    window.addEventListener('scroll', updatePosition, true)
-    return () => {
-      document.removeEventListener('pointerdown', handlePointerDown)
-      document.removeEventListener('keydown', handleKeyDown)
-      window.removeEventListener('resize', updatePosition)
-      window.removeEventListener('scroll', updatePosition, true)
-    }
-  }, [showVersionPopover])
 
   useEffect(() => stopRestartPolling, [stopRestartPolling])
 
@@ -332,6 +362,35 @@ export default function Layout({ children }: PropsWithChildren) {
   return (
     <div className="relative min-h-dvh">
       <GrokImportProgressHost />
+      <CommandPalette
+        open={commandOpen}
+        onClose={() => setCommandOpen(false)}
+        onToggleLang={toggleLang}
+      />
+      <SystemUpdateModal
+        open={showUpdateModal}
+        onOpenChange={(nextOpen) => {
+          setShowUpdateModal(nextOpen)
+          if (!nextOpen) setUpdateError(null)
+        }}
+        siteName={siteName}
+        logoSrc={logoSrc}
+        currentVersion={currentVersion}
+        frontendVersion={frontendVersion}
+        versionMismatch={versionMismatch}
+        isCustomBuild={isCustomBuild}
+        hasUpdate={hasUpdate}
+        latestVersion={latestVersion}
+        updateInfo={updateInfo}
+        releaseURL={releaseURL}
+        checking={checkingUpdate}
+        updatingVersion={updatingVersion}
+        restartingAfterUpdate={restartingAfterUpdate}
+        updateError={updateError}
+        canApplyUpdate={canApplyUpdate}
+        onCheckUpdates={() => { void handleCheckUpdates() }}
+        onApplyUpdate={() => { void handleApplyUpdate() }}
+      />
       {backgroundImage ? (
         <div aria-hidden="true" className="pointer-events-none fixed inset-0 z-0 overflow-hidden">
           {isBackgroundVideo ? (
@@ -382,186 +441,132 @@ export default function Layout({ children }: PropsWithChildren) {
                     <div className="relative w-fit">
                       <button
                         type="button"
-                        aria-expanded={showVersionPopover}
-                        aria-controls={showVersionPopover ? 'version-details' : undefined}
+                        aria-haspopup="dialog"
+                        aria-expanded={showUpdateModal}
+                        aria-controls={showUpdateModal ? 'version-details' : undefined}
                         className="relative inline-flex cursor-pointer items-center rounded-md bg-primary/10 px-1.5 py-0.5 text-[10px] font-bold text-primary ring-1 ring-primary/10 transition-colors hover:bg-primary/15"
                         title={versionMismatch ? t('common.versionMismatch') : hasUpdate && latestVersion ? t('common.newVersionAvailable', { version: latestVersion }) : undefined}
                         tabIndex={sidebarCollapsed ? -1 : 0}
-                        onClick={(event) => {
-                          versionButtonRef.current = event.currentTarget
-                          setShowVersionPopover((current) => !current)
-                        }}
+                        onClick={openUpdateModal}
                       >
                         {buildVersionLabel(currentVersion)}
                         {(hasUpdate || versionMismatch) && (
                           <span aria-hidden="true" className={cn('absolute -top-1.5 left-1/2 size-2.5 -translate-x-1/2 rounded-full shadow-sm ring-2 ring-[hsl(var(--sidebar-background))]', hasUpdate ? 'bg-red-500 animate-pulse' : 'bg-amber-500')} />
                         )}
                       </button>
-                      {showVersionPopover && versionPopoverPos && createPortal(
-                        <div
-                          id="version-details"
-                          ref={versionPopoverRef}
-                          style={{ position: 'fixed', top: versionPopoverPos.top, left: versionPopoverPos.left }}
-                          className="z-[100] w-[240px] rounded-lg border border-border bg-popover p-3 text-left shadow-xl"
-                        >
-                          <div className="text-[13px] font-semibold text-foreground">
-                            {isCustomBuild
-                              ? t('common.versionCustomBuild')
-                              : latestVersion
-                                ? hasUpdate
-                                  ? t('common.newVersionAvailable', { version: latestVersion })
-                                  : t('common.versionLatest')
-                                : t('common.versionChecking')}
-                          </div>
-                          <div className="mt-1 break-words text-[11px] text-muted-foreground">
-                            {t('common.currentVersion', { version: currentVersion })}
-                          </div>
-                          {isCustomBuild && (
-                            <div role="status" className="mt-3 rounded-md border border-border bg-muted/50 px-2.5 py-2 text-[11px] leading-relaxed text-muted-foreground">
-                              {t('common.versionCustomBuildHint')}
-                            </div>
-                          )}
-                          {versionMismatch && (
-                            <>
-                              <div className="mt-1 break-words text-[11px] text-muted-foreground">
-                                {t('common.frontendBuildVersion', { version: frontendVersion })}
-                              </div>
-                              <div role="status" className="mt-3 rounded-md border border-amber-500/25 bg-amber-500/10 px-2.5 py-2 text-[11px] font-medium leading-relaxed text-amber-700 dark:text-amber-300">
-                                {t('common.versionMismatch')}
-                              </div>
-                            </>
-                          )}
-                          {latestVersion && (
-                            <div className="mt-1 text-[11px] text-muted-foreground">
-                              {t('common.latestVersion', { version: latestVersion })}
-                            </div>
-                          )}
-                          {hasUpdate && updateUnavailableReason && (
-                            <div className="mt-3 rounded-md border border-amber-500/25 bg-amber-500/10 px-2.5 py-2 text-[11px] font-medium leading-relaxed text-amber-700 dark:text-amber-300">
-                              {updateUnavailableReason}
-                            </div>
-                          )}
-                          {hasUpdate && updateInfo?.warning && (
-                            <div className="mt-3 rounded-md border border-amber-500/25 bg-amber-500/10 px-2.5 py-2 text-[11px] font-medium leading-relaxed text-amber-700 dark:text-amber-300">
-                              {updateInfo.warning}
-                            </div>
-                          )}
-                          {hasUpdate && (
-                            <button
-                              type="button"
-                              className="mt-3 inline-flex w-full items-center justify-center gap-1.5 rounded-md bg-primary px-2.5 py-1.5 text-[12px] font-semibold text-primary-foreground transition-colors hover:bg-primary/90 disabled:cursor-not-allowed disabled:opacity-60"
-                              disabled={!canApplyUpdate || updatingVersion || restartingAfterUpdate}
-                              title={!canApplyUpdate ? updateUnavailableReason : undefined}
-                              onClick={handleApplyUpdate}
-                            >
-                              {restartingAfterUpdate ? (
-                                <RefreshCw className="size-3.5 animate-spin" />
-                              ) : updatingVersion ? (
-                                <Loader2 className="size-3.5 animate-spin" />
-                              ) : (
-                                <Download className="size-3.5" />
-                              )}
-                              {restartingAfterUpdate
-                                ? t('common.restarting')
-                                : updatingVersion
-                                  ? t('common.updating')
-                                  : t('common.updateNow')}
-                            </button>
-                          )}
-                          {releaseURL && (
-                            <a
-                              href={releaseURL}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              className="mt-3 inline-flex w-full items-center justify-center gap-1.5 rounded-md border border-primary/20 bg-primary/10 px-2.5 py-1.5 text-[12px] font-semibold text-primary transition-colors hover:bg-primary/15"
-                              onClick={() => setShowVersionPopover(false)}
-                            >
-                              {t('common.viewReleaseNotes')}
-                              <ExternalLink className="size-3.5" />
-                            </a>
-                          )}
-                        </div>,
-                        document.body,
-                      )}
                     </div>
                   </div>
                 </div>
               </div>
             </div>
 
-            {/* Collapse toggle: 嵌入 brand 与 nav 之间,展开态显示文字,收起态只显示箭头 */}
-            <button
-              type="button"
-              onClick={toggleSidebarCollapsed}
-              title={sidebarCollapsed ? t('common.expandSidebar') : t('common.collapseSidebar')}
-              aria-label={sidebarCollapsed ? t('common.expandSidebar') : t('common.collapseSidebar')}
-              className={`mt-3 flex items-center min-h-9 rounded-lg text-[12px] font-semibold text-muted-foreground hover:bg-muted/60 hover:text-foreground transition-[background-color,color,padding] ${containerEase} ${
-                sidebarCollapsed ? 'justify-center px-2 py-2' : 'gap-2 px-3 py-2'
-              }`}
-            >
-              <ChevronLeft
-                className={`size-4 transition-transform ${containerEase} ${
-                  sidebarCollapsed ? 'rotate-180' : 'rotate-0'
-                }`}
-              />
-              <span
-                className={`overflow-hidden whitespace-nowrap transition-[max-width,opacity] ${textEase} ${textRevealDelay} ${
-                  sidebarCollapsed ? 'max-w-0 opacity-0' : 'max-w-[160px] opacity-100'
-                }`}
+            {/* Quick search (Cmd+K) & Collapse toggle */}
+            <div className={`mt-3 flex ${sidebarCollapsed ? 'flex-col items-center gap-1' : 'items-center gap-1.5'}`}>
+              <button
+                type="button"
+                onClick={() => setCommandOpen(true)}
+                title={`${t('nav.quickSearch')} (⌘K)`}
+                aria-label={t('nav.quickSearch')}
+                className={cn(
+                  'flex min-h-9 items-center rounded-lg border border-border/75 bg-background/70 text-[12px] text-muted-foreground shadow-2xs transition-[background-color,color,border-color,padding] hover:border-border hover:bg-background hover:text-foreground dark:bg-white/[0.03] dark:hover:bg-white/[0.06]',
+                  containerEase,
+                  sidebarCollapsed ? 'size-9 justify-center px-0' : 'min-w-0 flex-1 justify-between gap-2 px-2.5',
+                )}
               >
-                {t('common.collapseSidebar')}
-              </span>
-            </button>
-
-            {/* Nav */}
-            <nav className="flex min-h-0 flex-1 flex-col gap-1 overflow-y-auto pt-3 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden" aria-label="Main navigation">
-              <span
-                className={`mb-1 overflow-hidden whitespace-nowrap px-2 text-[11px] font-bold uppercase text-muted-foreground transition-[max-height,opacity,margin] ${textEase} ${textRevealDelay} ${
-                  sidebarCollapsed ? 'mb-0 max-h-0 opacity-0' : 'max-h-5 opacity-100'
-                }`}
-                aria-hidden={sidebarCollapsed}
-              >
-                {t('nav.console')}
-              </span>
-              {navDefs.map((item) => {
-                const active = isNavActive(item)
-                const label = t(item.labelKey)
-                return (
-                  <NavLink
-                    key={item.to}
-                    to={item.to}
-                    end={item.end}
-                    title={sidebarCollapsed ? label : undefined}
-                    className={cn(
-                      'relative flex min-h-10 items-center rounded-xl border text-[14px] font-semibold transition-[background-color,color,border-color,padding,gap]',
-                      containerEase,
-                      sidebarCollapsed ? 'justify-center px-2 py-2' : 'gap-2.5 px-3 py-2',
-                      active
-                        ? 'border-primary/20 bg-primary/10 text-primary'
-                        : 'border-transparent text-muted-foreground hover:bg-muted/60 hover:text-foreground',
-                    )}
+                <span className="flex min-w-0 items-center gap-2">
+                  <Search className="size-3.5 shrink-0" />
+                  <span
+                    className={`truncate whitespace-nowrap transition-[max-width,opacity] ${textEase} ${textRevealDelay} ${
+                      sidebarCollapsed ? 'max-w-0 opacity-0' : 'max-w-[130px] opacity-100'
+                    }`}
                   >
-                    {active ? (
+                    {t('nav.quickSearch')}
+                  </span>
+                </span>
+                {!sidebarCollapsed ? (
+                  <kbd className="shrink-0 rounded border border-border/80 bg-muted/60 px-1.5 py-0.5 font-mono text-[10px] leading-none text-muted-foreground">
+                    ⌘K
+                  </kbd>
+                ) : null}
+              </button>
+              <button
+                type="button"
+                onClick={toggleSidebarCollapsed}
+                title={sidebarCollapsed ? t('common.expandSidebar') : t('common.collapseSidebar')}
+                aria-label={sidebarCollapsed ? t('common.expandSidebar') : t('common.collapseSidebar')}
+                className="flex size-9 shrink-0 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-muted/60 hover:text-foreground"
+              >
+                <ChevronLeft
+                  className={`size-4 transition-transform ${containerEase} ${
+                    sidebarCollapsed ? 'rotate-180' : 'rotate-0'
+                  }`}
+                />
+              </button>
+            </div>
+
+            {/* Grouped Gliding Nav */}
+            <GlideMenu
+              as="nav"
+              aria-label="Main navigation"
+              indicatorClassName="rounded-xl"
+              className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto pt-3 pb-2 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+            >
+              {navGroups.map((group, groupIndex) => {
+                const groupItems = navDefs.filter((item) => item.group === group.id)
+                return (
+                  <div key={group.id} className="flex flex-col gap-0.5">
+                    {sidebarCollapsed ? (
+                      groupIndex > 0 ? <div className="mx-2 my-1 h-px bg-border/60" aria-hidden="true" /> : null
+                    ) : (
                       <span
-                        aria-hidden
-                        className={cn(
-                          'absolute top-1/2 h-5 w-[3px] -translate-y-1/2 rounded-full bg-primary',
-                          sidebarCollapsed ? 'left-1' : 'left-1.5',
-                        )}
-                      />
-                    ) : null}
-                    {item.icon}
-                    <span
-                      className={`overflow-hidden whitespace-nowrap transition-[max-width,opacity] ${textEase} ${textRevealDelay} ${
-                        sidebarCollapsed ? 'max-w-0 opacity-0' : 'max-w-[160px] opacity-100'
-                      }`}
-                    >
-                      {label}
-                    </span>
-                  </NavLink>
+                        className={`mb-1 overflow-hidden whitespace-nowrap px-2.5 text-[10.5px] font-semibold uppercase tracking-wider text-muted-foreground/75 transition-[max-height,opacity] ${textEase} ${textRevealDelay}`}
+                      >
+                        {t(group.labelKey)}
+                      </span>
+                    )}
+                    {groupItems.map((item) => {
+                      const active = isNavActive(item)
+                      const label = t(item.labelKey)
+                      return (
+                        <NavLink
+                          key={item.to}
+                          to={item.to}
+                          end={item.end}
+                          data-glide-item="true"
+                          title={sidebarCollapsed ? label : undefined}
+                          className={cn(
+                            'relative z-10 flex min-h-9 items-center rounded-xl border text-[13.5px] font-medium transition-[color,border-color,padding,gap]',
+                            containerEase,
+                            sidebarCollapsed ? 'justify-center px-2 py-2' : 'gap-2.5 px-3 py-1.5',
+                            active
+                              ? 'border-primary/20 bg-primary/10 font-semibold text-primary'
+                              : 'border-transparent text-muted-foreground hover:text-foreground',
+                          )}
+                        >
+                          {active ? (
+                            <span
+                              aria-hidden="true"
+                              className={cn(
+                                'absolute top-1/2 h-4 w-[3px] -translate-y-1/2 rounded-full bg-primary',
+                                sidebarCollapsed ? 'left-1' : 'left-1.5',
+                              )}
+                            />
+                          ) : null}
+                          {item.icon}
+                          <span
+                            className={`overflow-hidden whitespace-nowrap transition-[max-width,opacity] ${textEase} ${textRevealDelay} ${
+                              sidebarCollapsed ? 'max-w-0 opacity-0' : 'max-w-[160px] opacity-100'
+                            }`}
+                          >
+                            {label}
+                          </span>
+                        </NavLink>
+                      )
+                    })}
+                  </div>
                 )
               })}
-            </nav>
+            </GlideMenu>
 
             {/* Footer */}
             <div
@@ -648,14 +653,12 @@ export default function Layout({ children }: PropsWithChildren) {
               </strong>
               <button
                 type="button"
-                aria-expanded={showVersionPopover}
-                aria-controls={showVersionPopover ? 'version-details' : undefined}
+                aria-haspopup="dialog"
+                aria-expanded={showUpdateModal}
+                aria-controls={showUpdateModal ? 'version-details' : undefined}
                 className="relative inline-flex shrink-0 items-center rounded-md bg-primary/10 px-2 py-0.5 text-[11px] font-bold text-primary ring-1 ring-primary/10 transition-colors hover:bg-primary/15"
                 title={versionMismatch ? t('common.versionMismatch') : hasUpdate && latestVersion ? t('common.newVersionAvailable', { version: latestVersion }) : undefined}
-                onClick={(event) => {
-                  versionButtonRef.current = event.currentTarget
-                  setShowVersionPopover((current) => !current)
-                }}
+                onClick={openUpdateModal}
               >
                 {buildVersionLabel(currentVersion)}
                 {(hasUpdate || versionMismatch) && (
@@ -664,6 +667,15 @@ export default function Layout({ children }: PropsWithChildren) {
               </button>
             </div>
             <div className="flex shrink-0 items-center gap-0.5">
+              <button
+                type="button"
+                onClick={() => setCommandOpen(true)}
+                className="flex size-9 items-center justify-center rounded-xl text-muted-foreground transition-colors hover:bg-muted/70 hover:text-foreground"
+                title={t('nav.quickSearch')}
+                aria-label={t('nav.quickSearch')}
+              >
+                <Search className="size-4" />
+              </button>
               <button
                 onClick={toggleLang}
                 className="flex size-9 items-center justify-center rounded-xl text-muted-foreground transition-colors hover:bg-muted/70 hover:text-foreground"

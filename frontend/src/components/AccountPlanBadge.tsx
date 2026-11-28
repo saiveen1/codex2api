@@ -2,6 +2,10 @@ import { useTranslation } from "react-i18next";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { normalizePlanType } from "../lib/accountPlans";
 
+export function isSparkUsagePlan(planType?: string): boolean {
+  return normalizePlanType(planType) === "pro";
+}
+
 function formatPlanLabel(planType?: string): string {
   const raw = (planType || "").trim();
   if (!raw) return "-";

@@ -1,5 +1,13 @@
 # Codex2API · saiveen1 fork
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/banner.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/banner-light.svg">
+    <img src="assets/banner.svg" alt="Codex2API" width="100%">
+  </picture>
+</p>
+
 [English](README.md) | **中文**
 
 Codex2API 的个人维护分支，提供 OpenAI / Anthropic 兼容网关。本页主要介绍 **[saiveen1/codex2api](https://github.com/saiveen1/codex2api)** 自己维护的功能与修复，不重复上游完整功能列表。

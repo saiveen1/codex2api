@@ -49,6 +49,8 @@ func intelligenceAccountChannel(account *auth.Account) string {
 		return "claude"
 	case account.IsKiro():
 		return "kiro"
+	case account.IsOpenCode():
+		return "opencode"
 	default:
 		return "codex"
 	}
@@ -136,7 +138,7 @@ func (h *Handler) executeIntelligenceModel(ctx context.Context, account *auth.Ac
 		return intelligenceExecution{Interrupted: true, Error: "proxy access denied or unavailable"}
 	}
 	claude := account.IsClaudeOAuth()
-	if claude || account.IsGrokAPI() || account.IsAntigravityAPI() || account.IsKiro() {
+	if claude || account.IsGrokAPI() || account.IsAntigravityAPI() || account.IsKiro() || account.IsOpenCode() {
 		effort = ""
 	}
 	if err := h.validateQualityTestForAccount(ctx, account, qualityTestRequest{Model: model, ReasoningEffort: effort}); err != nil {
@@ -289,6 +291,10 @@ func (h *Handler) applyIntelligenceUpstreamFailure(account *auth.Account, resp *
 	}
 	if account.IsKiro() {
 		proxy.ApplyKiroCooldown(h.store, account, resp.StatusCode, raw)
+		return
+	}
+	if account.IsOpenCode() {
+		proxy.ApplyOpenCodeCooldown(h.store, account, resp.StatusCode, raw, resp)
 		return
 	}
 	if account.IsClaudeOAuth() {
