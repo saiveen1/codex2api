@@ -65,6 +65,67 @@ type RecoveryView struct {
 	AccountDisabled bool       `json:"account_disabled,omitempty"`
 }
 
+// AccountRecoveryStatus exposes only display facts, never recovery material.
+type AccountRecoveryStatus struct {
+	State      string     `json:"state"`
+	Code       string     `json:"code,omitempty"`
+	Cause      string     `json:"cause,omitempty"`
+	HTTPStatus int        `json:"http_status,omitempty"`
+	Outcome    string     `json:"outcome,omitempty"`
+	OutcomeAt  *time.Time `json:"outcome_at,omitempty"`
+	Generation int64      `json:"-"`
+	Family     string     `json:"-"`
+}
+
+func (s *State) AccountRecoveryStatuses(ids map[int64]struct{}) map[int64]AccountRecoveryStatus {
+	var out map[int64]AccountRecoveryStatus
+	for _, r := range s.Recoveries {
+		id := r.Snapshot.AccountID
+		if _, ok := ids[id]; !ok || !r.Enabled || (r.State == "ready" && r.LastOutcome == "") {
+			continue
+		}
+		status := AccountRecoveryStatus{State: r.State, Generation: r.Snapshot.Generation, Family: r.Snapshot.Family}
+		if r.State == "ready" {
+			status.Outcome = r.LastOutcome
+			if r.LastOutcomeAt != nil {
+				at := *r.LastOutcomeAt
+				status.OutcomeAt = &at
+			}
+		} else {
+			if r.PendingGeneration > 0 {
+				status.Generation = r.PendingGeneration
+			}
+			if r.Error != nil {
+				status.Code = r.Error.Code
+				if ev := r.Error.Evidence; ev != nil {
+					status.Cause, status.HTTPStatus = ev.UpstreamCode, ev.HTTPStatus
+				}
+			}
+		}
+		if out == nil {
+			out = make(map[int64]AccountRecoveryStatus)
+		}
+		out[id] = status
+	}
+	return out
+}
+
+func (a *App) AccountRecoveryStatuses(ids map[int64]struct{}) (map[int64]AccountRecoveryStatus, bool) {
+	if len(ids) == 0 {
+		return nil, true
+	}
+	if store, ok := a.store.(interface {
+		AccountRecoveryStatuses(map[int64]struct{}) (map[int64]AccountRecoveryStatus, bool)
+	}); ok {
+		return store.AccountRecoveryStatuses(ids)
+	}
+	s, err := a.store.View()
+	if err != nil {
+		return nil, false
+	}
+	return s.AccountRecoveryStatuses(ids), true
+}
+
 type recoverySignal struct {
 	generation int64
 	refresh    bool

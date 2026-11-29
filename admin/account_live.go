@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/codex2api/internal/oauthgateway/service"
 	"github.com/gin-gonic/gin"
 )
 
@@ -24,16 +25,21 @@ type accountLiveItem struct {
 	// backward-compat contract: an older backend omits the key (frontend keeps
 	// the list value); a pointer that is nil serializes as null (frontend clears
 	// the now-invalid window).
-	Status           *string  `json:"status,omitempty"`
-	QuotaPauseWindow *string  `json:"quota_pause_window,omitempty"`
-	UsingCredits     *bool    `json:"using_credits,omitempty"`
-	PlanType         *string  `json:"plan_type,omitempty"`
-	UsagePercent5h   *float64 `json:"usage_percent_5h"`
-	Reset5hAt        *string  `json:"reset_5h_at"`
-	UsageUpdatedAt5h *string  `json:"codex_5h_usage_updated_at"`
-	UsagePercent7d   *float64 `json:"usage_percent_7d"`
-	Reset7dAt        *string  `json:"reset_7d_at"`
-	UsageUpdatedAt   *string  `json:"codex_usage_updated_at"`
+	Status         *string `json:"status,omitempty"`
+	ErrorMessage   *string `json:"error_message,omitempty"`
+	CooldownReason *string `json:"cooldown_reason,omitempty"`
+	CooldownUntil  *string `json:"cooldown_until,omitempty"`
+	// Outer nil leaves the list value untouched; inner nil clears it.
+	OAuthRecovery    **service.AccountRecoveryStatus `json:"oauth_recovery,omitempty"`
+	QuotaPauseWindow *string                         `json:"quota_pause_window,omitempty"`
+	UsingCredits     *bool                           `json:"using_credits,omitempty"`
+	PlanType         *string                         `json:"plan_type,omitempty"`
+	UsagePercent5h   *float64                        `json:"usage_percent_5h"`
+	Reset5hAt        *string                         `json:"reset_5h_at"`
+	UsageUpdatedAt5h *string                         `json:"codex_5h_usage_updated_at"`
+	UsagePercent7d   *float64                        `json:"usage_percent_7d"`
+	Reset7dAt        *string                         `json:"reset_7d_at"`
+	UsageUpdatedAt   *string                         `json:"codex_usage_updated_at"`
 	// Frame freshness proves the WS quota ingestion path is working for this
 	// account; omitted until the first frame is applied.
 	UsageFrameAt   *string `json:"codex_usage_frame_at,omitempty"`
@@ -67,6 +73,12 @@ func (h *Handler) GetAccountLiveState(c *gin.Context) {
 		return
 	}
 
+	recoveryIDs := make(map[int64]struct{}, len(ids))
+	for _, id := range ids {
+		recoveryIDs[id] = struct{}{}
+	}
+	recovery, recoveryAvailable := h.accountRecoveryStatuses(recoveryIDs)
+	now := time.Now()
 	live := make(map[int64]accountLiveItem, len(ids))
 	for _, id := range ids {
 		account := h.store.FindByID(id)
@@ -95,6 +107,16 @@ func (h *Handler) GetAccountLiveState(c *gin.Context) {
 			}
 			status := usage.Status
 			item.Status = &status
+			item.ErrorMessage = &usage.ErrorMessage
+			cooldownReason, cooldownUntil := "", ""
+			if usage.CooldownUntil.After(now) {
+				cooldownReason, cooldownUntil = usage.CooldownReason, usage.CooldownUntil.Format(time.RFC3339)
+			}
+			item.CooldownReason, item.CooldownUntil = &cooldownReason, &cooldownUntil
+			if recoveryAvailable && usage.CredentialFamilyID != "" {
+				state := currentAccountRecoveryStatus(recovery[id], usage.CredentialGeneration, usage.CredentialFamilyID)
+				item.OAuthRecovery = &state
+			}
 			item.QuotaPauseWindow = &usage.QuotaPauseWindow
 			usingCredits := usage.UsingCredits
 			item.UsingCredits = &usingCredits

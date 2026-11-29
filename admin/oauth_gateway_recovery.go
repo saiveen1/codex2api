@@ -16,6 +16,20 @@ import (
 	"github.com/codex2api/internal/openaiidentity"
 )
 
+func (h *Handler) accountRecoveryStatuses(ids map[int64]struct{}) (map[int64]service.AccountRecoveryStatus, bool) {
+	if runtime := h.oauthGateway; runtime != nil && !runtime.stopped.Load() {
+		return runtime.app.AccountRecoveryStatuses(ids)
+	}
+	return nil, true
+}
+
+func currentAccountRecoveryStatus(status service.AccountRecoveryStatus, generation int64, family string) *service.AccountRecoveryStatus {
+	if status.State == "" || status.Family != family || (status.State != "ready" && status.Generation != generation) {
+		return nil
+	}
+	return &status
+}
+
 func (t oauthGatewayTarget) RecoverySnapshot(ctx context.Context, id int64) (service.RecoverySnapshot, error) {
 	row, err := t.h.db.GetAccountByIDIncludingDeleted(ctx, id)
 	if err != nil {
@@ -42,6 +56,9 @@ func (t oauthGatewayTarget) RefreshBeforeRecovery(ctx context.Context, snap serv
 	}
 	if auth.IsOAuthRecoveryRefreshFailure(err) {
 		return true, nil
+	}
+	if code := auth.OAuthRefreshDeactivationCode(err); code != "" {
+		return false, service.LocalImportError(code)
 	}
 	return false, service.LocalImportError("recovery_refresh_requires_review")
 }

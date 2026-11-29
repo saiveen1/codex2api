@@ -66,6 +66,68 @@ func TestOAuthGatewayRecoveryAdminContract(t *testing.T) {
 	}
 }
 
+func TestAccountOAuthRecoveryDiagnosisEndpoints(t *testing.T) {
+	h, router, state := newOAuthGatewayAdminFixture(t)
+	ctx := t.Context()
+	id, err := h.db.InsertOAuthGatewayAccount(ctx, "fixture", map[string]any{
+		"email": "fixture@example.invalid", "user_id": "fixture-user", "workspace_id": "workspace-original",
+		"refresh_token": "fixture-rt", "access_token": "fixture-at", "expires_at": "2099-01-01T00:00:00Z",
+	}, "", nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.store.LoadAccountByID(ctx, id); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := (oauthGatewayTarget{h}).RecoverySnapshot(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.store.MarkCooldownWithErrorExactDuration(h.store.FindByID(id), time.Hour, "unauthorized", "synthetic 401")
+	writeRecovery := func(generation int64, succeeded bool) {
+		t.Helper()
+		if err := state.Update(func(s *service.State) error {
+			entry := service.Recovery{Snapshot: snap, Enabled: true, PendingGeneration: generation, State: "manual_review", Material: upstream.Account{Password: "fixture-private-password"}, Error: &service.Problem{
+				Code: "oauth_failed", Evidence: &upstream.FailureEvidence{UpstreamCode: "account_deactivated", HTTPStatus: 401},
+			}}
+			if succeeded {
+				now := time.Now()
+				entry.State, entry.Error, entry.LastOutcome, entry.LastOutcomeAt = "ready", nil, "reauthorization_succeeded", &now
+			}
+			s.Recoveries = []service.Recovery{entry}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	idText := strconv.FormatInt(id, 10)
+	for _, path := range []string{"/accounts?view=page&channel=codex", "/accounts/" + idText, "/accounts/live?ids=" + idText} {
+		get := func() string {
+			t.Helper()
+			req := httptest.NewRequest(http.MethodGet, "/api/admin"+path, nil)
+			req.Header.Set("X-Admin-Key", "synthetic-admin")
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("%s: HTTP %d: %s", path, rec.Code, rec.Body.String())
+			}
+			return rec.Body.String()
+		}
+		writeRecovery(snap.Generation, false)
+		if body := get(); !strings.Contains(body, `"cause":"account_deactivated"`) || !strings.Contains(body, `"error_message":"synthetic 401"`) || strings.Contains(body, "fixture-private-password") {
+			t.Fatalf("%s: missing safe diagnosis: %s", path, body)
+		}
+		writeRecovery(snap.Generation+1, false)
+		if body := get(); strings.Contains(body, `"cause":"account_deactivated"`) {
+			t.Fatalf("%s: wrong generation diagnosis: %s", path, body)
+		}
+		writeRecovery(snap.Generation, true)
+		if body := get(); !strings.Contains(body, `"outcome":"reauthorization_succeeded"`) || strings.Contains(body, `"cause":"account_deactivated"`) {
+			t.Fatalf("%s: success did not replace failure: %s", path, body)
+		}
+	}
+}
+
 func TestOAuthGatewayRecoveryNativeIdentityCASAndNoUpsert(t *testing.T) {
 	h, _, _ := newOAuthGatewayAdminFixture(t)
 	ctx := t.Context()

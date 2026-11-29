@@ -75,6 +75,7 @@ import { CompactStat } from "../components/CompactStat";
 import Pagination from "../components/Pagination";
 import StateShell from "../components/StateShell";
 import StatusBadge from "../components/StatusBadge";
+import AccountDiagnosis from "../components/AccountDiagnosis";
 import DaybreakBadge from "../components/DaybreakBadge";
 import { useDataLoader, type LoadOptions } from "../hooks/useDataLoader";
 import {
@@ -1548,6 +1549,7 @@ const AccountTableRow = memo(function AccountTableRow({
                                       )}
                                       <AccountConcurrencyBadge account={account} />
                                     </div>
+                                    <AccountDiagnosis account={account} compact />
                                     {isOAuthAccount(account) && <div className="flex min-w-0 max-w-full flex-wrap" data-account-web-row><ChatGPTWebAccountBadge accountID={account.id} accountName={account.name || account.email} state={webState} onStateChange={next => onWebStateChange(account.id, next)} /></div>}
                                     <AccountHealthBar
                                       buckets={healthBuckets}
@@ -3035,6 +3037,7 @@ export default function Accounts() {
       const accounts = mergeAccountLiveState(current.accounts, response);
       return accounts === current.accounts ? current : { ...current, accounts };
     });
+    setDetailAccountData((current) => current && mergeAccountLiveState([current], response)[0]);
   }, [setData]);
   useAccountLiveState(visibleAccountIDs, applyAccountLiveState, providerView === "codex");
   const loadAccountDetail = useCallback(
@@ -14150,12 +14153,7 @@ function AccountMobileCard({
             })}
           </div>
         )}
-        {account.status === "error" && account.error_message && (
-          <div className="codex-account-card__notice codex-account-card__notice--error text-destructive" title={account.error_message}>
-            <AlertTriangle className="mt-0.5 size-3.5 shrink-0" />
-            <span className="line-clamp-3 break-words">{account.error_message}</span>
-          </div>
-        )}
+        <AccountDiagnosis account={account} compact />
         {modelCooldownCount > 0 && (
           <div className="codex-account-card__notice codex-account-card__notice--cooldown text-amber-700 dark:text-amber-400">
             <Timer className="mt-0.5 size-3.5 shrink-0" />

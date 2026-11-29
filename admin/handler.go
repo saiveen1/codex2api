@@ -35,6 +35,7 @@ import (
 	"github.com/codex2api/cache"
 	"github.com/codex2api/database"
 	"github.com/codex2api/internal/imagestore"
+	"github.com/codex2api/internal/oauthgateway/service"
 	"github.com/codex2api/internal/openaiidentity"
 	"github.com/codex2api/internal/version"
 	"github.com/codex2api/proxy"
@@ -1855,13 +1856,14 @@ type accountResponse struct {
 	SubscriptionExpiresAt    string `json:"subscription_expires_at,omitempty"`
 	// Subscription 服务端计算的订阅状态对象（业务状态 + 同步状态）；不跟踪订阅的
 	// 套餐（api/无到期时间的 free）为空。
-	Subscription          *auth.SubscriptionStatusView `json:"subscription,omitempty"`
-	Status                string                       `json:"status"`
-	QuotaPauseWindow      string                       `json:"quota_pause_window,omitempty"`
-	ErrorMessage          string                       `json:"error_message,omitempty"`
-	ATOnly                bool                         `json:"at_only"`
-	CreditEnabled         bool                         `json:"credit_enabled"`
-	CreditSkipUsageWindow bool                         `json:"credit_skip_usage_window"`
+	Subscription          *auth.SubscriptionStatusView   `json:"subscription,omitempty"`
+	Status                string                         `json:"status"`
+	QuotaPauseWindow      string                         `json:"quota_pause_window,omitempty"`
+	ErrorMessage          string                         `json:"error_message,omitempty"`
+	OAuthRecovery         *service.AccountRecoveryStatus `json:"oauth_recovery,omitempty"`
+	ATOnly                bool                           `json:"at_only"`
+	CreditEnabled         bool                           `json:"credit_enabled"`
+	CreditSkipUsageWindow bool                           `json:"credit_skip_usage_window"`
 	// UsingCredits 是与 Status 并列的独立信号：用量窗口已打满但积分顶着，
 	// 状态仍是 active（可调度），前端据此在状态徽章旁并列一个「使用积分」徽章。
 	UsingCredits                  bool                        `json:"using_credits,omitempty"`
@@ -2163,16 +2165,20 @@ func (h *Handler) ListAccounts(c *gin.Context) {
 		usage5h, usage7d = h.getAccountUsageWindows(ctx)
 	}
 
+	recoveryIDs := make(map[int64]struct{})
+	if h.oauthGateway != nil {
+		for _, row := range rows {
+			if row.CredentialFamilyID != "" {
+				recoveryIDs[row.ID] = struct{}{}
+			}
+		}
+	}
+	recovery, _ := h.accountRecoveryStatuses(recoveryIDs)
 	accounts := make([]accountResponse, 0, len(rows))
 	for _, row := range rows {
-		accounts = append(accounts, h.buildAccountResponse(
-			row,
-			accountMap[row.ID],
-			reqCounts[row.ID],
-			usage5h[row.ID],
-			usage7d[row.ID],
-			view != "page",
-		))
+		resp := h.buildAccountResponse(row, accountMap[row.ID], reqCounts[row.ID], usage5h[row.ID], usage7d[row.ID], view != "page")
+		resp.OAuthRecovery = currentAccountRecoveryStatus(recovery[row.ID], row.CredentialGeneration, row.CredentialFamilyID)
+		accounts = append(accounts, resp)
 	}
 
 	if view != "page" {
@@ -2276,6 +2282,10 @@ func (h *Handler) GetAccount(c *gin.Context) {
 	}
 	runtimeAccount := h.store.FindByID(id)
 	resp := h.buildAccountResponse(row, runtimeAccount, requestCounts[id], usage5h[id], usage7d[id], true)
+	if row.CredentialFamilyID != "" {
+		recovery, _ := h.accountRecoveryStatuses(map[int64]struct{}{id: {}})
+		resp.OAuthRecovery = currentAccountRecoveryStatus(recovery[id], row.CredentialGeneration, row.CredentialFamilyID)
+	}
 	if err == nil {
 		resp.Billed5h = windowBilled(usage5h, id)
 		resp.Billed7d = windowBilled(usage7d, id)

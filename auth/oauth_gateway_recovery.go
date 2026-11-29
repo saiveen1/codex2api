@@ -88,6 +88,19 @@ func IsOAuthRecoveryRefreshFailure(err error) bool {
 	return false
 }
 
+// OAuthRefreshDeactivationCode requires a structured, definitive rejection.
+func OAuthRefreshDeactivationCode(err error) string {
+	var remote *oauthRefreshHTTPError
+	if isOAuthRefreshUncertain(err) || !errors.As(err, &remote) || (remote.status != 400 && remote.status != 401 && remote.status != 403) {
+		return ""
+	}
+	switch remote.code {
+	case "account_deactivated", "workspace_deactivated", "deactivated_workspace":
+		return remote.code
+	}
+	return ""
+}
+
 // MarkUpstreamUnauthorized applies the cooldown before the OAuth worker can refresh.
 func (s *Store) MarkUpstreamUnauthorized(acc *Account, body []byte, detail string) {
 	s.MarkCooldownWithError(acc, 24*time.Hour, "unauthorized", detail)

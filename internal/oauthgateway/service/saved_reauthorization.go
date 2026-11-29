@@ -103,6 +103,7 @@ func (a *App) ReauthorizeSaved(ctx context.Context, id int64, requestID string) 
 		job := Job{ID: requestID, Fingerprint: fp, Settings: r.Settings, Recovery: &snap, RecoveryEpoch: r.Epoch, SaveCredentials: true, CreatedAt: now, UpdatedAt: now,
 			Groups: []Group{{Request: upstream.SubmitRequest{RequestID: "bridge_" + hex.EncodeToString(nonce[:]), Accounts: []upstream.Account{material}, Options: r.Options}, Lines: []int{1}, Masks: []string{mask(material.Identifier)}, Stage: "queued", Deliveries: []Delivery{}}}}
 		r.State, r.JobID, r.Error = "recovering", requestID, nil
+		r.PendingGeneration = snap.Generation
 		r.Attempts++
 		r.NextAttemptAt = now.Add(15 * time.Minute)
 		s.Jobs = append(s.Jobs, job)

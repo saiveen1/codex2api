@@ -7,6 +7,10 @@ import type { AccountLiveStateResponse } from '../types'
 // explicit null means "the window is no longer valid: clear it".
 export type AccountLiveMergeable = {
   id: number
+  error_message?: string
+  cooldown_reason?: string
+  cooldown_until?: string
+  oauth_recovery?: NonNullable<AccountLiveStateResponse['accounts'][string]['oauth_recovery']>
   active_requests?: number
   occupied_requests?: number
   session_slot_buffer_enabled?: boolean
@@ -76,7 +80,18 @@ export function mergeAccountLiveState<T extends AccountLiveMergeable>(
       : (live.codex_usage_updated_at ?? undefined)
     // Existing plan/credit badges use the list API's field names and null
     // semantics. A hidden balance must clear an older visible value.
+    const previousRecovery = account.oauth_recovery
+    const incomingRecovery = live.oauth_recovery
+    const recovery = incomingRecovery === undefined || (incomingRecovery && previousRecovery &&
+      incomingRecovery.state === previousRecovery.state && incomingRecovery.code === previousRecovery.code &&
+      incomingRecovery.cause === previousRecovery.cause && incomingRecovery.http_status === previousRecovery.http_status &&
+      incomingRecovery.outcome === previousRecovery.outcome && incomingRecovery.outcome_at === previousRecovery.outcome_at)
+      ? previousRecovery : incomingRecovery ?? undefined
     const details = {
+      oauth_recovery: recovery,
+      error_message: live.error_message === undefined ? account.error_message : live.error_message || undefined,
+      cooldown_reason: live.cooldown_reason === undefined ? account.cooldown_reason : live.cooldown_reason || undefined,
+      cooldown_until: live.cooldown_until === undefined ? account.cooldown_until : live.cooldown_until || undefined,
       quota_pause_window: live.quota_pause_window === undefined ? account.quota_pause_window : live.quota_pause_window,
       plan_type: live.plan_type === undefined ? account.plan_type : live.plan_type,
       credits_valid: live.credits_valid === undefined ? account.credits_valid : live.credits_valid,

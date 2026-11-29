@@ -2778,6 +2778,10 @@ func (a *Account) MarkUsageFrameObserved(kind string, at time.Time) {
 // It intentionally avoids GetSchedulerDebugSnapshot and other recomputing
 // getters, which are too expensive for a one-second cadence over a large page.
 type AccountLiveUsageSnapshot struct {
+	ErrorMessage           string
+	CooldownReason         string
+	CredentialGeneration   int64
+	CredentialFamilyID     string
 	CooldownUntil          time.Time
 	Window7dSeconds        int64
 	UsagePercentSpark      float64
@@ -2814,6 +2818,10 @@ func (a *Account) GetAccountLiveUsageSnapshot() AccountLiveUsageSnapshot {
 	defer a.mu.RUnlock()
 	now := time.Now()
 	return AccountLiveUsageSnapshot{
+		ErrorMessage:           a.ErrorMsg,
+		CooldownReason:         a.CooldownReason,
+		CredentialGeneration:   a.CredentialGeneration,
+		CredentialFamilyID:     a.CredentialFamilyID,
 		CooldownUntil:          a.CooldownUtil,
 		Window7dSeconds:        a.Window7dSeconds,
 		UsagePercentSpark:      a.UsagePercentSpark,

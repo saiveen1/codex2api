@@ -484,9 +484,7 @@ func (h *Handler) buildAccountResponse(
 			resp.Status = liveUsage.Status
 			resp.QuotaPauseWindow = liveUsage.QuotaPauseWindow
 			resp.UsingCredits = liveUsage.UsingCredits
-			runtimeAccount.Mu().RLock()
-			resp.ErrorMessage = runtimeAccount.ErrorMsg
-			runtimeAccount.Mu().RUnlock()
+			resp.ErrorMessage = liveUsage.ErrorMessage
 		}
 	} else if row.CooldownUntil.Valid && row.CooldownUntil.Time.After(now) {
 		resp.CooldownReason = row.CooldownReason

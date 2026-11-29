@@ -11,7 +11,6 @@ import type { IntelligenceBar } from "../lib/intelligenceCheck";
 import type { ReactNode } from "react";
 import { useEffect, useState } from "react";
 import {
-  AlertTriangle,
   BarChart3,
   Check,
   ChevronLeft,
@@ -39,6 +38,7 @@ import AccountHealthBar from "./AccountHealthBar";
 import ChannelLogo from "./ChannelLogo";
 import ModelLogo from "./ModelLogo";
 import StatusBadge from "./StatusBadge";
+import AccountDiagnosis from "./AccountDiagnosis";
 import RequestCountPills from "./RequestCountPills";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -477,12 +477,7 @@ export default function AccountDetailSheet({
                   <AccountIntelligenceBar bar={intelligenceBar} accountID={account.id} accountName={account.email || account.name} error={intelligenceError} />
                 </div>
 
-                {account.status === "error" && account.error_message ? (
-                  <div className="flex items-start gap-2 rounded-lg bg-red-500/10 px-2.5 py-2 text-[12px] leading-snug text-red-600 dark:text-red-300">
-                    <AlertTriangle className="mt-0.5 size-3.5 shrink-0" />
-                    <span className="break-words">{account.error_message}</span>
-                  </div>
-                ) : null}
+                <AccountDiagnosis account={account} />
 
                 {(account.model_cooldowns?.length ?? 0) > 0 ? (
                   <div className="rounded-lg bg-amber-500/10 px-2.5 py-2 text-[12px] text-amber-700 dark:text-amber-300">

@@ -49,6 +49,20 @@ function live(overrides = {}) {
   };
 }
 
+test('live changes the failure reason and replaces it with the recovery outcome', () => {
+  const recovery = { state: 'manual_review', cause: 'account_deactivated' };
+  const rows = mergeAccountLiveState([baseRow], live({ status: 'unauthorized', error_message: '401', oauth_recovery: recovery }));
+  assert.equal(rows[0].error_message, '401');
+  assert.deepEqual(rows[0].oauth_recovery, recovery);
+  assert.equal(mergeAccountLiveState(rows, live({ status: 'unauthorized', oauth_recovery: { ...recovery } })), rows);
+  assert.equal(mergeAccountLiveState(rows, live({ status: 'unauthorized' })), rows);
+  const outcome = { state: 'ready', outcome: 'reauthorization_succeeded' };
+  const repaired = mergeAccountLiveState(rows, live({ error_message: '', oauth_recovery: outcome }));
+  assert.equal(repaired[0].error_message, undefined);
+  assert.deepEqual(repaired[0].oauth_recovery, outcome);
+  assert.equal(mergeAccountLiveState(repaired, live({ oauth_recovery: null }))[0].oauth_recovery, undefined);
+});
+
 test("no live entry keeps the original array", () => {
   const rows = [baseRow];
   assert.equal(

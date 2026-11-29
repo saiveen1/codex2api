@@ -4042,6 +4042,11 @@ func upstreamAccountErrorMessage(statusCode int, body []byte) string {
 	if IsDeactivatedWorkspaceError(body) {
 		return fmt.Sprintf("上游返回 %d: deactivated_workspace", statusCode)
 	}
+	code := firstGJSONString(body, "error.code", "detail.code", "response.error.code", "response.status_details.error.code", "code")
+	switch code {
+	case "account_deactivated", "workspace_deactivated", "token_expired", "token_invalidated", "token_revoked", "invalid_token", "invalid_access_token", "access_token_expired", "session_expired", "session_invalidated":
+		return fmt.Sprintf("上游返回 %d: %s", statusCode, code)
+	}
 	message := strings.TrimSpace(gjson.GetBytes(body, "error.message").String())
 	if message == "" {
 		message = strings.TrimSpace(gjson.GetBytes(body, "detail.message").String())

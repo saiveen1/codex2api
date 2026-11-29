@@ -510,7 +510,17 @@ export interface ProxySubscriptionsView {
   operation: { running: boolean; stage: string; error: string; started_at: string; finished_at: string }
 }
 
+export interface AccountOAuthRecoveryStatus {
+  state: string
+  code?: string
+  cause?: string
+  http_status?: number
+  outcome?: string
+  outcome_at?: ISODateString
+}
+
 export interface AccountRow {
+  oauth_recovery?: AccountOAuthRecoveryStatus
   force_fast?: boolean
   codex_last_refresh_at?: string
   codex_refresh_error?: string
@@ -818,6 +828,10 @@ export interface AccountLiveStateResponse {
     // 运行时用量投影：旧后端缺 key 时保留列表值；显式 null 表示窗口已失效。
     quota_pause_window?: '5h' | '7d' | ''
     status?: AccountStatus
+    error_message?: string
+    cooldown_reason?: string
+    cooldown_until?: ISODateString
+    oauth_recovery?: AccountOAuthRecoveryStatus | null
     using_credits?: boolean
     plan_type?: string
     credits_valid?: boolean

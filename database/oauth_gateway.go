@@ -190,6 +190,19 @@ func (s *OAuthGatewayStore) View() (service.State, error) {
 	return cloneOAuthGatewayState(s.state)
 }
 
+// AccountRecoveryStatuses does not clone encrypted job material or renew the lease.
+// A blank poll must not block on a gateway write or clear an existing diagnosis.
+func (s *OAuthGatewayStore) AccountRecoveryStatuses(ids map[int64]struct{}) (map[int64]service.AccountRecoveryStatus, bool) {
+	if !s.mu.TryLock() {
+		return nil, false
+	}
+	defer s.mu.Unlock()
+	if s.closed || s.poisoned || s.leaseUntil <= time.Now().Unix() {
+		return nil, false
+	}
+	return s.state.AccountRecoveryStatuses(ids), true
+}
+
 func (s *OAuthGatewayStore) Update(change func(*service.State) error) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
