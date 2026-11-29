@@ -27,7 +27,7 @@ import { getTimeRangeISO, type TimeRangeKey } from '../lib/timeRange'
 import { formatCompactEmail } from '../lib/utils'
 import { formatBeijingTime } from '../utils/time'
 import type { APIKeyRow, OpsErrorSummary, UsageLog } from '../types'
-import { DiagnosticDetailsButton, diagnosticContextSummary } from '../components/DiagnosticDetailsDialog'
+import { DiagnosticDetailsButton, ErrorAttemptBadges, diagnosticContextSummary } from '../components/DiagnosticDetailsDialog'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent } from '@/components/ui/card'
@@ -279,7 +279,7 @@ export default function OperationsErrors() {
             tone="warning"
           />
           <StatTile
-            label={t('opsErrors.retryAttempts')}
+            label={t('opsErrors.retryMarked')}
             value={formatNumber(data.summary?.retry_attempts ?? 0)}
             icon={<RotateCcw className="size-4" />}
             tone="info"
@@ -459,6 +459,7 @@ export default function OperationsErrors() {
                     <div className="rounded-lg bg-destructive/5 border border-destructive/20 p-2 text-xs text-destructive line-clamp-3 leading-relaxed" title={diagnosticContextSummary(log.diagnostic_context, log.error_message)}>
                       {diagnosticContextSummary(log.diagnostic_context, log.error_message)}
                     </div>
+                    <ErrorAttemptBadges log={log} />
 
                     <div className="flex items-center justify-between gap-2 pt-1 border-t border-border/50 text-[11px] text-muted-foreground">
                       <span>{formatBeijingTime(log.created_at)}</span>
@@ -537,6 +538,7 @@ export default function OperationsErrors() {
                           <div className="line-clamp-2 text-[13px] leading-relaxed text-muted-foreground" title={diagnosticContextSummary(log.diagnostic_context, log.error_message)}>
                             {diagnosticContextSummary(log.diagnostic_context, log.error_message)}
                           </div>
+                          <ErrorAttemptBadges log={log} className="mt-1" />
                         </TableCell>
                         <TableCell>
                           <div className="flex items-center gap-1.5">
@@ -579,11 +581,7 @@ export default function OperationsErrors() {
                   HTTP {selectedLog.status_code}
                 </Badge>
                 <Badge variant="outline">{selectedLog.upstream_error_kind || classifyStatus(selectedLog.status_code)}</Badge>
-                {selectedLog.is_retry_attempt && (
-                  <Badge variant="outline" className="border-transparent bg-blue-500/10 text-blue-600 dark:bg-blue-500/20 dark:text-blue-400">
-                    {t('opsErrors.retryAttempt', { index: selectedLog.attempt_index })}
-                  </Badge>
-                )}
+                <ErrorAttemptBadges log={selectedLog} />
               </div>
 
               <div className="rounded-lg border border-border bg-muted/30 p-4">

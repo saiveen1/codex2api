@@ -8,6 +8,7 @@ import { getErrorMessage } from "../utils/error";
 import AccountGroupMultiSelect from "./AccountGroupMultiSelect";
 import { ACCOUNT_GROUP_COLORS } from "./AccountGroupManagerModal";
 import Modal from "./Modal";
+import BatchNotUpdatedModal from "./BatchNotUpdatedModal";
 import { Button } from "@/components/ui/button";
 
 // 批量设置账号分组(issue #763):Grok / Antigravity / Claude 页共用,语义与 Codex
@@ -33,6 +34,7 @@ export default function BatchAccountGroupModal({
   const { showToast } = useToast();
   const [groupIds, setGroupIds] = useState<number[]>([]);
   const [submitting, setSubmitting] = useState(false);
+  const [notUpdatedIds, setNotUpdatedIds] = useState<number[]>([]);
 
   useEffect(() => {
     if (show) setGroupIds([]);
@@ -66,6 +68,7 @@ export default function BatchAccountGroupModal({
         ids: [...ids],
         group_ids: [...groupIds],
       });
+      setNotUpdatedIds(result.success > 0 ? result.not_updated_ids ?? [] : []);
       showToast(
         t("accounts.batchMetaDone", {
           success: result.success,
@@ -89,6 +92,7 @@ export default function BatchAccountGroupModal({
   };
 
   return (
+    <>
     <Modal
       show={show}
       title={t("accounts.batchGroupTitle")}
@@ -141,5 +145,7 @@ export default function BatchAccountGroupModal({
         />
       </div>
     </Modal>
+    <BatchNotUpdatedModal ids={notUpdatedIds} onClose={() => setNotUpdatedIds([])} />
+    </>
   );
 }

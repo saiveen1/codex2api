@@ -42,6 +42,7 @@ import {
   type ProxyBindingContext,
 } from "../lib/accountProxyBinding";
 import Modal from "../components/Modal";
+import BatchNotUpdatedModal from "../components/BatchNotUpdatedModal";
 import ForceFastField from "../components/ForceFastField";
 import ChannelLogo from "../components/ChannelLogo";
 import { useVisibleChannels } from "../visibleChannels";
@@ -5202,7 +5203,7 @@ export default function Accounts() {
     setBatchLoading(true);
     try {
       const result = await api.batchUpdateAccounts({ ids, locked });
-      setNotUpdatedIds(result.not_updated_ids ?? []);
+      setNotUpdatedIds(result.success > 0 ? result.not_updated_ids ?? [] : []);
       showToast(
         t(locked ? "accounts.batchLockDone" : "accounts.batchUnlockDone", {
           success: result.success,
@@ -5227,7 +5228,7 @@ export default function Accounts() {
     setBatchLoading(true);
     try {
       const result = await api.batchUpdateAccounts({ ids, enabled });
-      setNotUpdatedIds(result.not_updated_ids ?? []);
+      setNotUpdatedIds(result.success > 0 ? result.not_updated_ids ?? [] : []);
       showToast(
         t(enabled ? "accounts.batchEnableDone" : "accounts.batchDisableDone", {
           success: result.success,
@@ -5702,7 +5703,7 @@ export default function Accounts() {
         }),
       );
       setShowBatchMetaEditor(false);
-      setNotUpdatedIds(result.not_updated_ids ?? []);
+      setNotUpdatedIds(result.success > 0 ? result.not_updated_ids ?? [] : []);
       await Promise.all([reload(), reloadGroups()]);
     } catch (error) {
       showToast(
@@ -5734,7 +5735,7 @@ export default function Accounts() {
         }),
       );
       setShowBatchQuotaAutoPauseEditor(false);
-      setNotUpdatedIds(result.not_updated_ids ?? []);
+      setNotUpdatedIds(result.success > 0 ? result.not_updated_ids ?? [] : []);
       await reload();
     } catch (error) {
       showToast(
@@ -11814,21 +11815,10 @@ export default function Accounts() {
           </Modal>
           </div>
 
-          <Modal show={notUpdatedIds.length > 0} title={t("accounts.batchNotUpdated", { count: notUpdatedIds.length })}
-            onClose={() => setNotUpdatedIds([])} footer={<>
-              <Button variant="outline" onClick={async () => {
-                try { await copyTextToClipboard(notUpdatedIds.join("\n")); showToast(t("common.copied")); }
-                catch { showToast(t("common.copyFailed"), "error"); }
-              }}>{t("common.copy")}</Button>
-              <Button onClick={() => setNotUpdatedIds([])}>{t("common.close")}</Button>
-            </>}>
-            <p className="mb-2 text-sm text-muted-foreground">{t("accounts.batchNotUpdatedHint")}</p>
-            <textarea readOnly aria-label={t("accounts.batchNotUpdated", { count: notUpdatedIds.length })}
-              className="min-h-28 w-full rounded-md border bg-muted/20 p-2 font-mono text-sm" value={notUpdatedIds.join("\n")} />
-          </Modal>
           {confirmDialog}
         </>
       </StateShell>
+      <BatchNotUpdatedModal ids={notUpdatedIds} onClose={() => setNotUpdatedIds([])} />
     </div>
   );
 }

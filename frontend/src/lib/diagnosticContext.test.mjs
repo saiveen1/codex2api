@@ -10,6 +10,7 @@ import {
   diagnosticErrorNotes,
   getDiagnosticError,
   getDiagnosticRequestScopes,
+  getErrorAttempt,
   parseDiagnosticContext,
   getUsageResponseTiming,
   getSelectionReason,
@@ -25,6 +26,59 @@ test('diagnostic context safely distinguishes historical, invalid, and oversized
   if (oversized.state === 'oversize') {
     assert.ok(oversized.bytes > oversized.maxBytes)
   }
+})
+
+const retryContext = (fields) => JSON.stringify({ schema: 2, event: 'attempt_outcome', outcome: 'failure', ...fields })
+
+test('first failure can schedule a retry; final failure still displays its actual attempt number', () => {
+  assert.deepEqual(getErrorAttempt({
+    attempt_index: 1, is_retry_attempt: true,
+    diagnostic_context: retryContext({ usage_attempt: 1, retry_scheduled: true }),
+  }), { attemptIndex: 1, retryScheduled: true })
+  assert.deepEqual(getErrorAttempt({
+    attempt_index: 3, is_retry_attempt: false,
+    diagnostic_context: retryContext({ usage_attempt: 3, attempt: { index: 5 }, retry_scheduled: false }),
+  }), { attemptIndex: 3, retryScheduled: false })
+})
+
+test('history preserves only recorded attempt numbers and positive retry flags', () => {
+  assert.deepEqual(getErrorAttempt({ attempt_index: 2, is_retry_attempt: false }), { attemptIndex: 2, retryScheduled: undefined })
+  for (const attempt_index of [undefined, 0, -1, 1.5, '1']) {
+    assert.deepEqual(getErrorAttempt({ attempt_index, is_retry_attempt: true }), { attemptIndex: undefined, retryScheduled: true })
+  }
+  assert.deepEqual(getErrorAttempt({
+    attempt_index: 0, is_retry_attempt: false, diagnostic_context: retryContext({ attempt: { index: 1 } }),
+  }), { attemptIndex: undefined, retryScheduled: undefined })
+})
+
+test('a retry decision must be a boolean on a matching attempt outcome, not a request-end default', () => {
+  for (const context of [
+    'invalid JSON', 'x'.repeat(DIAGNOSTIC_CONTEXT_MAX_BYTES + 1),
+    retryContext({ event: 'request_end', attempt: { index: 2 }, retry_scheduled: false }),
+    retryContext({ schema: 1, usage_attempt: 2, retry_scheduled: false }),
+    retryContext({ usage_attempt: 2, retry_scheduled: 'false' }),
+    retryContext({ usage_attempt: 1, retry_scheduled: false }),
+  ]) {
+    assert.deepEqual(getErrorAttempt({ attempt_index: 2, is_retry_attempt: false, diagnostic_context: context }), {
+      attemptIndex: 2, retryScheduled: undefined,
+    })
+  }
+})
+
+test('contradictory positive and negative evidence is unknown, but a default false flag is not negative evidence', () => {
+  const row = { attempt_index: 2, is_retry_attempt: true }
+  assert.deepEqual(getErrorAttempt({
+    attempt_index: 0, is_retry_attempt: false, diagnostic_context: retryContext({ retry_scheduled: false }),
+  }), { attemptIndex: undefined, retryScheduled: false })
+  assert.deepEqual(getErrorAttempt({ ...row, diagnostic_context: retryContext({ usage_attempt: 2, retry_scheduled: false }) }), {
+    attemptIndex: 2, retryScheduled: undefined,
+  })
+  assert.deepEqual(getErrorAttempt({ ...row, diagnostic_context: retryContext({ usage_attempt: 1, retry_scheduled: false }) }), {
+    attemptIndex: 2, retryScheduled: true,
+  })
+  assert.deepEqual(getErrorAttempt({ ...row, is_retry_attempt: false, diagnostic_context: retryContext({ usage_attempt: 2, retry_scheduled: true }) }), {
+    attemptIndex: 2, retryScheduled: true,
+  })
 })
 
 test('usage response timings preserve two samples and never invent historical or missing output', () => {

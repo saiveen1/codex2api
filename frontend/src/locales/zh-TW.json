@@ -1,4 +1,13 @@
 {
+  "opsErrors": {
+    "attempt": "第 {{index}} 次嘗試",
+    "retryScheduled": "計畫重試",
+    "retryNotScheduled": "未計畫重試",
+    "retryMarked": "有重試標記",
+    "retryUnmarked": "無重試標記",
+    "anyRetryFlag": "全部重試標記",
+    "accountReference": "帳號 #{{id}}"
+  },
   "forceFast": {
     "label": "強制 Fast",
     "hint": "僅影響傳送至官方 Codex 的模型請求。",

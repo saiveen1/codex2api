@@ -17,9 +17,11 @@ import {
   getDiagnosticError,
   getDiagnosticRequestScopes,
   getDispatchDecision,
+  getErrorAttempt,
   getSelectionReason,
   usageDiagnosticStatus,
   parseDiagnosticContext,
+  type DiagnosticContextParseResult,
   type DiagnosticRecord,
 } from '../lib/diagnosticContext'
 import { Button } from '@/components/ui/button'
@@ -460,17 +462,32 @@ function DiagnosticActions({ requestId, keyId, onSearchRequest }: { requestId?: 
   </div>
 }
 
+export function ErrorAttemptBadges({ log, parsed, className }: { log: UsageLog; parsed?: DiagnosticContextParseResult; className?: string }) {
+  const { t } = useTranslation()
+  const { attemptIndex, retryScheduled } = getErrorAttempt(log, parsed)
+  if (attemptIndex === undefined && retryScheduled === undefined) return null
+  return (
+    <div className={`flex flex-wrap gap-1 ${className ?? ''}`}>
+      {attemptIndex !== undefined && <Badge variant="outline" className="text-[11px]">{t('opsErrors.attempt', { index: attemptIndex })}</Badge>}
+      {retryScheduled !== undefined && <Badge variant={retryScheduled ? 'secondary' : 'outline'} className="text-[11px]">
+        {t(retryScheduled ? 'opsErrors.retryScheduled' : 'opsErrors.retryNotScheduled')}
+      </Badge>}
+    </div>
+  )
+}
+
 function DiagnosticDetailsContent({ log, actions }: { log: UsageLog; actions: ReactNode }) {
   const { t } = useTranslation()
   const parsed = useMemo(() => parseDiagnosticContext(log.diagnostic_context), [log.diagnostic_context])
+  const attemptBadges = usageDiagnosticStatus(log, parsed).failed ? <ErrorAttemptBadges log={log} parsed={parsed} /> : null
   if (parsed.state === 'legacy') {
-    return <><LegacyDiagnosticState />{actions}</>
+    return <div className="space-y-3">{attemptBadges}<LegacyDiagnosticState />{actions}</div>
   }
   if (parsed.state === 'oversize') {
-    return <><DiagnosticStateNotice title="诊断上下文过大 / context too large">该记录的诊断上下文为 {formatBytes(parsed.bytes)}，超过前端安全读取上限 {formatBytes(parsed.maxBytes)}，因此未展开。原始请求无法由此界面重建。</DiagnosticStateNotice>{actions}</>
+    return <div className="space-y-3">{attemptBadges}<DiagnosticStateNotice title="诊断上下文过大 / context too large">该记录的诊断上下文为 {formatBytes(parsed.bytes)}，超过前端安全读取上限 {formatBytes(parsed.maxBytes)}，因此未展开。原始请求无法由此界面重建。</DiagnosticStateNotice>{actions}</div>
   }
   if (parsed.state === 'invalid') {
-    return <><DiagnosticStateNotice title="诊断上下文无效 / invalid context">已保存的诊断上下文不是可安全解析的 JSON（{parsed.reason === 'invalid_json' ? 'JSON 格式错误' : '顶层不是对象'}）。页面已保留原日志，不会因该记录崩溃。</DiagnosticStateNotice>{actions}</>
+    return <div className="space-y-3">{attemptBadges}<DiagnosticStateNotice title="诊断上下文无效 / invalid context">已保存的诊断上下文不是可安全解析的 JSON（{parsed.reason === 'invalid_json' ? 'JSON 格式错误' : '顶层不是对象'}）。页面已保留原日志，不会因该记录崩溃。</DiagnosticStateNotice>{actions}</div>
   }
 
   const event = parsed.event
@@ -500,15 +517,15 @@ function DiagnosticDetailsContent({ log, actions }: { log: UsageLog; actions: Re
     ['duration', formatMilliseconds(event.duration_ms ?? log.duration_ms)],
     ['first token', formatMilliseconds(event.first_token_ms ?? log.first_token_ms)],
   ].filter(([, value]) => value !== '—')
-  const retryScheduled = diagnosticBoolean(event.retry_scheduled)
   const usageAttempt = diagnosticNumber(event.usage_attempt)
 
   return (
     <div className="space-y-3">
+      {attemptBadges}
       <DispatchOverview log={log} event={event} />
       {log.account_id > 0 && <section className="space-y-1 rounded-lg border border-border p-3 text-sm">
         <p className="font-semibold">{selection ? t(`accounts.selectionReason.${selection}`) : t('accounts.selectionUnrecorded')}</p>
-        <p>{t('accounts.selectedAttempt', { index: log.attempt_index || '—', id: log.account_id })}</p>
+        <p>{log.attempt_index > 0 ? t('accounts.selectedAttempt', { index: log.attempt_index, id: log.account_id }) : t('opsErrors.accountReference', { id: log.account_id })}</p>
         {log.attempt_index > 1 && <p className="text-xs text-muted-foreground">{t('accounts.selectionCompare')}</p>}
       </section>}
       {actions}
@@ -529,12 +546,11 @@ function DiagnosticDetailsContent({ log, actions }: { log: UsageLog; actions: Re
             <StatusPill label="协议 / protocol" value={attempt?.protocol} group="protocol" />
             <StatusPill label="流式 / stream" value={event.stream} />
             <StatusPill label="WebSocket" value={event.websocket} />
-            {retryScheduled !== undefined ? <StatusPill label="计划重试 / retry scheduled" value={retryScheduled} /> : null}
           </div>
           <div className="grid gap-2 sm:grid-cols-2">{overview.map(([label, value]) => <DetailRow key={label} label={label} value={value} mono />)}</div>
           <div className="grid gap-2 sm:grid-cols-2">{ids.map((item) => <DetailRow key={item.label} label={item.label} value={item.value} mono />)}</div>
           <div className="grid gap-2 sm:grid-cols-2">
-            <DetailRow label="尝试序号 / attempt" value={text(attempt?.index, String(log.attempt_index || '—'))} mono />
+            <DetailRow label="派发序号 / trace attempt" value={text(attempt?.index)} mono />
             <DetailRow label="尝试 HTTP status" value={text(attempt?.http_status)} mono />
             <DetailRow label="usage attempt" value={usageAttempt === undefined ? '—' : String(usageAttempt)} mono />
             <DetailRow label="请求线缆字节 / wire bytes" value={formatBytes(attempt?.request_bytes)} mono />

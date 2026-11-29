@@ -80,6 +80,25 @@ export function parseDiagnosticContext(
   }
 }
 
+export function getErrorAttempt(
+  log: { attempt_index?: number | null; is_retry_attempt?: boolean | null; diagnostic_context?: string | null },
+  parsed = parseDiagnosticContext(log.diagnostic_context),
+) {
+  const index = diagnosticNumber(log.attempt_index)
+  const attemptIndex = index !== undefined && Number.isSafeInteger(index) && index > 0 ? index : undefined
+  const event = parsed.state === 'valid' ? parsed.event : undefined
+  // Other event types can serialize retry_scheduled with its default false, without a retry decision.
+  const recordedRetry = event?.schema === 2 && event.event === 'attempt_outcome'
+    && (event.usage_attempt === undefined || event.usage_attempt === attemptIndex)
+    ? diagnosticBoolean(event.retry_scheduled) : undefined
+  // A legacy false can be a column default; true is positive evidence unless a matching outcome contradicts it.
+  const retryMarked = log.is_retry_attempt === true
+  return {
+    attemptIndex,
+    retryScheduled: retryMarked ? (recordedRetry === false ? undefined : true) : recordedRetry,
+  }
+}
+
 export function getUsageResponseTiming(value?: string | null) {
   const parsed = parseDiagnosticContext(value)
   const timing = parsed.state === 'valid' ? diagnosticRecord(parsed.event.response_timing) : undefined
@@ -257,8 +276,10 @@ export function getDispatchDecision(event: DiagnosticRecord) {
   }
 }
 
-export function usageDiagnosticStatus(log: { status_code: number; diagnostic_context?: string | null; error_message?: string; upstream_error_kind?: string }) {
-  const parsed = parseDiagnosticContext(log.diagnostic_context)
+export function usageDiagnosticStatus(
+  log: { status_code: number; diagnostic_context?: string | null; error_message?: string; upstream_error_kind?: string },
+  parsed = parseDiagnosticContext(log.diagnostic_context),
+) {
   const event = parsed.state === 'valid' ? parsed.event : undefined
   const outcomeStatus = diagnosticNumber(event?.outcome_status)
   const failed = log.status_code >= 400 || (outcomeStatus ?? 0) >= 400

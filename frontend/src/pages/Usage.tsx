@@ -25,7 +25,7 @@ import { useConfirmDialog } from '../hooks/useConfirmDialog'
 import { useToast } from '../hooks/useToast'
 import { DEFAULT_PAGE_SIZE_OPTIONS, usePersistedPageSize } from '../hooks/usePersistedPageSize'
 import type { APIKeyRow, ChartAggregation, OpsErrorSummary, SystemSettings, UsageAPIKeyStat, UsageEndpointStat, UsageLog, UsageModelStat, UsageStats, PromptFilterLog, PromptPolicyIncidentDetailResponse } from '../types'
-import { DiagnosticDetailsButton, diagnosticContextSummary } from '../components/DiagnosticDetailsDialog'
+import { DiagnosticDetailsButton, ErrorAttemptBadges, diagnosticContextSummary } from '../components/DiagnosticDetailsDialog'
 import { usageDiagnosticStatus } from '../lib/diagnosticContext'
 import { cn, formatCompactEmail } from '../lib/utils'
 import { formatUsageClientIP, formatUsageNumber as formatTokens } from '../lib/usageFormat'
@@ -44,7 +44,7 @@ import {
   TableHeader,
   TableRow,
 } from '@/components/ui/table'
-import { Activity, Box, Clock, Zap, Sparkles, AlertTriangle, Search, Brain, X, Image as ImageIcon, Info, CircleDollarSign, BarChart3, KeyRound, Route, SlidersHorizontal, ShieldAlert, RefreshCw, ChevronDown, RotateCcw, PlugZap, FlaskConical } from 'lucide-react'
+import { Activity, Box, Clock, Zap, Sparkles, AlertTriangle, Search, Brain, X, Image as ImageIcon, Info, CircleDollarSign, BarChart3, KeyRound, Route, SlidersHorizontal, ShieldAlert, RefreshCw, ChevronDown, PlugZap, FlaskConical } from 'lucide-react'
 
 import { Input } from '@/components/ui/input'
 import { Select } from '@/components/ui/select'
@@ -919,12 +919,6 @@ function UsageErrorSummaryCell({ log, mobile = false, showAction, onSearchReques
         <span className="truncate text-[11px] font-semibold text-foreground" title={errorKind || t('usage.unknownErrorKind')}>
           {errorKind || t('usage.unknownErrorKind')}
         </span>
-        {log.is_retry_attempt ? (
-          <Badge variant="outline" className="ml-auto shrink-0 gap-0.5 border-transparent bg-blue-500/12 px-1.5 py-0 text-[10px] text-blue-600 dark:bg-blue-500/20 dark:text-blue-300">
-            <RotateCcw className="size-2.5" />
-            #{Math.max(1, log.attempt_index)}
-          </Badge>
-        ) : null}
       </div>
       <div
         className={cn(
@@ -935,6 +929,7 @@ function UsageErrorSummaryCell({ log, mobile = false, showAction, onSearchReques
       >
         {conciseSummary}
       </div>
+      <ErrorAttemptBadges log={log} className="mt-1" />
       {showAction ? <div className="mt-2">
         <DiagnosticDetailsButton log={log} onSearchRequest={onSearchRequest} variant="ghost" className="h-6 px-1.5 text-[11px]" />
       </div> : null}
@@ -2153,7 +2148,7 @@ export default function Usage() {
                   { label: '401', value: errorSummary.unauthorized, status: '401' as UsageStatusFilter },
                   { label: '429', value: errorSummary.rate_limited, status: '429' as UsageStatusFilter },
                   { label: '499', value: errorSummary.canceled, status: '499' as UsageStatusFilter },
-                  { label: t('usage.retryRequests'), value: errorSummary.retry_attempts, retry: 'true' as UsageRetryFilter },
+                  { label: t('opsErrors.retryMarked'), value: errorSummary.retry_attempts, retry: 'true' as UsageRetryFilter },
                 ].map((item) => (
                   <button
                     key={item.label}
@@ -2328,11 +2323,11 @@ export default function Usage() {
                     compact
                     value={filterRetry}
                     onValueChange={(value) => { setFilterRetry(value as UsageRetryFilter); setPage(1) }}
-                    placeholder={t('usage.allAttempts')}
+                    placeholder={t('opsErrors.anyRetryFlag')}
                     options={[
-                      { label: t('usage.allAttempts'), value: '' },
-                      { label: t('usage.initialRequests'), value: 'false' },
-                      { label: t('usage.retryRequests'), value: 'true' },
+                      { label: t('opsErrors.anyRetryFlag'), value: '' },
+                      { label: t('opsErrors.retryUnmarked'), value: 'false' },
+                      { label: t('opsErrors.retryMarked'), value: 'true' },
                     ]}
                   />
                   <Select

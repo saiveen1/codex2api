@@ -98,8 +98,14 @@ Responses WebSocket 在最终帧发送点保存结构；未接入最终帧采集
 | `websocket_error` | WebSocket 网关错误，不保存任意 message/details 正文 |
 | `attempt.index` / `usage_attempt` | 实际派发序号 / 原业务重试计数，两者可能不同 |
 | `attempt.http_status` / `downstream_http_status` / `outcome_status` | 上游状态 / 下游状态 / 业务结果；HTTP 200 不保证成功 |
-| `retry_scheduled` | 当时计划重试；随后仍可能被取消，不代表已派发 |
+| `retry_scheduled`（`attempt_outcome`） | 当时是否计划重试；计划随后仍可能被取消，不代表已派发 |
 | `attempt.protocol/request_encoding/request_bytes/request_capture` | 协议、编码、线缆字节数和采集来源 |
+
+用量和运维错误列表的「第 N 次尝试」只读取该行保存的正整数 `usage_logs.attempt_index`。首次尝试为 1，末次失败也显示实际序号；缺失或默认为 0 时不显示，不从重试标记、诊断派发序号或请求终态补造序号。
+
+重试计划单独显示。正常用量路径把当前行的决定同时写入 `is_retry_attempt` 和 `diagnostic_context` 的 `attempt_outcome.retry_scheduled`。诊断事件如有 `usage_attempt`，须与当前行序号匹配才使用其中的决定；`attempt.index` 是另一个计数，不能拿来匹配流水号。`request_end` 等事件可能仅序列化默认 `false`，不能当作「未计划重试」。仅有 `is_retry_attempt=true` 的历史记录或精简记录仍可说明当时有重试计划；旧行或未采集该决定的路径也会返回默认 `false`，不能据此断言未计划。若同一行的有效诊断说未计划而原列为 `true`，两者冲突，不展示计划状态。
+
+错误统计和筛选沿用原有 `is_retry_attempt` 标记及口径；「无重试标记」包括计划未知的记录，不等于「未计划重试」。不会回填历史记录或改变重试策略。
 
 续想快照及旧流的证据绑定原尝试，不能被后续账号/请求覆盖。恢复成功会另有成功结果，不应把所有事件行重复统计为失败请求。
 
