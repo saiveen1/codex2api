@@ -1,7 +1,27 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { buildBatchMetadataUpdate } from "./accountBatchUpdate.ts";
+import { buildBatchAccessPatch, buildBatchMetadataUpdate, buildBatchQuotaPatch } from "./accountBatchUpdate.ts";
+
+test("batch quota edits leave unchecked fields alone and reject invalid thresholds", () => {
+  assert.deepEqual(buildBatchQuotaPatch({}), {});
+  assert.deepEqual(buildBatchQuotaPatch({ auto_pause_5h_threshold: '92.5', auto_pause_7d_threshold: undefined }), { auto_pause_5h_threshold: 0.925 });
+  assert.deepEqual(buildBatchQuotaPatch({ auto_pause_7d_disabled: false }), { auto_pause_7d_disabled: false });
+  for (const value of ['', '0']) {
+    assert.deepEqual(buildBatchQuotaPatch({ auto_pause_7d_threshold: value, auto_pause_5h_disabled: true }), { auto_pause_7d_threshold: null, auto_pause_5h_disabled: true });
+  }
+  assert.equal(buildBatchQuotaPatch({ auto_pause_5h_threshold: '101', auto_pause_7d_disabled: false }), null);
+});
+
+test("proxy binding and key replacement are independent; clearing must be explicit", () => {
+  const url = 'http://proxy.invalid:8080';
+  assert.deepEqual(buildBatchAccessPatch('keep', url, 'keep', [2]), {});
+  assert.deepEqual(buildBatchAccessPatch('set', ` ${url} `, 'keep', []), { proxy_url: url });
+  assert.deepEqual(buildBatchAccessPatch('clear', url, 'set', [2, 4]), { proxy_url: '', allowed_api_key_ids: [2, 4] });
+  assert.deepEqual(buildBatchAccessPatch('keep', url, 'clear', [2]), { allowed_api_key_ids: [] });
+  assert.equal(buildBatchAccessPatch('set', '  ', 'clear', []), null);
+  assert.equal(buildBatchAccessPatch('clear', url, 'set', []), null);
+});
 
 test("buildBatchMetadataUpdate includes enabled scheduler fields", () => {
   const payload = buildBatchMetadataUpdate({

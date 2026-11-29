@@ -1,5 +1,33 @@
 import type { BatchUpdateAccountsRequest, CodexFingerprintMode } from "../types";
 
+import { autoPauseThresholdPercentToRatio, isAutoPauseThresholdPercentInvalid } from "./autoPauseThreshold.ts";
+
+export type BatchMode = "keep" | "set" | "clear";
+export type BatchQuotaDraft = Partial<Record<`auto_pause_${"5h" | "7d"}_threshold`, string> & Record<`auto_pause_${"5h" | "7d"}_disabled`, boolean>>;
+
+export function buildBatchQuotaPatch(draft: BatchQuotaDraft) {
+  const patch: Pick<BatchUpdateAccountsRequest, keyof BatchQuotaDraft> = {};
+  for (const window of ["5h", "7d"] as const) {
+    const threshold = `auto_pause_${window}_threshold` as const;
+    const disabled = `auto_pause_${window}_disabled` as const;
+    const input = draft[threshold];
+    if (input !== undefined) {
+      if (isAutoPauseThresholdPercentInvalid(input)) return null;
+      patch[threshold] = autoPauseThresholdPercentToRatio(input);
+    }
+    if (draft[disabled] !== undefined) patch[disabled] = draft[disabled];
+  }
+  return patch;
+}
+
+export function buildBatchAccessPatch(proxy: BatchMode, url: string, keys: BatchMode, ids: number[]) {
+  const patch: { proxy_url?: string; allowed_api_key_ids?: number[] } = {};
+  if ((proxy === "set" && !url.trim()) || (keys === "set" && !ids.length)) return null;
+  if (proxy !== "keep") patch.proxy_url = proxy === "clear" ? "" : url.trim();
+  if (keys !== "keep") patch.allowed_api_key_ids = keys === "clear" ? [] : [...ids];
+  return patch;
+}
+
 export interface BuildBatchMetadataUpdateOptions {
   ids: number[];
   updateTags: boolean;

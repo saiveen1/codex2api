@@ -38,6 +38,7 @@ import AccountHrefQuickEditor, {
 import SubscriptionBadge from "../components/SubscriptionBadge";
 import {
   buildProxyBindingContext,
+  proxyIsSelectable,
   type ProxyBindingContext,
 } from "../lib/accountProxyBinding";
 import Modal from "../components/Modal";
@@ -117,7 +118,7 @@ import type {
 import { SUBSCRIPTION_FILTER_OPTIONS } from "../types";
 import { getErrorMessage } from "../utils/error";
 import { formatRelativeTime, formatBeijingTime } from "../utils/time";
-import { buildBatchMetadataUpdate } from "../lib/accountBatchUpdate";
+import { buildBatchAccessPatch, buildBatchMetadataUpdate, buildBatchQuotaPatch, type BatchMode, type BatchQuotaDraft } from "../lib/accountBatchUpdate";
 import {
   autoPauseThresholdPercentToRatio as percentThresholdInputToRatio,
   formatAutoPauseThresholdPercent as formatQuotaAutoPausePercentInput,
@@ -2329,17 +2330,15 @@ export default function Accounts() {
   const [batchUpdateTimezone, setBatchUpdateTimezone] = useState(false);
   const [batchTimezone, setBatchTimezone] = useState("");
   const [batchTimezoneCustom, setBatchTimezoneCustom] = useState(false);
+  const [batchProxyMode, setBatchProxyMode] = useState<BatchMode>("keep");
+  const [batchProxyUrl, setBatchProxyUrl] = useState("");
+  const [batchKeyMode, setBatchKeyMode] = useState<BatchMode>("keep");
+  const [batchKeyIds, setBatchKeyIds] = useState<number[]>([]);
+  const [apiKeysReady, setAPIKeysReady] = useState(false);
   const [batchMetaSubmitting, setBatchMetaSubmitting] = useState(false);
   const [showBatchQuotaAutoPauseEditor, setShowBatchQuotaAutoPauseEditor] =
     useState(false);
-  const [batchAutoPause5hThresholdInput, setBatchAutoPause5hThresholdInput] =
-    useState("");
-  const [batchAutoPause7dThresholdInput, setBatchAutoPause7dThresholdInput] =
-    useState("");
-  const [batchAutoPause5hDisabled, setBatchAutoPause5hDisabled] =
-    useState(false);
-  const [batchAutoPause7dDisabled, setBatchAutoPause7dDisabled] =
-    useState(false);
+  const [batchQuota, setBatchQuota] = useState<BatchQuotaDraft>({});
   const [batchQuotaAutoPauseSubmitting, setBatchQuotaAutoPauseSubmitting] =
     useState(false);
   const [visibleColumns, setVisibleColumns] = useState<
@@ -2857,8 +2856,11 @@ export default function Accounts() {
   useEffect(() => {
     if (providerView !== "codex") return;
     let cancelled = false;
+    setAPIKeysReady(false);
     void api.getAPIKeys({ view: 'lite' })
-      .then((response) => { if (!cancelled) setAPIKeys(response.keys ?? []); })
+      .then((response) => {
+        if (!cancelled) { setAPIKeys(response.keys ?? []); setAPIKeysReady(true); }
+      })
       .catch(() => undefined);
     void api.listAccountGroups()
       .then((response) => { if (!cancelled) setAllGroups(response.groups ?? []); })
@@ -5347,6 +5349,10 @@ export default function Accounts() {
 
   const openBatchMetaEditor = () => {
     setBatchMetaMode("all");
+    setBatchProxyMode("keep");
+    setBatchProxyUrl("");
+    setBatchKeyMode("keep");
+    setBatchKeyIds([]);
     setBatchUpdateTags(false);
     setBatchTags([]);
     setBatchUpdateGroups(false);
@@ -5625,6 +5631,9 @@ export default function Accounts() {
   const batchSchedulerPriorityInvalid =
     batchUpdateSchedulerPriority &&
     isSchedulerPriorityInputInvalid(batchSchedulerPriorityInput);
+  const batchAccess = batchMetaMode === "all"
+    ? buildBatchAccessPatch(batchProxyMode, batchProxyUrl, batchKeyMode, batchKeyIds)
+    : {};
   const batchMetaHasUpdates =
     batchUpdateTags ||
     batchUpdateGroups ||
@@ -5633,8 +5642,9 @@ export default function Accounts() {
     batchUpdateKeepConcurrency ||
     batchUpdateSchedulerPriority ||
     batchUpdateCodexFingerprintMode ||
-    batchUpdateTimezone;
+    batchUpdateTimezone || (batchMetaMode === "all" && (batchProxyMode !== "keep" || batchKeyMode !== "keep"));
   const batchMetaInvalid =
+    !batchAccess || (batchMetaMode === "all" && batchKeyMode !== "keep" && !apiKeysReady) ||
     batchScoreBiasInvalid ||
     batchBaseConcurrencyInvalid ||
     batchSchedulerPriorityInvalid;
@@ -5642,14 +5652,20 @@ export default function Accounts() {
   const handleBatchSaveMeta = async () => {
     const ids = Array.from(selected);
     if (ids.length === 0 || !batchMetaHasUpdates) return;
-    if (batchMetaInvalid) {
+    if (batchMetaInvalid || !batchAccess) {
       showToast(t("accounts.schedulerInvalidInput"), "error");
       return;
     }
     setBatchMetaSubmitting(true);
     try {
-      const result = await api.batchUpdateAccounts(
-        buildBatchMetadataUpdate({
+      if (batchAccess.allowed_api_key_ids !== undefined && !await confirm({
+        title: t("accounts.allowedAPIKeysLabel"),
+        description: t(batchAccess.allowed_api_key_ids.length ? "accounts.batchKeysReplaceConfirm" : "accounts.batchKeysClearConfirm", { count: ids.length, keys: batchKeyIds.length }),
+        confirmText: t("common.save"),
+      })) return;
+      const result = await api.batchUpdateAccounts({
+        ...batchAccess,
+        ...buildBatchMetadataUpdate({
           ids,
           updateTags: batchUpdateTags,
           tags: batchTags,
@@ -5670,7 +5686,7 @@ export default function Accounts() {
           updateTimezone: batchUpdateTimezone,
           timezone: batchTimezone,
         }),
-      );
+      });
       showToast(
         t("accounts.batchMetaDone", {
           success: result.success,
@@ -5690,36 +5706,18 @@ export default function Accounts() {
   };
 
   const openBatchQuotaAutoPauseEditor = () => {
-    setBatchAutoPause5hThresholdInput("");
-    setBatchAutoPause7dThresholdInput("");
-    setBatchAutoPause5hDisabled(false);
-    setBatchAutoPause7dDisabled(false);
+    setBatchQuota({});
     setShowBatchQuotaAutoPauseEditor(true);
   };
 
+  const batchQuotaPatch = buildBatchQuotaPatch(batchQuota);
+  const canSaveBatchQuota = batchQuotaPatch !== null && Object.keys(batchQuotaPatch).length > 0;
   const handleBatchSaveQuotaAutoPause = async () => {
     const ids = Array.from(selected);
-    if (ids.length === 0) return;
-    if (
-      isPercentThresholdInputInvalid(batchAutoPause5hThresholdInput) ||
-      isPercentThresholdInputInvalid(batchAutoPause7dThresholdInput)
-    ) {
-      showToast(t("accounts.autoPauseThresholdRange"), "error");
-      return;
-    }
+    if (!ids.length || !batchQuotaPatch || !canSaveBatchQuota) return;
     setBatchQuotaAutoPauseSubmitting(true);
     try {
-      const payload = {
-        auto_pause_5h_threshold: percentThresholdInputToRatio(
-          batchAutoPause5hThresholdInput,
-        ),
-        auto_pause_7d_threshold: percentThresholdInputToRatio(
-          batchAutoPause7dThresholdInput,
-        ),
-        auto_pause_5h_disabled: batchAutoPause5hDisabled,
-        auto_pause_7d_disabled: batchAutoPause7dDisabled,
-      };
-      const result = await api.batchUpdateAccounts({ ids, ...payload });
+      const result = await api.batchUpdateAccounts({ ids, ...batchQuotaPatch });
       showToast(
         t("accounts.batchAutoPauseDone", {
           success: result.success,
@@ -6047,12 +6045,6 @@ export default function Accounts() {
     editDispatchCountLimitPreview && editingAccount
       ? formatResetAt(editingAccount.dispatch_count_reset_at)
       : null;
-  const batchAutoPause5hThresholdInvalid = isPercentThresholdInputInvalid(
-    batchAutoPause5hThresholdInput,
-  );
-  const batchAutoPause7dThresholdInvalid = isPercentThresholdInputInvalid(
-    batchAutoPause7dThresholdInput,
-  );
   const openAIAccountInputInvalid = Boolean(
     editingAccount?.openai_responses_api &&
     editTab === "account" &&
@@ -11151,6 +11143,24 @@ export default function Accounts() {
                       disabled: !batchUpdateTimezone,
                     })}
                   </div>
+                  <div className="space-y-3 rounded-xl border border-border p-4 md:col-span-2">
+                    <div className="text-sm font-semibold">{t("accounts.proxyUrl")}</div>
+                    <Select aria-label={t("accounts.proxyUrl")} value={batchProxyMode} onValueChange={v => setBatchProxyMode(v as BatchMode)} options={[
+                      { value: "keep", label: t("accounts.batchKeep") }, { value: "set", label: t("accounts.batchBindProxy") }, { value: "clear", label: t("accounts.batchUnbindProxy") },
+                    ]} />
+                    {batchProxyMode === "set" && <ProxyField label="" value={batchProxyUrl} onChange={setBatchProxyUrl}
+                      proxies={proxyPool.filter(proxy => !proxy.exclusive || Array.from(selected).every(id => proxyIsSelectable(proxy, id, true)))} accountId={selected.values().next().value} />}
+                  </div>
+                  <div className="space-y-3 rounded-xl border border-border p-4 md:col-span-2">
+                    <div className="text-sm font-semibold">{t("accounts.allowedAPIKeysLabel")}</div>
+                    <Select aria-label={t("accounts.allowedAPIKeysLabel")} disabled={!apiKeysReady} value={batchKeyMode} onValueChange={v => setBatchKeyMode(v as BatchMode)} options={[
+                      { value: "keep", label: t("accounts.batchKeep") }, { value: "set", label: t("accounts.batchReplaceKeys") }, { value: "clear", label: t("accounts.batchAllowAllKeys") },
+                    ]} />
+                    {!apiKeysReady && <p className="text-xs text-muted-foreground">{t("accounts.batchKeysUnavailable")}</p>}
+                    {batchKeyMode === "set" && <APIKeyMultiSelect options={apiKeys} value={batchKeyIds} disabled={!apiKeysReady || !apiKeys.length} onChange={setBatchKeyIds}
+                      allLabel={t("accounts.allowedAPIKeysPlaceholder")} selectedLabel={t("accounts.allowedAPIKeysSelected", { count: batchKeyIds.length })}
+                      placeholder={t("accounts.allowedAPIKeysPlaceholder")} emptyLabel={t("accounts.allowedAPIKeysNoOptions")} emptyHint={t("accounts.allowedAPIKeysNoOptions")} />}
+                  </div>
                 </div>
               ) : null}
               <div className="rounded-xl border border-border p-4">
@@ -11256,11 +11266,7 @@ export default function Accounts() {
                 <Button
                   type="button"
                   onClick={() => void handleBatchSaveQuotaAutoPause()}
-                  disabled={
-                    batchQuotaAutoPauseSubmitting ||
-                    batchAutoPause5hThresholdInvalid ||
-                    batchAutoPause7dThresholdInvalid
-                  }
+                  disabled={batchQuotaAutoPauseSubmitting || !canSaveBatchQuota}
                 >
                   {batchQuotaAutoPauseSubmitting
                     ? t("common.saving")
@@ -11274,36 +11280,30 @@ export default function Accounts() {
                 {t("accounts.batchAutoPauseDesc", { count: selected.size })}
               </div>
               <div className="grid gap-4 md:grid-cols-2">
-                <QuotaAutoPauseWindowEditor
-                  disabledLabel={t("accounts.autoPause5hDisabled")}
-                  disabledHint={t("accounts.autoPauseDisabledHint")}
-                  thresholdLabel={t("accounts.autoPause5hThreshold")}
-                  thresholdHint={t("accounts.autoPauseThresholdHint")}
-                  thresholdPlaceholder={t(
-                    "accounts.autoPauseThresholdPlaceholder",
-                  )}
-                  thresholdValue={batchAutoPause5hThresholdInput}
-                  thresholdInvalid={batchAutoPause5hThresholdInvalid}
-                  disabled={batchAutoPause5hDisabled}
-                  invalidLabel={t("accounts.autoPauseThresholdRange")}
-                  onThresholdChange={setBatchAutoPause5hThresholdInput}
-                  onDisabledChange={setBatchAutoPause5hDisabled}
-                />
-                <QuotaAutoPauseWindowEditor
-                  disabledLabel={t("accounts.autoPause7dDisabled")}
-                  disabledHint={t("accounts.autoPauseDisabledHint")}
-                  thresholdLabel={t("accounts.autoPause7dThreshold")}
-                  thresholdHint={t("accounts.autoPauseThresholdHint")}
-                  thresholdPlaceholder={t(
-                    "accounts.autoPauseThresholdPlaceholder",
-                  )}
-                  thresholdValue={batchAutoPause7dThresholdInput}
-                  thresholdInvalid={batchAutoPause7dThresholdInvalid}
-                  disabled={batchAutoPause7dDisabled}
-                  invalidLabel={t("accounts.autoPauseThresholdRange")}
-                  onThresholdChange={setBatchAutoPause7dThresholdInput}
-                  onDisabledChange={setBatchAutoPause7dDisabled}
-                />
+                {(["5h", "7d"] as const).map((window) => {
+                  const threshold = `auto_pause_${window}_threshold` as const;
+                  const disabled = `auto_pause_${window}_disabled` as const;
+                  const thresholdLabel = t(`accounts.autoPause${window}Threshold`);
+                  const disabledLabel = t(`accounts.autoPause${window}Disabled`);
+                  const input = batchQuota[threshold];
+                  const flag = batchQuota[disabled];
+                  return <div key={window} className="space-y-3 rounded-lg border border-border p-3">
+                    <label className="flex items-center gap-2 text-sm font-semibold">
+                      <input type="checkbox" checked={input !== undefined} onChange={e => setBatchQuota({ ...batchQuota, [threshold]: e.target.checked ? "" : undefined })} />
+                      {thresholdLabel}
+                    </label>
+                    <Input aria-label={thresholdLabel} type="number" min={0} max={100} step={0.1} disabled={input === undefined} value={input ?? ""} placeholder={t("accounts.autoPauseThresholdPlaceholder")} onChange={e => setBatchQuota({ ...batchQuota, [threshold]: e.target.value })} />
+                    {input !== undefined && isPercentThresholdInputInvalid(input) && <p className="text-xs text-destructive">{t("accounts.autoPauseThresholdRange")}</p>}
+                    <div className="flex items-center justify-between gap-2">
+                      <label className="flex items-center gap-2 text-sm font-semibold">
+                        <input type="checkbox" checked={flag !== undefined} onChange={e => setBatchQuota({ ...batchQuota, [disabled]: e.target.checked ? false : undefined })} />
+                        {disabledLabel}
+                      </label>
+                      <Switch aria-label={disabledLabel} disabled={flag === undefined} checked={flag ?? false} onCheckedChange={value => setBatchQuota({ ...batchQuota, [disabled]: value })} />
+                    </div>
+                    <p className="text-xs text-muted-foreground">{t("accounts.autoPauseDisabledHint")}</p>
+                  </div>;
+                })}
               </div>
             </div>
           </Modal>
