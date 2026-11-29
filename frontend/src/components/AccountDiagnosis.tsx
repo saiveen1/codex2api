@@ -16,10 +16,12 @@ export default function AccountDiagnosis({ account, compact = false }: { account
     })
     : failure.detail)
   const recoveryCode = recovery?.cause || recovery?.code
-  const recoveryText = recovery && [
-    recoveryCode && reason(recoveryCode),
-    t(`accounts.diagnosis.recovery.${recovery.outcome || recovery.state}`, { defaultValue: recovery.state }),
-  ].filter(Boolean).join(' · ')
+  const recoveryReason = recoveryCode ? reason(recoveryCode) : ''
+  const recoveryState = recovery ? t(`accounts.diagnosis.recovery.${recovery.outcome || recovery.state}`, { defaultValue: recovery.state }) : ''
+  const recoveryText = [recoveryReason, recoveryState].filter(Boolean).join(' · ')
+  const compactRecoveryText = compact && recoveryCode
+    ? [t(`accounts.diagnosis.badge.${recoveryCode}`, { defaultValue: recoveryReason }), recoveryState].filter(Boolean).join(' · ')
+    : recoveryText
   const recoveryDetail = recovery && [
     recovery.http_status && `HTTP ${recovery.http_status}`,
     recovery.cause,
@@ -27,15 +29,15 @@ export default function AccountDiagnosis({ account, compact = false }: { account
     recovery.outcome_at && formatBeijingTime(recovery.outcome_at),
   ].filter(Boolean).join(' · ')
   if (!failureText && !recoveryText) return null
-  const lineClass = compact ? 'truncate text-[11px]' : 'break-words text-xs leading-snug'
+  const lineClass = compact ? 'text-[11px]' : 'text-xs leading-snug'
   return (
     <div className={`min-w-0 space-y-0.5 ${compact ? 'max-w-[240px]' : ''}`}>
-      {failureText && <div className={lineClass} title={failure?.detail || failureText}>
+      {failureText && <div className={`${lineClass} ${compact ? 'truncate' : 'break-words'}`} title={failure?.detail || failureText}>
         <span className="font-medium text-foreground">{failureText}</span>
         {!compact && failure?.detail && failure.detail !== failureText && <span className="block whitespace-pre-wrap text-muted-foreground">{failure.detail}</span>}
       </div>}
-      {recoveryText && <div className={`${lineClass} text-muted-foreground`} title={[recoveryText, recoveryDetail].filter(Boolean).join('\n')}>
-        {t('accounts.diagnosis.oauth')}: {recoveryText}
+      {recoveryText && <div className={`${lineClass} whitespace-normal break-words text-muted-foreground`} title={[recoveryText, recoveryDetail].filter(Boolean).join('\n')}>
+        {t('accounts.diagnosis.oauth')}: {compactRecoveryText}
         {!compact && recoveryDetail && <span className="block">{recoveryDetail}</span>}
       </div>}
     </div>
