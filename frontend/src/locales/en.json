@@ -1715,6 +1715,16 @@
     "cleanErrorFailed": "Failed to clear error accounts: {{error}}",
     "healthSummary": "{{health}} · Score {{score}} · Concurrency {{concurrency}}",
     "diagnosis": {
+      "badge": {
+        "workspace_deactivated": "Workspace deactivated",
+        "account_deactivated": "Account deactivated",
+        "token_expired": "Token expired",
+        "token_invalidated": "Token invalid",
+        "token_revoked": "Token revoked",
+        "session_expired": "Session invalid",
+        "payment_required": "Payment required",
+        "insufficient_quota": "Insufficient quota"
+      },
       "oauth": "OAuth recovery",
       "recovery": { "pending": "Waiting to recover", "refreshing": "Refreshing token", "recovering": "Reauthorizing", "manual_review": "Needs review", "refresh_succeeded": "Token refreshed", "reauthorization_succeeded": "Reauthorization succeeded" },
       "reason": {

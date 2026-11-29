@@ -1,6 +1,7 @@
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip'
 import { useTranslation } from 'react-i18next'
 import { cn } from '@/lib/utils'
+import { getAccountFailure } from '@/lib/accountDiagnosis'
 
 interface StatusBadgeProps {
   status?: string | null
@@ -40,8 +41,11 @@ export default function StatusBadge({ status, detail, errorMessage }: StatusBadg
   const { t } = useTranslation()
   const key = status ?? 'unknown'
   const config = statusConfig[key] ?? { tone: 'neutral' as const, dotColor: 'bg-muted-foreground/60' }
-  const trimmedError = errorMessage?.trim() ?? ''
   const showErrorTooltip = key === 'unauthorized' || key === 'error'
+  const failure = showErrorTooltip ? getAccountFailure({ status: key, error_message: errorMessage ?? undefined }) : null
+  const label = failure?.badgeKey
+    ? t(`accounts.diagnosis.badge.${failure.badgeKey}`)
+    : t(`status.${key}`, { defaultValue: t('status.unknown', { defaultValue: key }) })
 
   const badge = (
     <span
@@ -53,7 +57,7 @@ export default function StatusBadge({ status, detail, errorMessage }: StatusBadg
       )}
     >
       <span className={cn('size-1.5 shrink-0 rounded-full', config.dotColor)} />
-      <span>{t(`status.${key}`, { defaultValue: t('status.unknown', { defaultValue: key }) })}</span>
+      <span>{label}</span>
       {detail && (
         <>
           <span className="h-3 w-px bg-current/20" />
@@ -67,7 +71,9 @@ export default function StatusBadge({ status, detail, errorMessage }: StatusBadg
     return badge
   }
 
-  const message = trimmedError || t('usage.statusErrorEmpty')
+  const message = failure?.detail || (failure?.code
+    ? t(`accounts.diagnosis.reason.${failure.code}`, { defaultValue: failure.code })
+    : t('usage.statusErrorEmpty'))
 
   return (
     <TooltipProvider>
@@ -75,7 +81,7 @@ export default function StatusBadge({ status, detail, errorMessage }: StatusBadg
         <TooltipTrigger asChild>
           <span
             tabIndex={0}
-            aria-label={message}
+            aria-label={label}
             className="inline-flex focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
           >
             {badge}
@@ -87,7 +93,7 @@ export default function StatusBadge({ status, detail, errorMessage }: StatusBadg
           className="max-w-[360px] rounded-lg border border-slate-700 bg-slate-950 px-3 py-2.5 text-xs text-slate-50 shadow-xl"
         >
           <div className="space-y-1.5">
-            <div className="font-semibold text-slate-300">{t('usage.statusErrorDetails')}</div>
+            <div className="font-semibold text-slate-300">{failure?.badgeKey ? label : t('usage.statusErrorDetails')}</div>
             <div className="whitespace-pre-wrap break-words leading-relaxed text-slate-50">{message}</div>
           </div>
         </TooltipContent>

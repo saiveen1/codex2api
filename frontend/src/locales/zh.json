@@ -1713,6 +1713,16 @@
     "cleanErrorFailed": "清理错误账号失败：{{error}}",
     "healthSummary": "{{health}} · 分 {{score}} · 并发 {{concurrency}}",
     "diagnosis": {
+      "badge": {
+        "workspace_deactivated": "工作区停用",
+        "account_deactivated": "账号停用",
+        "token_expired": "令牌过期",
+        "token_invalidated": "令牌失效",
+        "token_revoked": "令牌撤销",
+        "session_expired": "会话失效",
+        "payment_required": "需付款",
+        "insufficient_quota": "额度不足"
+      },
       "oauth": "OAuth 恢复",
       "recovery": { "pending": "等待恢复", "refreshing": "正在刷新令牌", "recovering": "正在重新授权", "manual_review": "待人工核查", "refresh_succeeded": "令牌刷新成功", "reauthorization_succeeded": "重新授权成功" },
       "reason": {
