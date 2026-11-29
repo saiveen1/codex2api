@@ -522,6 +522,7 @@
     "batchReplaceKeys": "以所選 Key 取代白名單",
     "batchAllowAllKeys": "清空白名單，允許所有 Key",
     "batchKeysUnavailable": "尚未讀到 Key 清單，暫時無法變更白名單。",
+    "allowedAPIKeysClearConfirm": "將清空此帳號的白名單，允許所有 API Key 呼叫該帳號（仍受其他存取規則限制）。確認儲存？",
     "batchKeysReplaceConfirm": "將以所選的 {{keys}} 個 Key 取代 {{count}} 個帳號各自的白名單，不會附加。確認儲存？",
     "batchKeysClearConfirm": "將清空 {{count}} 個帳號各自的白名單，允許所有 API Key 呼叫這些帳號（仍受其他存取規則限制）。確認儲存？",
     "billedGatewayLabel": "閘道成本",

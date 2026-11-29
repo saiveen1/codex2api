@@ -24,6 +24,7 @@ import { useIntelligenceBars } from "../hooks/useIntelligenceBars";
 import AccountIntelligenceBar, { AccountIntelligenceActions } from "../components/AccountIntelligenceBar";
 import type { IntelligenceBar } from "../lib/intelligenceCheck";
 import { accountGroupChanges } from "../lib/accountQuickConfig";
+import { saveAccountScheduler, schedulerAPIKeyOptions } from "../lib/accountScheduler";
 import type { ChangeEvent, DragEvent, ReactNode } from "react";
 import { memo, useCallback, useEffect, useRef, useState, useMemo } from "react";
 
@@ -2027,6 +2028,7 @@ export default function Accounts() {
   const [detailAccountData, setDetailAccountData] = useState<AccountRow | null>(null);
   const detailNavigationTargetRef = useRef<"first" | "last" | null>(null);
   const [editingAccount, setEditingAccount] = useState<AccountRow | null>(null);
+  const schedulerEditorRequest = useRef(0);
   const [editSubmitting, setEditSubmitting] = useState(false);
   const [editTab, setEditTab] = useState<"scheduler" | "account">("scheduler");
   const [scoreMode, setScoreMode] = useState<"default" | "custom">("default");
@@ -2053,9 +2055,9 @@ export default function Accounts() {
     useState("");
   const [editSchedulerPriorityInput, setEditSchedulerPriorityInput] =
     useState("");
-  const [allowedAPIKeySelection, setAllowedAPIKeySelection] = useState<
-    number[]
-  >([]);
+  const [editAPIKeyDraft, setEditAPIKeyDraft] = useState<number[] | null>(null);
+  const originalAPIKeyIDs = editingAccount?.allowed_api_key_ids;
+  const allowedAPIKeySelection = editAPIKeyDraft ?? originalAPIKeyIDs ?? [];
   const [editProxyUrl, setEditProxyUrl] = useState("");
   const [editCustomHeadersText, setEditCustomHeadersText] = useState("");
   const [editCodexUA, setEditCodexUA] = useState("");
@@ -2339,6 +2341,10 @@ export default function Accounts() {
   const [batchKeyMode, setBatchKeyMode] = useState<BatchMode>("keep");
   const [batchKeyIds, setBatchKeyIds] = useState<number[]>([]);
   const [apiKeysReady, setAPIKeysReady] = useState(false);
+  const editAPIKeyOptions = useMemo(
+    () => apiKeysReady ? schedulerAPIKeyOptions(apiKeys, originalAPIKeyIDs) : [],
+    [apiKeysReady, apiKeys, originalAPIKeyIDs],
+  );
   const [batchMetaSubmitting, setBatchMetaSubmitting] = useState(false);
   const [showBatchQuotaAutoPauseEditor, setShowBatchQuotaAutoPauseEditor] =
     useState(false);
@@ -5920,9 +5926,7 @@ export default function Accounts() {
     setEditSchedulerPriorityInput(
       formatSchedulerPriorityInput(account.scheduler_priority),
     );
-    setAllowedAPIKeySelection(
-      filterExistingAPIKeyIDs(account.allowed_api_key_ids ?? [], apiKeys),
-    );
+    setEditAPIKeyDraft(null);
     setEditProxyUrl(account.proxy_url ?? "");
     setEditCustomHeadersText(formatCustomHeadersText(account.custom_headers));
     setEditCodexFingerprintMode(account.codex_fingerprint_mode ?? "off");
@@ -5968,13 +5972,20 @@ export default function Accounts() {
   };
 
   const openSchedulerEditor = (account: AccountRow) => {
+    if (editSubmitting) return;
+    const request = ++schedulerEditorRequest.current;
     void loadAccountDetail(account)
-      .then(populateSchedulerEditor)
-      .catch((error) => showToast(getErrorMessage(error), "error"));
+      .then((detail) => {
+        if (request === schedulerEditorRequest.current) populateSchedulerEditor(detail);
+      })
+      .catch((error) => {
+        if (request === schedulerEditorRequest.current) showToast(getErrorMessage(error), "error");
+      });
   };
 
   const closeSchedulerEditor = (force = false) => {
     if (editSubmitting && !force) return;
+    schedulerEditorRequest.current++;
     setEditingAccount(null);
     setEditTab("scheduler");
     setScoreMode("default");
@@ -5990,7 +6001,7 @@ export default function Accounts() {
     setEditIgnoreUsageLimitStatusMode("inherit");
     setEditDispatchCountLimitInput("");
     setEditSchedulerPriorityInput("");
-    setAllowedAPIKeySelection([]);
+    setEditAPIKeyDraft(null);
     setEditProxyUrl("");
     setEditCustomHeadersText("");
     setEditCodexFingerprintMode("off");
@@ -6104,6 +6115,7 @@ export default function Accounts() {
   ]);
 
   const handleSaveScheduler = async () => {
+    if (editSubmitting) return;
     if (editCodexUAInvalid) {
       showToast(t("accounts.codexUAInvalid"), "error");
       return;
@@ -6138,7 +6150,6 @@ export default function Accounts() {
           concurrencyMode === "custom" ? parsedBaseConcurrency : null,
         skip_warm_tier: skipWarmTier,
         keep_concurrency_on_degrade: keepConcurrencyOnDegrade,
-        allowed_api_key_ids: allowedAPIKeySelection,
         proxy_url: editProxyUrl.trim() || null,
         tags: editTags,
         ...accountGroupChanges(editingAccount.group_ids ?? [], editGroupIds),
@@ -6173,7 +6184,19 @@ export default function Accounts() {
             }
           : {}),
       };
-      await api.updateAccountScheduler(editingAccount.id, payload);
+      const saved = await saveAccountScheduler({
+        payload,
+        originalKeyIDs: originalAPIKeyIDs,
+        keyDraft: editAPIKeyDraft,
+        apiKeysReady,
+        confirmClear: () => confirm({
+          title: t("accounts.allowedAPIKeysLabel"),
+          description: t("accounts.allowedAPIKeysClearConfirm"),
+          confirmText: t("common.save"),
+        }),
+        save: (changes) => api.updateAccountScheduler(editingAccount.id, changes),
+      });
+      if (!saved) return;
       showToast(t("accounts.schedulerSaveSuccess"));
       await Promise.all([reload(), reloadGroups()]);
       closeSchedulerEditor(true);
@@ -10351,10 +10374,11 @@ export default function Accounts() {
                           </p>
                           <div className="mt-3">
                             <APIKeyMultiSelect
-                              options={apiKeys}
+                              key={editingAccount.id}
+                              options={editAPIKeyOptions}
                               value={allowedAPIKeySelection}
-                              disabled={apiKeys.length === 0}
-                              onChange={setAllowedAPIKeySelection}
+                              disabled={!apiKeysReady || editAPIKeyOptions.length === 0}
+                              onChange={setEditAPIKeyDraft}
                               allLabel={t("accounts.allowedAPIKeysAll")}
                               selectedLabel={t(
                                 "accounts.allowedAPIKeysSelected",
@@ -10364,7 +10388,7 @@ export default function Accounts() {
                               )}
                               placeholder={t("accounts.allowedAPIKeysPlaceholder")}
                               emptyLabel={t("accounts.allowedAPIKeysNoOptions")}
-                              emptyHint={t("accounts.allowedAPIKeysNoOptionsHint")}
+                              emptyHint={t(apiKeysReady ? "accounts.allowedAPIKeysNoOptions" : "accounts.batchKeysUnavailable")}
                             />
                           </div>
                         </div>
@@ -12757,19 +12781,6 @@ function formatJSONText(text: string) {
   } catch {
     return text;
   }
-}
-
-function filterExistingAPIKeyIDs(
-  selected: number[],
-  apiKeys: APIKeyRow[],
-): number[] {
-  if (!selected.length || !apiKeys.length) {
-    return [];
-  }
-  const existing = new Set(apiKeys.map((item) => item.id));
-  return [...new Set(selected.filter((id) => existing.has(id)))].sort(
-    (a, b) => a - b,
-  );
 }
 
 type ModelProbeStatus =

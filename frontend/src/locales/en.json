@@ -1856,6 +1856,7 @@
     "allowedAPIKeysPlaceholder": "Choose which tokens may use this account",
     "allowedAPIKeysNoOptions": "No API keys yet",
     "allowedAPIKeysNoOptionsHint": "No API keys have been created, so this account currently allows all callers.",
+    "allowedAPIKeysClearConfirm": "Clear this account’s allowlist and allow all API keys to use it? Other access rules still apply.",
     "tagsLabel": "Tags",
     "tagsHint": "Add searchable free-text labels to this account.",
     "tagsPlaceholder": "Type a tag and press Enter",
