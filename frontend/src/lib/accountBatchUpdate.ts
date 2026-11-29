@@ -31,6 +31,7 @@ export function buildBatchAccessPatch(proxy: BatchMode, url: string, keys: Batch
 export interface BuildBatchMetadataUpdateOptions {
   ids: number[];
   updateTags: boolean;
+  tagsMode?: BatchUpdateAccountsRequest["tags_mode"];
   tags: string[];
   updateGroups: boolean;
   groupIds: number[];
@@ -51,6 +52,7 @@ export interface BuildBatchMetadataUpdateOptions {
 export function buildBatchMetadataUpdate({
   ids,
   updateTags,
+  tagsMode = "replace",
   tags,
   updateGroups,
   groupIds,
@@ -68,7 +70,10 @@ export function buildBatchMetadataUpdate({
   timezone,
 }: BuildBatchMetadataUpdateOptions): BatchUpdateAccountsRequest {
   const payload: BatchUpdateAccountsRequest = { ids: [...ids] };
-  if (updateTags) payload.tags = [...tags];
+  if (updateTags) {
+    payload.tags = [...tags];
+    if (tagsMode !== "replace") payload.tags_mode = tagsMode;
+  }
   if (updateGroups) payload.group_ids = [...groupIds];
   if (updateScoreBias) payload.score_bias_override = scoreBias;
   if (updateBaseConcurrency)

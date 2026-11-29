@@ -985,7 +985,8 @@ Codex 的流式 remote compact v2（`POST /v1/responses`，`stream:true`，`inpu
 | `score_bias_override` | integer/null | `-200..200`；`null` 恢复套餐默认分数偏置 |
 | `base_concurrency_override` | integer/null | `≥1` 无上限；`null` 恢复分组或全局继承值 |
 | `scheduler_priority` | integer/null | `-100..100`；`null` 恢复默认优先级 `0` |
-| `tags` | string[] | 替换账号标签；空数组清空 |
+| `tags` | string[] | 按 `tags_mode` 修改每个账号自己的标签；替换时空数组清空 |
+| `tags_mode` | string | 省略或 `replace`：整体替换；`add`：仅追加缺少的标签；`remove`：仅移除指定标签。显式指定模式必须同时传 `tags`，增删不能为空。不改变分组或 Key 白名单 |
 | `group_ids` | integer[] | 替换账号分组；空数组清空 |
 | `timezone` | string | 绑定 IANA 时区（如 `America/New_York`）；空串清除。Codex 官方账号据此改写出站请求体 `environment_context` 里的 `<timezone>` 与 `<current_date>`（日期按账号时区与客户端时区的当日差整体平移），空=透传客户端值；中转与 Grok 账号忽略。Claude 账号沿用该字段做身份时区 |
 
@@ -998,6 +999,10 @@ Codex 的流式 remote compact v2（`POST /v1/responses`，`stream:true`，`inpu
   "failed": 0
 }
 ```
+
+若 `ids: [1, 2, 3]` 中只有 1 和 3 实际更新，成功响应中包含 `"success": 2, "failed": 1, "not_updated_ids": [2]`。全部成功不返回名单。参数无效、代理权限冲突或事务失败属于整批错误，不提供虚构的逐号结果，也不会自动重试。
+
+管理端在账号页的批量编辑中可选择标签操作；批量自动暂停仅提交勾选的字段。代理绑定和 API Key 白名单均须显式选择清除；清空白名单意味着不再按账号白名单限制 Key，其他访问规则不变。
 
 #### POST /api/admin/accounts/grok/batch-models
 

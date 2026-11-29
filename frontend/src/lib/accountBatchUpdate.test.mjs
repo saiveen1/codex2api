@@ -23,6 +23,15 @@ test("proxy binding and key replacement are independent; clearing must be explic
   assert.equal(buildBatchAccessPatch('clear', url, 'set', []), null);
 });
 
+test("tag edits are opt-in; add/remove never become replacements, empty replacement clears", () => {
+  const base = { ids: [1, 2], updateTags: true, tags: ['ops'] };
+  for (const mode of ['add', 'remove']) {
+    assert.deepEqual(buildBatchMetadataUpdate({ ...base, tagsMode: mode }), { ids: [1, 2], tags: ['ops'], tags_mode: mode });
+    assert.deepEqual(buildBatchMetadataUpdate({ ...base, tagsMode: mode, updateTags: false }), { ids: [1, 2] });
+  }
+  assert.deepEqual(buildBatchMetadataUpdate({ ...base, tags: [] }), { ids: [1, 2], tags: [] });
+});
+
 test("buildBatchMetadataUpdate includes enabled scheduler fields", () => {
   const payload = buildBatchMetadataUpdate({
     ids: [3, 7],

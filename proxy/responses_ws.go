@@ -635,11 +635,17 @@ func (h *Handler) forwardResponsesWebSocketTurn(c *gin.Context, conn *websocket.
 	selectionOpts := selectionOptionsForCandidatePool(c, effectiveModel, dispatchPolicy, true)
 	var affinityGuard auth.SessionAffinityGuard
 	var selectionErr error
+	defer h.finishCodexSelectionAttempt(c, false)
 	for attempt := 0; ; attempt++ {
+		h.finishCodexSelectionAttempt(c, true)
 		if c.Request.Context().Err() != nil {
 			return errResponsesWSClientGone
 		}
 		account, stickyProxyURL, retainedHTTPFallback := wsHTTPFallback.Take()
+		var selectionReason auth.AccountSelectionReason
+		if retainedHTTPFallback {
+			selectionReason = selectionRetainedHTTPFallback
+		}
 		if !retainedHTTPFallback {
 			affinityGuard = auth.SessionAffinityGuard{}
 			quotaAffinityReleased := false
@@ -680,9 +686,10 @@ func (h *Handler) forwardResponsesWebSocketTurn(c *gin.Context, conn *websocket.
 			}
 			if account != nil {
 				stickyProxyURL = account.GetProxyURL()
+				selectionReason = auth.AccountSelectionContinuation
 			} else if continuationPinned {
 				// 续链重试同样传 SelectionOptions，避免重试把渠道上下文丢掉。
-				account, stickyProxyURL, selectionErr = h.nextRetryAccountForContinuationWithSelection(c.Request.Context(), affinityKey, apiKeyID, retryExclusions, accountFilter, selectionOpts)
+				account, stickyProxyURL, affinityGuard, selectionErr = h.nextRetryAccountForContinuationWithSelection(c.Request.Context(), affinityKey, apiKeyID, retryExclusions, accountFilter, selectionOpts)
 			} else if !quotaAffinityReleased || h.quotaFailoverHasCandidate(affinityKey, apiKeyID, retryExclusions.ForSelection(), accountFilter, dispatchPolicy) {
 				account, stickyProxyURL, affinityGuard, selectionErr = h.nextRetryAccountForSessionWithDispatchGuard(c.Request.Context(), affinityKey, apiKeyID, retryExclusions, accountFilter, selectionOpts)
 			}
@@ -718,11 +725,16 @@ func (h *Handler) forwardResponsesWebSocketTurn(c *gin.Context, conn *websocket.
 			_ = writeResponsesWSErrorForContext(c, conn, apiErr)
 			return nil
 		}
+		if selectionReason == "" {
+			selectionReason = affinityGuard.SelectionReason()
+		}
+		setCodexSelectionAttempt(c, account, attempt+1, selectionReason, "/v1/responses", logModel, true)
 		if attempt > 0 {
 			clearNewAPIUpstreamCyberPolicyDecision(c)
 		}
 
 		if compatibilityErr := selectedCodexResponsesCompatibilityError(c, account, rawBody); compatibilityErr != nil {
+			noteCodexSelectionFailure(c, api.HTTPStatusCode(compatibilityErr.Code), "codex_compatibility", false)
 			h.store.Release(account)
 			_ = writeResponsesWSErrorForContext(c, conn, compatibilityErr)
 			return newResponsesWSCloseError(websocket.ClosePolicyViolation, compatibilityErr.Message, compatibilityErr)
@@ -730,12 +742,14 @@ func (h *Handler) forwardResponsesWebSocketTurn(c *gin.Context, conn *websocket.
 		h.AcquireAPIKeyScopeConcurrency(c, account)
 		turnReplay.setAccount(account)
 		if continuationDegraded && turnReplay.Input() == "" && turnReplay.err != nil {
+			noteCodexSelectionFailure(c, api.HTTPStatusCode(turnReplay.err.Code), "response_context_unavailable", false)
 			h.store.Release(account)
 			return writeResponsesWSRecoveryErrorForContext(c, conn, turnReplay.err)
 		}
 		start := time.Now()
 		proxyURL, proxyErr := h.resolveProxyForAttempt(account, stickyProxyURL)
 		if proxyErr != nil {
+			noteCodexSelectionFailure(c, http.StatusServiceUnavailable, "proxy_unavailable", false)
 			h.store.Release(account)
 			return writeResponsesWSErrorForContext(c, conn, api.NewAPIError(api.ErrCodeServiceUnavailable, proxyErr.Error(), api.ErrorTypeServer))
 		}
@@ -807,6 +821,7 @@ func (h *Handler) forwardResponsesWebSocketTurn(c *gin.Context, conn *websocket.
 			var lost bool
 			upstreamBody, lost, contextErr = degradeResponsesWSContinuationWithSource(codexBody, lookupOwner, turnReplay)
 			if contextErr != nil {
+				noteCodexSelectionFailure(c, api.HTTPStatusCode(contextErr.Code), "response_context_unavailable", false)
 				ttftGuard.Stop()
 				upstreamCancel()
 				h.store.Release(account)
@@ -851,6 +866,7 @@ func (h *Handler) forwardResponsesWebSocketTurn(c *gin.Context, conn *websocket.
 		if reqErr != nil {
 			var capacityErr *UpstreamWSConnectionCapacityError
 			if errors.As(reqErr, &capacityErr) {
+				noteCodexSelectionFailure(c, http.StatusServiceUnavailable, "upstream_ws_connection_capacity", useWebsocket)
 				ttftGuard.Stop()
 				upstreamCancel()
 				h.store.Release(account)
@@ -858,6 +874,7 @@ func (h *Handler) forwardResponsesWebSocketTurn(c *gin.Context, conn *websocket.
 			}
 			var continuationBusy *ResponsesContinuationBusyError
 			if errors.As(reqErr, &continuationBusy) {
+				noteCodexSelectionFailure(c, http.StatusServiceUnavailable, "response_continuation_busy", useWebsocket)
 				ttftGuard.Stop()
 				upstreamCancel()
 				h.store.Release(account)
@@ -865,6 +882,7 @@ func (h *Handler) forwardResponsesWebSocketTurn(c *gin.Context, conn *websocket.
 			}
 			var continuationLost *ResponsesContinuationLostError
 			if errors.As(reqErr, &continuationLost) {
+				noteCodexSelectionFailure(c, http.StatusConflict, "response_context_unavailable", useWebsocket)
 				ttftGuard.Stop()
 				upstreamCancel()
 				h.store.Release(account)
@@ -888,6 +906,7 @@ func (h *Handler) forwardResponsesWebSocketTurn(c *gin.Context, conn *websocket.
 				reqErr = firstTokenTimeoutError(currentFirstTokenTimeout())
 			}
 			kind := classifyTransportFailure(reqErr)
+			noteCodexSelectionRequestError(c, reqErr, kind, useWebsocket)
 			if wsHTTPFallback.ForceHTTP() && !useWebsocket {
 				wsHTTPFallback.LogHTTPAttemptCompletion("/v1/responses", account.ID(), attempt+1, durationMs, 0, logStatusUpstreamStreamBreak)
 			}
@@ -957,6 +976,7 @@ func (h *Handler) forwardResponsesWebSocketTurn(c *gin.Context, conn *websocket.
 		}
 
 		if resp.StatusCode != http.StatusOK {
+			noteCodexSelectionFailure(c, resp.StatusCode, "upstream_http", useWebsocket)
 			ttftGuard.Stop()
 			if wsHTTPFallback.ForceHTTP() && !useWebsocket {
 				wsHTTPFallback.LogHTTPAttemptCompletion("/v1/responses", account.ID(), attempt+1, durationMs, 0, resp.StatusCode)
@@ -1518,6 +1538,8 @@ func (h *Handler) streamResponsesWSUpstream(
 
 	// 续链 id 失效且首包前拦下：账号无过错，不记失败也不解绑，交回外层降级重试。
 	if continuationNotFound && !contentTokenSeen && writeErr == nil && c.Request.Context().Err() == nil {
+		failure := classifyResponseFailedOutcome(terminalFailurePayload)
+		noteCodexSelectionFailure(c, failure.logStatusCode, failure.failureKind, viaWebsocket)
 		_ = wsReplay.Close()
 		ttftGuard.Stop()
 		resp.Body.Close()
@@ -1563,6 +1585,7 @@ func (h *Handler) streamResponsesWSUpstream(
 	}
 	outcome = OverlayGuardOutcome(outcome, reqGuard)
 	outcome = overlayContinuousRetryLocalFailure(outcome, readErr, writeErr)
+	noteCodexSelectionFailure(c, outcome.logStatusCode, outcome.failureKind, viaWebsocket)
 	if fallbackLog != nil {
 		fallbackLog.LogHTTPAttemptCompletion("/v1/responses", account.ID(), fallbackAttempt, totalDuration, firstTokenMs, outcome.logStatusCode)
 	}

@@ -1810,7 +1810,10 @@ export interface UpdateAccountSchedulerRequest {
   account_href?: string | null
 }
 
+export type BatchTagMode = 'replace' | 'add' | 'remove'
+
 export interface BatchUpdateAccountsRequest extends UpdateAccountSchedulerRequest {
+  tags_mode?: BatchTagMode
   ids?: number[]
   selector?: AccountOperationSelector
   enabled?: boolean

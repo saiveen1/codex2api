@@ -185,6 +185,8 @@ type Handler struct {
 	accountListCacheMu sync.RWMutex
 	accountListCache   map[string]*accountListSnapshot
 	accountListBuildMu sync.Mutex
+	// Keep local tag publication in the same order as commits from admin writers.
+	accountTagMutationMu sync.Mutex
 	// accountCachesGen 在账号变更时递增;重建协程安装快照前校验代数,
 	// 防止变更前就开始读库的在途重建把旧数据写回缓存。
 	accountCachesGen atomic.Uint64
@@ -1935,7 +1937,7 @@ type accountResponse struct {
 	ResponsesUpstreamTransport    string                      `json:"responses_upstream_transport,omitempty"`
 	CodexFingerprintMode          string                      `json:"codex_fingerprint_mode,omitempty"`
 	CodexUserAgent                string                      `json:"codex_user_agent"`
-	CodexUADisplay                *proxy.CodexUADisplay        `json:"codex_ua_display,omitempty"`
+	CodexUADisplay                *proxy.CodexUADisplay       `json:"codex_ua_display,omitempty"`
 	OAuthGatewayEnvironment       string                      `json:"oauth_gateway_environment,omitempty"`
 	ClaudeFingerprintMode         string                      `json:"claude_fingerprint_mode,omitempty"`
 	ClaudeUserAgent               string                      `json:"claude_user_agent,omitempty"`
@@ -2479,7 +2481,7 @@ func parseAccountSchedulerUpdate(req updateAccountSchedulerReq) (accountSchedule
 	if err != nil {
 		return accountSchedulerUpdate{}, err
 	}
-	tags, err := parseOptionalStringSliceField(req.Tags, "tags")
+	tags, err := parseOptionalAccountTags(req.Tags)
 	if err != nil {
 		return accountSchedulerUpdate{}, err
 	}
@@ -3000,6 +3002,10 @@ func (h *Handler) UpdateAccountScheduler(c *gin.Context) {
 	if update.ProxyURL.Set && !h.validateManualProxyBinding(c, ctx, []int64{id}, update.ProxyURL.Value) {
 		return
 	}
+	if update.Tags.Set && h.store != nil {
+		h.accountTagMutationMu.Lock()
+		defer h.accountTagMutationMu.Unlock()
+	}
 	write := func() error {
 		return h.db.UpdateAccountSchedulerMetadata(ctx, id, update.ScoreBiasOverride, update.BaseConcurrencyOverride, update.SkipWarmTier, update.AllowedAPIKeyIDs, database.OptionalStringSlice{Set: update.Tags.Set, Values: update.Tags.Values}, update.GroupIDs, update.ProxyURL, update.CredentialUpdates)
 	}
@@ -3435,7 +3441,7 @@ func accountSchedulerPriority(row *database.AccountRow) *int64 {
 	return &value
 }
 
-func parseOptionalStringSliceField(raw json.RawMessage, field string) (optionalStringSlice, error) {
+func parseOptionalAccountTags(raw json.RawMessage) (optionalStringSlice, error) {
 	if len(raw) == 0 {
 		return optionalStringSlice{}, nil
 	}
@@ -3444,27 +3450,11 @@ func parseOptionalStringSliceField(raw json.RawMessage, field string) (optionalS
 	}
 	var values []string
 	if err := json.Unmarshal(raw, &values); err != nil {
-		return optionalStringSlice{}, fmt.Errorf("%s 必须是字符串数组或 null", field)
+		return optionalStringSlice{}, fmt.Errorf("tags 必须是字符串数组或 null")
 	}
-	out := make([]string, 0, len(values))
-	seen := make(map[string]struct{}, len(values))
-	for _, value := range values {
-		clean := strings.TrimSpace(value)
-		if clean == "" {
-			continue
-		}
-		if utf8.RuneCountInString(clean) > 40 {
-			return optionalStringSlice{}, fmt.Errorf("%s 单个标签不能超过 40 字符", field)
-		}
-		key := strings.ToLower(clean)
-		if _, ok := seen[key]; ok {
-			continue
-		}
-		seen[key] = struct{}{}
-		out = append(out, clean)
-	}
-	if len(out) > 32 {
-		return optionalStringSlice{}, fmt.Errorf("%s 最多 32 个标签", field)
+	out, err := database.NormalizeAccountTags(values)
+	if err != nil {
+		return optionalStringSlice{}, err
 	}
 	return optionalStringSlice{Set: true, Values: out}, nil
 }
@@ -6418,10 +6408,10 @@ func (h *Handler) writeImportedAccounts(c *gin.Context, tokens []importToken, se
 		if settings.importProxies {
 			response["proxies_imported"] = proxyOutcome.inserted
 			response["proxies_skipped"] = proxyOutcome.skipped
-	}
-	if warning := joinImportWorkspaceWarnings(proxyOutcome.warning(), identityWarning); warning != "" {
-		response["warning"] = warning
-	}
+		}
+		if warning := joinImportWorkspaceWarnings(proxyOutcome.warning(), identityWarning); warning != "" {
+			response["warning"] = warning
+		}
 		c.JSON(http.StatusOK, response)
 		return
 	}
@@ -6801,6 +6791,7 @@ type batchUpdateAccountsReq struct {
 	Selector *accountOperationSelector `json:"selector,omitempty"`
 	Enabled  *bool                     `json:"enabled"`
 	Locked   *bool                     `json:"locked"`
+	TagsMode json.RawMessage           `json:"tags_mode,omitempty"`
 }
 
 func (h *Handler) accountOperationIdentity(id int64) (string, string) {
@@ -7234,7 +7225,7 @@ func (h *Handler) BatchUpdateAccounts(c *gin.Context) {
 	}
 	var ids []int64
 	if req.IDs != nil {
-		ids = uniqueAccountIDs(*req.IDs)
+		ids = *req.IDs
 	}
 	if req.Selector != nil {
 		selectorCtx, selectorCancel := context.WithTimeout(c.Request.Context(), 15*time.Second)
@@ -7246,6 +7237,7 @@ func (h *Handler) BatchUpdateAccounts(c *gin.Context) {
 		}
 		ids = resolvedIDs
 	}
+	ids = uniqueAccountIDs(ids)
 	if len(ids) == 0 {
 		writeError(c, http.StatusBadRequest, "请提供要更新的账号 ID 列表")
 		return
@@ -7255,6 +7247,22 @@ func (h *Handler) BatchUpdateAccounts(c *gin.Context) {
 	if err != nil {
 		writeError(c, http.StatusBadRequest, err.Error())
 		return
+	}
+	var tagsMode database.AccountTagsMode
+	if len(req.TagsMode) > 0 {
+		if err := json.Unmarshal(req.TagsMode, &tagsMode); err != nil ||
+			(tagsMode != database.AccountTagsReplace && tagsMode != database.AccountTagsAdd && tagsMode != database.AccountTagsRemove) {
+			writeError(c, http.StatusBadRequest, "tags_mode 必须是 replace、add 或 remove")
+			return
+		}
+		if !schedulerUpdate.Tags.Set {
+			writeError(c, http.StatusBadRequest, "tags_mode 需要同时提供 tags")
+			return
+		}
+		if tagsMode != database.AccountTagsReplace && len(schedulerUpdate.Tags.Values) == 0 {
+			writeError(c, http.StatusBadRequest, "tags_mode 为 add 或 remove 时必须提供非空 tags")
+			return
+		}
 	}
 	enabled := optionalBoolFromPtr(req.Enabled)
 	locked := optionalBoolFromPtr(req.Locked)
@@ -7318,11 +7326,16 @@ func (h *Handler) BatchUpdateAccounts(c *gin.Context) {
 		}
 	}
 
+	if schedulerUpdate.Tags.Set && h.store != nil {
+		h.accountTagMutationMu.Lock()
+		defer h.accountTagMutationMu.Unlock()
+	}
 	// The database checks the active subset together; stale IDs remain skippable.
 	var updatedIDs []int64
+	var updatedTags map[int64][]string
 	write := func() error {
 		var writeErr error
-		updatedIDs, writeErr = h.db.BatchUpdateAccountMetadata(ctx, ids, database.BatchAccountMetadataUpdate{
+		updatedIDs, updatedTags, writeErr = h.db.BatchUpdateAccountMetadataWithTags(ctx, ids, database.BatchAccountMetadataUpdate{
 			Enabled:                 enabled,
 			Locked:                  locked,
 			ScoreBiasOverride:       schedulerUpdate.ScoreBiasOverride,
@@ -7330,6 +7343,7 @@ func (h *Handler) BatchUpdateAccounts(c *gin.Context) {
 			SkipWarmTier:            schedulerUpdate.SkipWarmTier,
 			AllowedAPIKeyIDs:        schedulerUpdate.AllowedAPIKeyIDs,
 			Tags:                    database.OptionalStringSlice{Set: schedulerUpdate.Tags.Set, Values: schedulerUpdate.Tags.Values},
+			TagsMode:                tagsMode,
 			GroupIDs:                schedulerUpdate.GroupIDs,
 			ProxyURL:                schedulerUpdate.ProxyURL,
 			CredentialUpdates:       schedulerUpdate.CredentialUpdates,
@@ -7344,6 +7358,10 @@ func (h *Handler) BatchUpdateAccounts(c *gin.Context) {
 	if err != nil {
 		if errors.Is(err, database.ErrProxyAccessDenied) || errors.Is(err, database.ErrProxyAccessConflict) {
 			writeError(c, http.StatusBadRequest, "该代理仅允许指定账号使用，请先调整节点账号权限")
+			return
+		}
+		if errors.Is(err, database.ErrAccountTagsLimit) {
+			writeError(c, http.StatusBadRequest, err.Error())
 			return
 		}
 		writeError(c, http.StatusInternalServerError, "批量更新账号失败: "+err.Error())
@@ -7368,17 +7386,34 @@ func (h *Handler) BatchUpdateAccounts(c *gin.Context) {
 					}
 				}
 			}
+			if updatedTags != nil {
+				schedulerUpdate.Tags.Values = updatedTags[id]
+			}
 			h.applyAccountSchedulerRuntimeUpdate(id, schedulerUpdate)
 		}
 	}
 
 	success := int64(len(updatedIDs))
 	failed := int64(len(ids)) - success
-	c.JSON(http.StatusOK, gin.H{
+	response := gin.H{
 		"message": fmt.Sprintf("已更新 %d 个账号，失败 %d 个", success, failed),
 		"success": success,
 		"failed":  failed,
-	})
+	}
+	if success > 0 && failed > 0 {
+		updated := make(map[int64]struct{}, len(updatedIDs))
+		for _, id := range updatedIDs {
+			updated[id] = struct{}{}
+		}
+		notUpdated := make([]int64, 0, failed)
+		for _, id := range ids {
+			if _, ok := updated[id]; !ok {
+				notUpdated = append(notUpdated, id)
+			}
+		}
+		response["not_updated_ids"] = notUpdated
+	}
+	c.JSON(http.StatusOK, response)
 }
 
 // RefreshAccount 手动刷新账号 AT

@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 func normalizeDriver(driver string) string {
@@ -465,6 +466,41 @@ func encodeInt64SliceJSON(values []int64) string {
 		return "[]"
 	}
 	return string(b)
+}
+
+// MaxAccountTags is the maximum number of distinct tags an admin update may add up to.
+const MaxAccountTags = 32
+
+// ErrAccountTagsLimit indicates a tag list or an addition exceeds MaxAccountTags.
+var ErrAccountTagsLimit = fmt.Errorf("tags 最多 %d 个标签", MaxAccountTags)
+
+// NormalizeAccountTags trims tags and keeps the first spelling of each case-insensitive tag.
+func NormalizeAccountTags(tags []string) ([]string, error) {
+	out := make([]string, 0, len(tags))
+	seen := make(map[string]struct{}, len(tags))
+	for _, tag := range tags {
+		clean := strings.TrimSpace(tag)
+		if clean == "" {
+			continue
+		}
+		if utf8.RuneCountInString(clean) > 40 {
+			return nil, fmt.Errorf("tags 单个标签不能超过 40 字符")
+		}
+		key := accountTagKey(clean)
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, clean)
+	}
+	if len(out) > MaxAccountTags {
+		return nil, ErrAccountTagsLimit
+	}
+	return out, nil
+}
+
+func accountTagKey(tag string) string {
+	return strings.ToLower(strings.TrimSpace(tag))
 }
 
 // decodeTagsValue parses a tags column value (from JSONB on PG, TEXT on SQLite) into []string.

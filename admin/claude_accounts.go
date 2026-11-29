@@ -776,12 +776,16 @@ func (h *Handler) createClaudeAccountWithRefreshLease(ctx context.Context, name,
 	warnings := make([]string, 0, 2)
 	if opts != nil {
 		if len(opts.Tags) > 0 {
-			if err := h.db.UpdateAccountTags(ctx, id, opts.Tags); err != nil {
-				log.Printf("Claude 账号 %d 标签保存失败: %v", id, err)
-				warnings = append(warnings, "标签保存失败")
-			} else if h.store != nil {
-				h.store.ApplyAccountTags(id, opts.Tags)
-			}
+			func() {
+				h.accountTagMutationMu.Lock()
+				defer h.accountTagMutationMu.Unlock()
+				if err := h.db.UpdateAccountTags(ctx, id, opts.Tags); err != nil {
+					log.Printf("Claude 账号 %d 标签保存失败: %v", id, err)
+					warnings = append(warnings, "标签保存失败")
+				} else if h.store != nil {
+					h.store.ApplyAccountTags(id, opts.Tags)
+				}
+			}()
 		}
 		if len(opts.ResolvedGroupIDs) > 0 {
 			if err := h.bindImportedAccountGroups(ctx, []int64{id}, opts.ResolvedGroupIDs); err != nil {

@@ -233,6 +233,11 @@ export function candidateSamples(value: unknown): { id: number; reason: string }
   }).sort((a, b) => Number(b.reason === 'account_key_denied') - Number(a.reason === 'account_key_denied'))
 }
 
+export function getSelectionReason(event: DiagnosticRecord) {
+  const reason = event.selection_reason
+  return reason === 'fresh' || reason === 'affinity' || reason === 'continuation' || reason === 'overflow' || reason === 'pinned' || reason === 'retained_http_fallback' ? reason : undefined
+}
+
 export function getDispatchDecision(event: DiagnosticRecord) {
   const decision = diagnosticRecord(event.decision)
   const reason = diagnosticString(decision?.reason)
@@ -259,7 +264,9 @@ export function usageDiagnosticStatus(log: { status_code: number; diagnostic_con
   const failed = log.status_code >= 400 || (outcomeStatus ?? 0) >= 400
     || event?.outcome === 'failure' || event?.outcome === 'error'
     || Boolean(log.error_message?.trim() || log.upstream_error_kind?.trim())
-  if (!failed) return { failed: false as const }
+  if (!failed) return event && getSelectionReason(event)
+    ? { failed: false as const, hasSelection: true as const }
+    : { failed: false as const }
   const failure = (label: string) => ({ failed: true as const, label, httpStatus: diagnosticNumber(event?.downstream_http_status) ?? log.status_code })
   if (!event) return failure(parsed.state === 'legacy' ? '历史未采集' : '诊断详情不可读')
   const error = getDiagnosticError(event)

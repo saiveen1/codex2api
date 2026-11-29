@@ -4292,15 +4292,40 @@ type sessionAffinity struct {
 	expiresAt    time.Time
 }
 
-// SessionAffinityGuard carries the one-request decision made while selecting
-// an account for an existing sticky session. A non-zero guard means the bound
-// account was otherwise eligible but temporarily had no concurrency capacity,
-// so the selected fallback must not replace the durable binding.
-//
-// The preserved account ID is intentionally private: callers may only pass the
-// opaque decision back to Store when binding the selected account.
+// SessionAffinityGuard carries a selection's reason and, for capacity overflow,
+// the private ID of the binding that must not be replaced by this request.
 type SessionAffinityGuard struct {
 	preserveAccountID int64
+	selectionReason   AccountSelectionReason
+}
+
+// AccountSelectionReason identifies the branch that actually acquired an account.
+// An empty value means that no successful selection was observed.
+type AccountSelectionReason string
+
+const (
+	AccountSelectionFresh        AccountSelectionReason = "fresh"
+	AccountSelectionAffinity     AccountSelectionReason = "affinity"
+	AccountSelectionContinuation AccountSelectionReason = "continuation"
+	AccountSelectionOverflow     AccountSelectionReason = "overflow"
+)
+
+func (g SessionAffinityGuard) SelectionReason() AccountSelectionReason {
+	return g.selectionReason
+}
+
+func affinitySelection(acc *Account, proxyURL string, reason AccountSelectionReason) (*Account, string, SessionAffinityGuard) {
+	if acc == nil {
+		return nil, proxyURL, SessionAffinityGuard{}
+	}
+	return acc, proxyURL, SessionAffinityGuard{selectionReason: reason}
+}
+
+func bindingSelectionReason(preserveBinding bool) AccountSelectionReason {
+	if preserveBinding {
+		return AccountSelectionContinuation
+	}
+	return AccountSelectionAffinity
 }
 
 // PreservesExisting reports whether this selection is a temporary capacity
@@ -8001,7 +8026,7 @@ func (s *Store) nextForSessionWithFilter(key string, apiKeyID int64, exclude map
 	filter = withAntigravityModelQuotaFilter(filter, opts.Model)
 	key = strings.TrimSpace(key)
 	if key == "" {
-		return s.NextExcludingWithDispatch(apiKeyID, exclude, filter, policy), "", SessionAffinityGuard{}
+		return affinitySelection(s.NextExcludingWithDispatch(apiKeyID, exclude, filter, policy), "", AccountSelectionFresh)
 	}
 
 	now := time.Now()
@@ -8017,13 +8042,13 @@ func (s *Store) nextForSessionWithFilter(key string, apiKeyID int64, exclude map
 		}
 	}
 	if mode == AffinityModeOff && !preserveBinding {
-		return s.NextExcludingWithDispatch(apiKeyID, exclude, filter, policy), "", SessionAffinityGuard{}
+		return affinitySelection(s.NextExcludingWithDispatch(apiKeyID, exclude, filter, policy), "", AccountSelectionFresh)
 	}
 
 	if ok {
 		if !s.affinityProxyStillValid(binding.accountID, binding.proxyURL) {
 			if preserveBinding {
-				return s.takeByIDForContinuation(binding.accountID, apiKeyID, exclude, filter, key, policy), "", SessionAffinityGuard{}
+				return affinitySelection(s.takeByIDForContinuation(binding.accountID, apiKeyID, exclude, filter, key, policy), "", AccountSelectionContinuation)
 			}
 			s.UnbindSessionAffinity(key, binding.accountID)
 			ok = false
@@ -8055,7 +8080,7 @@ func (s *Store) nextForSessionWithFilter(key string, apiKeyID int64, exclude map
 					s.sessionBindings[key] = current
 				}
 				s.sessionMu.Unlock()
-				return acc, binding.proxyURL, SessionAffinityGuard{}
+				return affinitySelection(acc, binding.proxyURL, bindingSelectionReason(preserveBinding))
 			}
 			if preserveBinding {
 				return nil, "", SessionAffinityGuard{}
@@ -8066,17 +8091,17 @@ func (s *Store) nextForSessionWithFilter(key string, apiKeyID int64, exclude map
 					return nil, "", SessionAffinityGuard{}
 				}
 				log.Printf("会话粘性容量溢出: 绑定账号=%d 并发满,本请求借用账号=%d(该请求预期上游缓存未命中)", binding.accountID, fallback.DBID)
-				return fallback, "", SessionAffinityGuard{preserveAccountID: binding.accountID}
+				return fallback, "", SessionAffinityGuard{preserveAccountID: binding.accountID, selectionReason: AccountSelectionOverflow}
 			}
 		}
 	}
 	if binding, ok := s.getCachedSessionAffinity(key); ok {
 		if !s.affinityProxyStillValid(binding.accountID, binding.proxyURL) {
 			if preserveBinding {
-				return s.takeByIDForContinuation(binding.accountID, apiKeyID, exclude, filter, key, policy), "", SessionAffinityGuard{}
+				return affinitySelection(s.takeByIDForContinuation(binding.accountID, apiKeyID, exclude, filter, key, policy), "", AccountSelectionContinuation)
 			}
 			s.UnbindSessionAffinity(key, binding.accountID)
-			return s.nextAccountForFreshAffinityWithDispatch(key, apiKeyID, exclude, filter, opts), "", SessionAffinityGuard{}
+			return affinitySelection(s.nextAccountForFreshAffinityWithDispatch(key, apiKeyID, exclude, filter, opts), "", AccountSelectionFresh)
 		}
 		// 跨进程缓存的 binding 也按 bounded 逻辑校验账号健康；Grok 账号套用 Grok 专属模式。
 		cacheMode := mode
@@ -8094,7 +8119,7 @@ func (s *Store) nextForSessionWithFilter(key string, apiKeyID int64, exclude map
 				}
 				s.sessionBindings[key] = binding
 				s.sessionMu.Unlock()
-				return acc, binding.proxyURL, SessionAffinityGuard{}
+				return affinitySelection(acc, binding.proxyURL, bindingSelectionReason(preserveBinding))
 			}
 			if preserveBinding {
 				return nil, "", SessionAffinityGuard{}
@@ -8105,12 +8130,12 @@ func (s *Store) nextForSessionWithFilter(key string, apiKeyID int64, exclude map
 					return nil, "", SessionAffinityGuard{}
 				}
 				log.Printf("会话粘性容量溢出: 绑定账号=%d 并发满,本请求借用账号=%d(该请求预期上游缓存未命中)", binding.accountID, fallback.DBID)
-				return fallback, "", SessionAffinityGuard{preserveAccountID: binding.accountID}
+				return fallback, "", SessionAffinityGuard{preserveAccountID: binding.accountID, selectionReason: AccountSelectionOverflow}
 			}
 		}
 	}
 
-	return s.nextAccountForFreshAffinityWithDispatch(key, apiKeyID, exclude, filter, opts), "", SessionAffinityGuard{}
+	return affinitySelection(s.nextAccountForFreshAffinityWithDispatch(key, apiKeyID, exclude, filter, opts), "", AccountSelectionFresh)
 }
 
 // nextAccountForFreshAffinity 为"新亲和键首次绑定"选号(issue #484)。

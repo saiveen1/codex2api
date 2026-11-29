@@ -1808,6 +1808,7 @@ func (h *Handler) logUsageForRequest(c *gin.Context, input *database.UsageLogInp
 	populateUltraUsageMetaFromRequest(c, input)
 	markCyberPolicyUsageKind(input)
 	logUsageDiagnostic(c, input)
+	applyCodexSelectionUsage(c, input)
 	appendPromptRequestTraceUsage(c, input)
 	input = database.SnapshotUsageLogBilling(input)
 	if deferImageUsage(c, h, input) {
@@ -3672,14 +3673,7 @@ const upstreamStreamBreakMessage = "Upstream stream ended prematurely; safe to r
 // EOF——下游会把截断响应当正常 200 收尾，既无从感知失败也无从重试
 // (issue #473)。不发 response.completed，避免截断响应被当成功计费。
 func writeResponsesStreamBreakEvent(w *streamFlushWriter) error {
-	payload := []byte(fmt.Sprintf(
-		`{"type":"response.failed","response":{"created_at":%d,"status":"failed","error":{"code":"%s","message":"%s"}}}`,
-		time.Now().Unix(), ErrorCodeUpstreamStreamBreak, upstreamStreamBreakMessage,
-	))
-	if err := w.WriteSSEData(payload); err != nil {
-		return err
-	}
-	return w.Flush()
+	return writeResponsesStreamBreakEventWithIdentity(w, responsesStreamBreakIdentity{})
 }
 
 // writeChatCompletionsStreamBreakEvent 同上，OpenAI Chat 协议形态：流内 error
@@ -4451,12 +4445,19 @@ func (h *Handler) Responses(c *gin.Context) {
 	var affinityGuard auth.SessionAffinityGuard
 	var selectionErr error
 	grokQualityAttempts := 0
+	defer h.finishCodexSelectionAttempt(c, false)
 	for attempt := 0; ; attempt++ {
+		h.finishCodexSelectionAttempt(c, true)
 		account, stickyProxyURL, retainedHTTPFallback := wsHTTPFallback.Take()
+		var selectionReason auth.AccountSelectionReason
+		if retainedHTTPFallback {
+			selectionReason = selectionRetainedHTTPFallback
+		}
 		if !retainedHTTPFallback && pin != nil {
 			// stickyProxyURL stays empty: the account's own proxy policy picks the route.
 			affinityGuard = auth.SessionAffinityGuard{}
 			account = pin.next(c, h.store, accountFilter, retryExclusions)
+			selectionReason = selectionPinned
 		} else if !retainedHTTPFallback {
 			quotaAffinityReleased := false
 			if turnContinuationPinned {
@@ -4487,11 +4488,12 @@ func (h *Handler) Responses(c *gin.Context) {
 			}
 			if account != nil {
 				stickyProxyURL = account.GetProxyURL()
+				selectionReason = auth.AccountSelectionContinuation
 			} else if continuationUnavailable && !relayContinuationAttempted {
 				account, stickyProxyURL, affinityGuard = h.nextAccountForSessionWithDispatchGuard(affinityKey, apiKeyID, retryExclusions.ForSelection(), accountFilter, selectionOpts)
 			} else if turnContinuationPinned {
 				// 续链重试同样传 SelectionOptions，避免重试把选号上下文丢掉。
-				account, stickyProxyURL, selectionErr = h.nextRetryAccountForContinuationWithSelection(c.Request.Context(), affinityKey, apiKeyID, retryExclusions, accountFilter, selectionOpts)
+				account, stickyProxyURL, affinityGuard, selectionErr = h.nextRetryAccountForContinuationWithSelection(c.Request.Context(), affinityKey, apiKeyID, retryExclusions, accountFilter, selectionOpts)
 			} else if !quotaAffinityReleased || h.quotaFailoverHasCandidate(affinityKey, apiKeyID, retryExclusions.ForSelection(), accountFilter, dispatchPolicy) {
 				account, stickyProxyURL, affinityGuard, selectionErr = h.nextRetryAccountForSessionWithDispatchGuard(c.Request.Context(), affinityKey, apiKeyID, retryExclusions, accountFilter, selectionOpts)
 			}
@@ -4600,6 +4602,10 @@ func (h *Handler) Responses(c *gin.Context) {
 			c.JSON(http.StatusServiceUnavailable, gin.H{"error": gin.H{"message": noAccountHint, "type": ErrorTypeServerError, "code": ErrorCodeNoAvailableAccount}})
 			return
 		}
+		if selectionReason == "" {
+			selectionReason = affinityGuard.SelectionReason()
+		}
+		setCodexSelectionAttempt(c, account, attempt+1, selectionReason, "/v1/responses", logModel, isStream)
 		if attempt > 0 {
 			clearNewAPIUpstreamCyberPolicyDecision(c)
 		}
@@ -4608,6 +4614,7 @@ func (h *Handler) Responses(c *gin.Context) {
 			emitResponsesPhaseTimings(c, logModel, len(rawBody), handlerStart, bodyReadDone, validateDone, prepareDone)
 		}
 		if compatibilityErr := selectedCodexResponsesCompatibilityError(c, account, rawBody); compatibilityErr != nil {
+			noteCodexSelectionFailure(c, api.HTTPStatusCode(compatibilityErr.Code), "codex_compatibility", false)
 			h.store.Release(account)
 			sendResponsesCompatibilityError(c, compatibilityErr)
 			return
@@ -4617,6 +4624,7 @@ func (h *Handler) Responses(c *gin.Context) {
 		start := time.Now()
 		proxyURL, proxyErr := h.resolveProxyForAttempt(account, stickyProxyURL)
 		if proxyErr != nil {
+			noteCodexSelectionFailure(c, http.StatusServiceUnavailable, "proxy_unavailable", false)
 			h.store.Release(account)
 			recordDispatchDecision(c, "proxy_unavailable", http.StatusServiceUnavailable, logModel, effectiveModel, isStream, auth.DispatchDiagnostic{Scoped: 1, Counts: map[string]int{"egress_unavailable": 1}}, account.ID())
 			const proxyHint = "上游连接暂不可用，请稍后重试；如持续失败，请提供请求 ID"
@@ -5557,6 +5565,7 @@ func (h *Handler) Responses(c *gin.Context) {
 				reqErr = firstTokenTimeoutError(currentFirstTokenTimeout())
 			}
 			kind := classifyTransportFailure(reqErr)
+			noteCodexSelectionRequestError(c, reqErr, kind, useWebsocket)
 			if wsHTTPFallback.ForceHTTP() && !useWebsocket {
 				wsHTTPFallback.LogHTTPAttemptCompletion("/v1/responses", account.ID(), attempt+1, durationMs, 0, logStatusUpstreamStreamBreak)
 			}
@@ -5633,6 +5642,7 @@ func (h *Handler) Responses(c *gin.Context) {
 			}
 			retryAfter := normalizedRetryAfter(resp.Header.Get("Retry-After"))
 			errBody, _ := readUpstreamErrorBody(readCtx, resp.Body)
+			noteCodexSelectionFailure(c, resp.StatusCode, "upstream_http", useWebsocket)
 			rememberContinuousRetryHTTPFailure(c.Request.Context(), resp, errBody)
 			resp.Body.Close()
 			markPinnedUpstreamResponse(c, resp)
@@ -5823,6 +5833,7 @@ func (h *Handler) Responses(c *gin.Context) {
 			// 并发方,锁零竞争。
 			var downstreamMu sync.Mutex
 			var pendingFirstTokenEvents bytes.Buffer
+			var streamBreakIdentity responsesStreamBreakIdentity
 			contEnabled, contMaxRounds := codexContinueThinkingSettings()
 			// 前置元数据事件立即透传（旧版兼容，issue #425）：每个 attempt 取一次快照，
 			// 热更新对新请求生效，流转发中途不切换缓冲策略。
@@ -5862,6 +5873,7 @@ func (h *Handler) Responses(c *gin.Context) {
 					clientGone = true
 				}
 				parsed := gjson.ParseBytes(data)
+				streamBreakIdentity.observe(parsed)
 				eventType := normalizedUpstreamSSEEventType(sseEvent, data)
 				ApplyCodexUsageEventFrame(h.store, account, eventType, parsed, time.Now())
 
@@ -6099,7 +6111,7 @@ func (h *Handler) Responses(c *gin.Context) {
 			// 识别的失败终态，而不是静默 EOF 的"假 200"(issue #473)。启用整次
 			// attempt 缓冲时 wroteAnyBody 仅代表私有缓冲，外层仍可整段丢弃并重试。
 			if shouldWriteStreamBreakEvent(gotTerminal, wroteAnyBody, c.Request.Context().Err(), writeErr) {
-				if err := writeResponsesStreamBreakEvent(streamWriter); err != nil {
+				if err := writeResponsesStreamBreakEventWithIdentity(streamWriter, streamBreakIdentity); err != nil {
 					log.Printf("写入合成 response.failed 断流事件失败 (/v1/responses): %v", err)
 				}
 			}
@@ -6230,6 +6242,7 @@ func (h *Handler) Responses(c *gin.Context) {
 			}
 		}
 		outcome = overlayContinuousRetryLocalFailure(outcome, readErr, writeErr)
+		noteCodexSelectionFailure(c, outcome.logStatusCode, outcome.failureKind, useWebsocket)
 		if wsHTTPFallback.ForceHTTP() && !useWebsocket {
 			wsHTTPFallback.LogHTTPAttemptCompletion("/v1/responses", account.ID(), attempt+1, totalDuration, firstTokenMs, outcome.logStatusCode)
 		}
@@ -6643,7 +6656,10 @@ func (h *Handler) ResponsesCompact(c *gin.Context) {
 	// Antigravity 账号，因此不带渠道：Antigravity 渠道 Key 在这里也不该对 Codex relay
 	// 候选套用加权避险。
 	selectionOpts := selectionOptionsForCandidatePool(c, effectiveModel, dispatchPolicy, true)
+	defer h.finishCodexSelectionAttempt(c, false)
 	for attempt := 0; ; attempt++ {
+		h.finishCodexSelectionAttempt(c, true)
+		var selectionReason auth.AccountSelectionReason
 		var account *auth.Account
 		var stickyProxyURL string
 		var affinityGuard auth.SessionAffinityGuard
@@ -6652,6 +6668,7 @@ func (h *Handler) ResponsesCompact(c *gin.Context) {
 			account = h.store.TakePreferredAccountWithDispatch(compactionAffinity.PreferredAccountID, apiKeyID, retryExclusions.ForSelection(), accountFilter, dispatchPolicy)
 			if account != nil {
 				stickyProxyURL = account.GetProxyURL()
+				selectionReason = auth.AccountSelectionContinuation
 			}
 		}
 		if account == nil {
@@ -6716,7 +6733,12 @@ func (h *Handler) ResponsesCompact(c *gin.Context) {
 			}
 		}
 
+		if selectionReason == "" {
+			selectionReason = affinityGuard.SelectionReason()
+		}
+		setCodexSelectionAttempt(c, account, attempt+1, selectionReason, "/v1/responses/compact", logModel, false)
 		if compatibilityErr := selectedCodexResponsesCompatibilityError(c, account, rawBody); compatibilityErr != nil {
+			noteCodexSelectionFailure(c, api.HTTPStatusCode(compatibilityErr.Code), "codex_compatibility", false)
 			h.store.Release(account)
 			sendResponsesCompatibilityError(c, compatibilityErr)
 			return
@@ -6725,6 +6747,7 @@ func (h *Handler) ResponsesCompact(c *gin.Context) {
 		start := time.Now()
 		proxyURL, proxyErr := h.resolveProxyForAttempt(account, stickyProxyURL)
 		if proxyErr != nil {
+			noteCodexSelectionFailure(c, http.StatusServiceUnavailable, "proxy_unavailable", false)
 			h.store.Release(account)
 			if !claimContinuousRetryTerminal(c, continuousRetryProtocolResponses) || c.Request.Context().Err() != nil {
 				return
@@ -7027,6 +7050,7 @@ func (h *Handler) ResponsesCompact(c *gin.Context) {
 				return
 			}
 			retryable := isRetryableRequestErrorForContext(c.Request.Context(), reqErr, continuousRetryPolicy)
+			noteCodexSelectionRequestError(c, reqErr, classifyTransportFailure(reqErr), false)
 			if kind := classifyTransportFailure(reqErr); retryable && shouldPenalizeTransportKind(kind) {
 				h.store.ReportRequestFailure(account, kind, time.Duration(durationMs)*time.Millisecond)
 			}
@@ -7054,6 +7078,7 @@ func (h *Handler) ResponsesCompact(c *gin.Context) {
 		}
 
 		if resp.StatusCode != http.StatusOK {
+			noteCodexSelectionFailure(c, resp.StatusCode, "upstream_http", false)
 			errBody, _ := readUpstreamErrorBody(c.Request.Context(), resp.Body)
 			rememberContinuousRetryHTTPFailure(c.Request.Context(), resp, errBody)
 			resp.Body.Close()
@@ -7150,6 +7175,7 @@ func (h *Handler) ResponsesCompact(c *gin.Context) {
 			if kind == "" {
 				kind = "transport"
 			}
+			noteCodexSelectionFailure(c, http.StatusBadGateway, kind, false)
 			if retryable && shouldPenalizeTransportKind(kind) {
 				h.store.ReportRequestFailure(account, kind, time.Duration(totalDuration)*time.Millisecond)
 			}
@@ -7205,6 +7231,7 @@ func (h *Handler) ResponsesCompact(c *gin.Context) {
 			const eventType = "response.failed"
 			failureOutcome := classifyResponseFailedOutcome(compactFailedPayload)
 			failStatus := failureOutcome.logStatusCode
+			noteCodexSelectionFailure(c, failStatus, failureOutcome.failureKind, false)
 			errBody := responseFailedErrorBody(compactFailedPayload)
 
 			if !invalidEncryptedContentRetried && isInvalidEncryptedContentError(failStatus, errBody) {
@@ -7349,6 +7376,7 @@ func (h *Handler) ResponsesCompact(c *gin.Context) {
 			EffectiveModel:       logEffectiveModel,
 			StatusCode:           http.StatusOK,
 			DurationMs:           totalDuration,
+			AttemptIndex:         attempt + 1,
 			PromptTokens:         promptTokens,
 			CompletionTokens:     completionTokens,
 			TotalTokens:          totalTokens,
@@ -7551,12 +7579,19 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 	var affinityGuard auth.SessionAffinityGuard
 	var selectionErr error
 	grokQualityAttempts := 0
+	defer h.finishCodexSelectionAttempt(c, false)
 	for attempt := 0; ; attempt++ {
+		h.finishCodexSelectionAttempt(c, true)
 		account, stickyProxyURL, retainedHTTPFallback := wsHTTPFallback.Take()
+		var selectionReason auth.AccountSelectionReason
+		if retainedHTTPFallback {
+			selectionReason = selectionRetainedHTTPFallback
+		}
 		if !retainedHTTPFallback && pin != nil {
 			// stickyProxyURL stays empty: the account's own proxy policy picks the route.
 			affinityGuard = auth.SessionAffinityGuard{}
 			account = pin.next(c, h.store, accountFilter, retryExclusions)
+			selectionReason = selectionPinned
 		} else if !retainedHTTPFallback {
 			affinityGuard = auth.SessionAffinityGuard{}
 			account, stickyProxyURL, affinityGuard, selectionErr = h.nextRetryAccountForSessionWithDispatchGuard(c.Request.Context(), affinityKey, apiKeyID, retryExclusions, accountFilter, selectionOpts)
@@ -7608,6 +7643,10 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 			c.JSON(http.StatusServiceUnavailable, noAvailableAccountError(effectiveModel))
 			return
 		}
+		if selectionReason == "" {
+			selectionReason = affinityGuard.SelectionReason()
+		}
+		setCodexSelectionAttempt(c, account, attempt+1, selectionReason, "/v1/chat/completions", logModel, isStream)
 		if attempt > 0 {
 			clearNewAPIUpstreamCyberPolicyDecision(c)
 		}
@@ -7617,6 +7656,7 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 		start := time.Now()
 		proxyURL, proxyErr := h.resolveProxyForAttempt(account, stickyProxyURL)
 		if proxyErr != nil {
+			noteCodexSelectionFailure(c, http.StatusServiceUnavailable, "proxy_unavailable", false)
 			h.store.Release(account)
 			if isStream && writeCommittedChatRetryError(c, proxyErr.Error()) {
 				return
@@ -7758,6 +7798,7 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 				reqErr = firstTokenTimeoutError(currentFirstTokenTimeout())
 			}
 			kind := classifyTransportFailure(reqErr)
+			noteCodexSelectionRequestError(c, reqErr, kind, useWebsocket)
 			if wsHTTPFallback.ForceHTTP() && !useWebsocket {
 				wsHTTPFallback.LogHTTPAttemptCompletion("/v1/chat/completions", account.ID(), attempt+1, durationMs, 0, logStatusUpstreamStreamBreak)
 			}
@@ -7828,6 +7869,7 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 		}
 
 		if resp.StatusCode != http.StatusOK {
+			noteCodexSelectionFailure(c, resp.StatusCode, "upstream_http", useWebsocket)
 			ttftGuard.Stop()
 			if wsHTTPFallback.ForceHTTP() && !useWebsocket {
 				wsHTTPFallback.LogHTTPAttemptCompletion("/v1/chat/completions", account.ID(), attempt+1, durationMs, 0, resp.StatusCode)
@@ -8370,6 +8412,7 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 			}
 		}
 		outcome = overlayContinuousRetryLocalFailure(outcome, readErr, writeErr)
+		noteCodexSelectionFailure(c, outcome.logStatusCode, outcome.failureKind, useWebsocket)
 		if wsHTTPFallback.ForceHTTP() && !useWebsocket {
 			wsHTTPFallback.LogHTTPAttemptCompletion("/v1/chat/completions", account.ID(), attempt+1, totalDuration, firstTokenMs, outcome.logStatusCode)
 		}

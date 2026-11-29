@@ -2,10 +2,13 @@ package proxy
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -13,6 +16,102 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
 )
+
+func TestNativeCodexResponsesSSEUnexpectedEOFAfterVisibleDelta(t *testing.T) {
+	previous := CurrentRuntimeSettings()
+	settings := previous
+	settings.CodexForceWebsocket = false
+	settings.CodexContinueThinking = false
+	settings.ContinuousRetryPolicy.Enabled = false
+	settings.StreamFlushPolicy = StreamFlushPolicyImmediate
+	ApplyRuntimeSettings(settings)
+	t.Cleanup(func() { ApplyRuntimeSettings(previous) })
+
+	const responseID = "resp_truncated"
+	const responseModel = "gpt-5.5-upstream"
+	const upstreamFrames = `data: {"type":"response.created","response":{"id":"` + responseID + `","model":"` + responseModel + `","status":"in_progress"}}` + "\n\n" +
+		`data: {"type":"response.output_text.delta","delta":"visible"}` + "\n\n"
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	deltaSeen := make(chan struct{})
+	handler, calls := newChatStreamServeTestHandler(t, func(w http.ResponseWriter) {
+		// Close before the declared length so the upstream HTTP reader returns
+		// io.ErrUnexpectedEOF, not a normally framed HTTP response with no terminal.
+		w.Header().Set("Content-Length", strconv.Itoa(len(upstreamFrames)+1))
+		w.Header().Set("Connection", "close")
+		if _, err := io.WriteString(w, upstreamFrames); err != nil {
+			t.Errorf("write upstream frames: %v", err)
+			return
+		}
+		w.(http.Flusher).Flush()
+		// Do not break the upstream until the downstream client has seen text.
+		select {
+		case <-deltaSeen:
+		case <-ctx.Done():
+		}
+	})
+	router := gin.New()
+	router.POST("/v1/responses", handler.Responses)
+	gateway := httptest.NewServer(router)
+	t.Cleanup(gateway.Close)
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, gateway.URL+"/v1/responses",
+		strings.NewReader(`{"model":"gpt-5.5","stream":true,"input":"hello"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := gateway.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || !strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream") {
+		t.Fatalf("status/content type = %d/%q, want a committed SSE response", resp.StatusCode, resp.Header.Get("Content-Type"))
+	}
+
+	var wire bytes.Buffer
+	var types []string
+	var failed gjson.Result
+	sawDelta := false
+	if err := ReadSSEStream(io.TeeReader(resp.Body, &wire), func(data []byte) bool {
+		if !gjson.ValidBytes(data) {
+			t.Errorf("invalid JSON SSE data: %q", data)
+		}
+		event := gjson.ParseBytes(data)
+		kind := event.Get("type").String()
+		types = append(types, kind)
+		if kind == "response.output_text.delta" && event.Get("delta").String() == "visible" && !sawDelta {
+			sawDelta = true
+			close(deltaSeen)
+		}
+		if kind == "response.failed" {
+			failed = event.Get("response")
+		}
+		return true
+	}); err != nil {
+		t.Fatalf("client read SSE: %v; stream=%q", err, wire.String())
+	}
+	// ReadSSEStream stops at [DONE]; drain any remaining wire bytes too.
+	if _, err := io.Copy(&wire, resp.Body); err != nil {
+		t.Fatalf("read downstream EOF: %v", err)
+	}
+	if !sawDelta || !slices.Equal(types, []string{"response.created", "response.output_text.delta", "response.failed"}) || strings.Contains(wire.String(), "data: [DONE]") {
+		t.Fatalf("want visible text followed by only a failure terminal; stream=%q", wire.String())
+	}
+	if got := calls.Load(); got != 1 {
+		t.Errorf("upstream calls = %d, want 1 after client-visible output", got)
+	}
+	for _, field := range []struct{ path, want string }{
+		{"status", "failed"}, {"error.code", "upstream_stream_break"},
+		{"id", responseID}, {"model", responseModel},
+	} {
+		if got := failed.Get(field.path).String(); got != field.want {
+			t.Errorf("response.failed response.%s = %q, want %q", field.path, got, field.want)
+		}
+	}
+}
 
 // issue #473：首包后断流必须给下游一个可编程识别的失败终态，
 // 而不是静默 EOF 的"假 200"。

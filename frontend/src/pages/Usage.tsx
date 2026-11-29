@@ -880,7 +880,12 @@ function UsageStatusCode({ log, onFilterStatus, onSearchRequest }: {
     {code}
   </Badge>
   const triggerClass = 'min-h-8 max-w-full rounded-md px-1 text-left transition-colors hover:bg-accent active:bg-muted focus-visible:outline-2 focus-visible:outline-ring motion-reduce:transition-none'
-  if (!diagnostic.failed) return <button type="button" className={triggerClass} onClick={onFilterStatus} title={t('usage.filterByStatus', { status: code })}>{badge}</button>
+  if (!diagnostic.failed) return <span className="inline-flex flex-wrap items-center gap-1">
+    <button type="button" className={triggerClass} onClick={onFilterStatus} title={t('usage.filterByStatus', { status: code })}>{badge}</button>
+    {diagnostic.hasSelection && <DiagnosticDetailsButton log={log} onSearchRequest={onSearchRequest} trigger={
+      <Button type="button" size="xs" variant="ghost">{t('accounts.selectionDetails')}</Button>
+    } />}
+  </span>
   return <DiagnosticDetailsButton log={log} onSearchRequest={onSearchRequest} trigger={
     <button type="button" className={cn(triggerClass, 'flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5 py-1')} aria-label={`HTTP ${code}，${diagnostic.label}，查看诊断详情`}>
       {badge}<span className="min-w-0 max-w-[12rem] whitespace-normal break-words text-[11px] font-medium leading-snug text-foreground">{diagnostic.label}</span>

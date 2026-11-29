@@ -12,6 +12,7 @@ import {
   getDiagnosticRequestScopes,
   parseDiagnosticContext,
   getUsageResponseTiming,
+  getSelectionReason,
 } from './diagnosticContext.ts'
 
 test('diagnostic context safely distinguishes historical, invalid, and oversized values', () => {
@@ -37,6 +38,20 @@ test('usage response timings preserve two samples and never invent historical or
   assert.equal(getUsageResponseTiming('malformed'), undefined)
   assert.deepEqual(usageDiagnosticStatus({ status_code: 200, diagnostic_context: '{"schema":2,"response_timing":{"first_frame_ms":1}}' }), { failed: false })
 })
+
+test('only observed account selection is displayed, independently of attempt and failure', () => {
+  for (const reason of ['fresh', 'affinity', 'continuation', 'overflow', 'pinned', 'retained_http_fallback']) {
+    const event = { schema: 2, selection_reason: reason, attempt: { index: 2 } }
+    assert.equal(getSelectionReason(event), reason)
+    const context = JSON.stringify(event)
+    assert.deepEqual(usageDiagnosticStatus({ status_code: 200, diagnostic_context: context }), { failed: false, hasSelection: true })
+    assert.equal(usageDiagnosticStatus({ status_code: 503, diagnostic_context: context }).failed, true)
+  }
+  for (const event of [{ attempt_index: 2 }, { decision: { reason: 'affinity' } }, { selection_reason: 'unknown' }]) {
+    assert.equal(getSelectionReason(event), undefined)
+    assert.deepEqual(usageDiagnosticStatus({ status_code: 200, diagnostic_context: JSON.stringify(event) }), { failed: false })
+  }
+});
 
 test('generic, omitted, and unavailable evidence retain their distinct meanings', () => {
   assert.match(

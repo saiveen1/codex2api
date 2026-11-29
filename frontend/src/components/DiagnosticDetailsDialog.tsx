@@ -1,5 +1,6 @@
 import { useMemo, useState, type ReactElement, type ReactNode } from 'react'
 import { Link } from 'react-router-dom'
+import { useTranslation } from 'react-i18next'
 import { CandidateEvidence } from './ModelDiagnosticsDialog'
 import { Check, ChevronDown, Copy, Fingerprint, Info, Network, ShieldAlert } from 'lucide-react'
 import type { UsageLog } from '../types'
@@ -16,6 +17,7 @@ import {
   getDiagnosticError,
   getDiagnosticRequestScopes,
   getDispatchDecision,
+  getSelectionReason,
   usageDiagnosticStatus,
   parseDiagnosticContext,
   type DiagnosticRecord,
@@ -459,6 +461,7 @@ function DiagnosticActions({ requestId, keyId, onSearchRequest }: { requestId?: 
 }
 
 function DiagnosticDetailsContent({ log, actions }: { log: UsageLog; actions: ReactNode }) {
+  const { t } = useTranslation()
   const parsed = useMemo(() => parseDiagnosticContext(log.diagnostic_context), [log.diagnostic_context])
   if (parsed.state === 'legacy') {
     return <><LegacyDiagnosticState />{actions}</>
@@ -471,6 +474,7 @@ function DiagnosticDetailsContent({ log, actions }: { log: UsageLog; actions: Re
   }
 
   const event = parsed.event
+  const selection = getSelectionReason(event)
   const attempt = diagnosticRecord(event.attempt)
   const error = getDiagnosticError(event)
   const scopes = getDiagnosticRequestScopes(event)
@@ -502,6 +506,11 @@ function DiagnosticDetailsContent({ log, actions }: { log: UsageLog; actions: Re
   return (
     <div className="space-y-3">
       <DispatchOverview log={log} event={event} />
+      {log.account_id > 0 && <section className="space-y-1 rounded-lg border border-border p-3 text-sm">
+        <p className="font-semibold">{selection ? t(`accounts.selectionReason.${selection}`) : t('accounts.selectionUnrecorded')}</p>
+        <p>{t('accounts.selectedAttempt', { index: log.attempt_index || '—', id: log.account_id })}</p>
+        {log.attempt_index > 1 && <p className="text-xs text-muted-foreground">{t('accounts.selectionCompare')}</p>}
+      </section>}
       {actions}
 
       {(captureExplanation || attemptCaptureExplanation) ? (

@@ -524,9 +524,8 @@ func (h *Handler) nextRetryAccountForContinuation(ctx context.Context, affinityK
 // 才能走对渠道分支。传 policy-only 的 SelectionOptions 会让 auto 渠道下的 Antigravity
 // 续链请求丢掉加权避险上下文。候选池已显式排除 Antigravity 的入口（compact 执行器 /
 // native remote compaction）例外，见 selectionOptionsForCandidatePool。
-func (h *Handler) nextRetryAccountForContinuationWithSelection(ctx context.Context, affinityKey string, apiKeyID int64, exclusions *retryAccountExclusions, filter auth.AccountFilter, opts auth.SelectionOptions) (*auth.Account, string, error) {
-	account, proxyURL, _, err := h.nextRetryAccountWithGuard(ctx, affinityKey, apiKeyID, exclusions, filter, true, opts)
-	return account, proxyURL, err
+func (h *Handler) nextRetryAccountForContinuationWithSelection(ctx context.Context, affinityKey string, apiKeyID int64, exclusions *retryAccountExclusions, filter auth.AccountFilter, opts auth.SelectionOptions) (*auth.Account, string, auth.SessionAffinityGuard, error) {
+	return h.nextRetryAccountWithGuard(ctx, affinityKey, apiKeyID, exclusions, filter, true, opts)
 }
 
 // nextRetryAccount 在重试排除项与选号预算内完成一次重试选号，只返回账号与代理地址；
@@ -578,7 +577,7 @@ func (h *Handler) nextRetryAccountWithGuard(ctx context.Context, affinityKey str
 		if preserveBinding {
 			// 续链同样带上 SelectionOptions：Provider 为空时与 policy-only 行为一致，
 			// 携带渠道时底层选号（含容量借用 / 首次绑定分支）不会丢掉加权避险上下文。
-			account, stickyProxyURL = h.store.NextForContinuationWithDispatchForProvider(opts, affinityKey, apiKeyID, exclude, filter)
+			account, stickyProxyURL, guard = h.store.NextForContinuationWithDispatchGuardForProvider(opts, affinityKey, apiKeyID, exclude, filter)
 		} else {
 			account, stickyProxyURL, guard = h.nextAccountForSessionWithDispatchGuard(affinityKey, apiKeyID, exclude, filter, opts)
 		}

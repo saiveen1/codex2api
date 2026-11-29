@@ -90,6 +90,7 @@ import {
 import { useToast } from "../hooks/useToast";
 import type {
   AccountRow,
+  BatchTagMode,
   AccountHealthBucket,
   AddAccountRequest,
   AddATAccountRequest,
@@ -2305,6 +2306,8 @@ export default function Accounts() {
   const [showBatchMetaEditor, setShowBatchMetaEditor] = useState(false);
   const [batchMetaMode, setBatchMetaMode] = useState<"all" | "groups">("all");
   const [batchUpdateTags, setBatchUpdateTags] = useState(false);
+  const [batchTagsMode, setBatchTagsMode] = useState<BatchTagMode>("add");
+  const [notUpdatedIds, setNotUpdatedIds] = useState<number[]>([]);
   const [batchTags, setBatchTags] = useState<string[]>([]);
   const [batchUpdateGroups, setBatchUpdateGroups] = useState(false);
   const [batchGroupIds, setBatchGroupIds] = useState<number[]>([]);
@@ -5199,6 +5202,7 @@ export default function Accounts() {
     setBatchLoading(true);
     try {
       const result = await api.batchUpdateAccounts({ ids, locked });
+      setNotUpdatedIds(result.not_updated_ids ?? []);
       showToast(
         t(locked ? "accounts.batchLockDone" : "accounts.batchUnlockDone", {
           success: result.success,
@@ -5223,6 +5227,7 @@ export default function Accounts() {
     setBatchLoading(true);
     try {
       const result = await api.batchUpdateAccounts({ ids, enabled });
+      setNotUpdatedIds(result.not_updated_ids ?? []);
       showToast(
         t(enabled ? "accounts.batchEnableDone" : "accounts.batchDisableDone", {
           success: result.success,
@@ -5355,6 +5360,7 @@ export default function Accounts() {
     setBatchKeyIds([]);
     setBatchUpdateTags(false);
     setBatchTags([]);
+    setBatchTagsMode("add");
     setBatchUpdateGroups(false);
     setBatchGroupIds([]);
     setBatchUpdateScoreBias(false);
@@ -5644,6 +5650,7 @@ export default function Accounts() {
     batchUpdateCodexFingerprintMode ||
     batchUpdateTimezone || (batchMetaMode === "all" && (batchProxyMode !== "keep" || batchKeyMode !== "keep"));
   const batchMetaInvalid =
+    (batchUpdateTags && batchTagsMode !== "replace" && !batchTags.length) ||
     !batchAccess || (batchMetaMode === "all" && batchKeyMode !== "keep" && !apiKeysReady) ||
     batchScoreBiasInvalid ||
     batchBaseConcurrencyInvalid ||
@@ -5669,6 +5676,7 @@ export default function Accounts() {
           ids,
           updateTags: batchUpdateTags,
           tags: batchTags,
+          tagsMode: batchTagsMode,
           updateGroups: batchUpdateGroups,
           groupIds: batchGroupIds,
           updateScoreBias: batchUpdateScoreBias,
@@ -5694,6 +5702,7 @@ export default function Accounts() {
         }),
       );
       setShowBatchMetaEditor(false);
+      setNotUpdatedIds(result.not_updated_ids ?? []);
       await Promise.all([reload(), reloadGroups()]);
     } catch (error) {
       showToast(
@@ -5725,6 +5734,7 @@ export default function Accounts() {
         }),
       );
       setShowBatchQuotaAutoPauseEditor(false);
+      setNotUpdatedIds(result.not_updated_ids ?? []);
       await reload();
     } catch (error) {
       showToast(
@@ -10916,7 +10926,7 @@ export default function Accounts() {
                         {t("accounts.tagsLabel")}
                       </div>
                       <div className="mt-1 text-xs text-muted-foreground">
-                        {t("accounts.batchMetaFieldHint")}
+                        {t("accounts.batchTagsHint")}
                       </div>
                     </div>
                     <label className="flex shrink-0 items-center gap-2 text-xs font-medium text-muted-foreground">
@@ -10934,6 +10944,12 @@ export default function Accounts() {
                       />
                     </label>
                   </div>
+                  {batchUpdateTags && <Select className="mt-3" aria-label={t("accounts.tagsLabel")} value={batchTagsMode}
+                    onValueChange={mode => setBatchTagsMode(mode as BatchTagMode)} options={[
+                      { value: "add", label: t("accounts.batchTagsAdd") },
+                      { value: "remove", label: t("accounts.batchTagsRemove") },
+                      { value: "replace", label: t("accounts.batchTagsReplace") },
+                    ]} />}
                   <ChipInput
                     className="mt-3"
                     value={batchTags}
@@ -11798,6 +11814,18 @@ export default function Accounts() {
           </Modal>
           </div>
 
+          <Modal show={notUpdatedIds.length > 0} title={t("accounts.batchNotUpdated", { count: notUpdatedIds.length })}
+            onClose={() => setNotUpdatedIds([])} footer={<>
+              <Button variant="outline" onClick={async () => {
+                try { await copyTextToClipboard(notUpdatedIds.join("\n")); showToast(t("common.copied")); }
+                catch { showToast(t("common.copyFailed"), "error"); }
+              }}>{t("common.copy")}</Button>
+              <Button onClick={() => setNotUpdatedIds([])}>{t("common.close")}</Button>
+            </>}>
+            <p className="mb-2 text-sm text-muted-foreground">{t("accounts.batchNotUpdatedHint")}</p>
+            <textarea readOnly aria-label={t("accounts.batchNotUpdated", { count: notUpdatedIds.length })}
+              className="min-h-28 w-full rounded-md border bg-muted/20 p-2 font-mono text-sm" value={notUpdatedIds.join("\n")} />
+          </Modal>
           {confirmDialog}
         </>
       </StateShell>

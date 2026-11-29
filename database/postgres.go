@@ -91,6 +91,14 @@ type OptionalNullInt64 struct {
 	Value sql.NullInt64
 }
 
+type AccountTagsMode string
+
+const (
+	AccountTagsReplace AccountTagsMode = "replace"
+	AccountTagsAdd     AccountTagsMode = "add"
+	AccountTagsRemove  AccountTagsMode = "remove"
+)
+
 type BatchAccountMetadataUpdate struct {
 	Enabled                 OptionalBool
 	Locked                  OptionalBool
@@ -99,6 +107,7 @@ type BatchAccountMetadataUpdate struct {
 	SkipWarmTier            OptionalBool
 	AllowedAPIKeyIDs        OptionalInt64Slice
 	Tags                    OptionalStringSlice
+	TagsMode                AccountTagsMode
 	GroupIDs                OptionalInt64Slice
 	ProxyURL                OptionalString
 	CredentialUpdates       map[string]interface{}
@@ -7913,11 +7922,38 @@ func (db *DB) UpdateAccountSchedulerMetadata(ctx context.Context, id int64, scor
 }
 
 func (db *DB) BatchUpdateAccountMetadata(ctx context.Context, ids []int64, update BatchAccountMetadataUpdate) ([]int64, error) {
+	updatedIDs, _, err := db.BatchUpdateAccountMetadataWithTags(ctx, ids, update)
+	return updatedIDs, err
+}
+
+// BatchUpdateAccountMetadataWithTags returns the committed per-account tag sets for add/remove.
+func (db *DB) BatchUpdateAccountMetadataWithTags(ctx context.Context, ids []int64, update BatchAccountMetadataUpdate) ([]int64, map[int64][]string, error) {
+	editTags := update.TagsMode == AccountTagsAdd || update.TagsMode == AccountTagsRemove
+	switch update.TagsMode {
+	case "": // Callers that omit the mode retain replacement semantics.
+	case AccountTagsReplace, AccountTagsAdd, AccountTagsRemove:
+		if !update.Tags.Set {
+			return nil, nil, errors.New("tags_mode 需要同时提供 tags")
+		}
+	default:
+		return nil, nil, errors.New("tags_mode 必须是 replace、add 或 remove")
+	}
+	if editTags {
+		values, err := NormalizeAccountTags(update.Tags.Values)
+		if err != nil {
+			return nil, nil, err
+		}
+		if len(values) == 0 {
+			return nil, nil, errors.New("tags_mode 为 add 或 remove 时必须提供非空 tags")
+		}
+		update.Tags.Values = values
+	}
 	ids = normalizeIDSlice(ids)
 	if len(ids) == 0 || !update.HasChanges() {
-		return nil, nil
+		return nil, nil, nil
 	}
 	var updatedIDs []int64
+	var tagsByID map[int64][]string
 	err := db.withSQLiteWriteLock(ctx, func() error {
 		tx, err := db.conn.BeginTx(ctx, nil)
 		if err != nil {
@@ -7939,7 +7975,7 @@ func (db *DB) BatchUpdateAccountMetadata(ctx context.Context, ids []int64, updat
 			credentialUpdates["allowed_api_key_ids"] = normalizePositiveInt64Slice(update.AllowedAPIKeyIDs.Values)
 		}
 
-		active, selectErr := db.selectBatchAccounts(ctx, tx, ids, len(credentialUpdates) > 0)
+		active, selectErr := db.selectBatchAccounts(ctx, tx, ids, len(credentialUpdates) > 0, editTags)
 		if selectErr != nil {
 			return selectErr
 		}
@@ -7955,6 +7991,11 @@ func (db *DB) BatchUpdateAccountMetadata(ctx context.Context, ids []int64, updat
 		if updateErr := db.batchUpdateAccountColumns(ctx, tx, active.ids, update); updateErr != nil {
 			return updateErr
 		}
+		if editTags {
+			if err := db.batchEditAccountTags(ctx, tx, active, update.TagsMode, update.Tags.Values); err != nil {
+				return err
+			}
+		}
 		if len(credentialUpdates) > 0 {
 			if updateErr := db.batchUpdateAccountCredentials(ctx, tx, active.credentials, credentialUpdates); updateErr != nil {
 				return updateErr
@@ -7969,50 +8010,121 @@ func (db *DB) BatchUpdateAccountMetadata(ctx context.Context, ids []int64, updat
 			return commitErr
 		}
 		updatedIDs = active.ids
+		tagsByID = active.tags
 		return nil
 	})
-	return updatedIDs, err
+	return updatedIDs, tagsByID, err
 }
 
-type batchAccountCredentials struct {
+type batchAccountRows struct {
 	ids         []int64
 	credentials map[int64]map[string]interface{}
+	tags        map[int64][]string
 }
 
-func (db *DB) selectBatchAccounts(ctx context.Context, tx *sql.Tx, ids []int64, includeCredentials bool) (batchAccountCredentials, error) {
+func (db *DB) selectBatchAccounts(ctx context.Context, tx *sql.Tx, ids []int64, includeCredentials, includeTags bool) (batchAccountRows, error) {
 	placeholders := dbPlaceholders(db.isSQLite(), 1, len(ids))
 	columns := "id"
 	if includeCredentials {
-		columns = "id, credentials"
+		columns += ", credentials"
 	}
-	query := fmt.Sprintf(`SELECT %s FROM accounts WHERE status <> 'deleted' AND COALESCE(error_message, '') <> 'deleted' AND id IN (%s)`, columns, strings.Join(placeholders, ","))
+	if includeTags {
+		columns += ", tags"
+	}
+	// PostgreSQL takes the row locks in ID order for overlapping batches.
+	query := fmt.Sprintf(`SELECT %s FROM accounts WHERE status <> 'deleted' AND COALESCE(error_message, '') <> 'deleted' AND id IN (%s) ORDER BY id`, columns, strings.Join(placeholders, ","))
 	if !db.isSQLite() {
 		query += ` FOR UPDATE`
 	}
 	rows, err := tx.QueryContext(ctx, query, argsFromInt64s(ids)...)
 	if err != nil {
-		return batchAccountCredentials{}, err
+		return batchAccountRows{}, err
 	}
 	defer rows.Close()
 
-	out := batchAccountCredentials{
-		ids:         make([]int64, 0, len(ids)),
-		credentials: make(map[int64]map[string]interface{}, len(ids)),
+	out := batchAccountRows{ids: make([]int64, 0, len(ids))}
+	if includeCredentials {
+		out.credentials = make(map[int64]map[string]interface{}, len(ids))
+	}
+	if includeTags {
+		out.tags = make(map[int64][]string, len(ids))
 	}
 	for rows.Next() {
 		var id int64
+		var credentialsRaw, tagsRaw interface{}
+		dest := []interface{}{&id}
 		if includeCredentials {
-			var raw interface{}
-			if err := rows.Scan(&id, &raw); err != nil {
-				return batchAccountCredentials{}, err
+			dest = append(dest, &credentialsRaw)
+		}
+		if includeTags {
+			dest = append(dest, &tagsRaw)
+		}
+		if err := rows.Scan(dest...); err != nil {
+			return batchAccountRows{}, err
+		}
+		if includeCredentials {
+			out.credentials[id] = decodeCredentials(credentialsRaw)
+		}
+		if includeTags && tagsRaw != nil {
+			var tags []string
+			if err := json.Unmarshal(bytesFromDBValue(tagsRaw), &tags); err != nil {
+				return batchAccountRows{}, fmt.Errorf("读取账号标签失败: %w", err)
 			}
-			out.credentials[id] = decodeCredentials(raw)
-		} else if err := rows.Scan(&id); err != nil {
-			return batchAccountCredentials{}, err
+			out.tags[id] = tags
 		}
 		out.ids = append(out.ids, id)
 	}
 	return out, rows.Err()
+}
+
+// The transaction holds the SQLite write lock or the selected PostgreSQL row locks.
+func (db *DB) batchEditAccountTags(ctx context.Context, tx *sql.Tx, active batchAccountRows, mode AccountTagsMode, values []string) error {
+	var removeKeys map[string]struct{}
+	if mode == AccountTagsRemove {
+		removeKeys = make(map[string]struct{}, len(values))
+		for _, value := range values {
+			removeKeys[accountTagKey(value)] = struct{}{}
+		}
+	}
+	query := `UPDATE accounts SET tags = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`
+	if !db.isSQLite() {
+		query = `UPDATE accounts SET tags = $1::jsonb, updated_at = CURRENT_TIMESTAMP WHERE id = $2`
+	}
+	for _, id := range active.ids {
+		current := active.tags[id]
+		var next []string
+		if mode == AccountTagsAdd {
+			next = current
+			seen := make(map[string]struct{}, len(current))
+			for _, tag := range current {
+				if key := accountTagKey(tag); key != "" {
+					seen[key] = struct{}{}
+				}
+			}
+			for _, tag := range values { // values are already unique by key.
+				key := accountTagKey(tag)
+				if _, exists := seen[key]; !exists {
+					seen[key] = struct{}{}
+					next = append(next, tag)
+				}
+			}
+			if len(seen) > MaxAccountTags {
+				return ErrAccountTagsLimit
+			}
+		} else {
+			next = make([]string, 0, len(current))
+			for _, tag := range current {
+				if _, remove := removeKeys[accountTagKey(tag)]; !remove {
+					next = append(next, tag)
+				}
+			}
+		}
+		if _, err := tx.ExecContext(ctx, query, encodeTagsJSON(next), id); err != nil {
+			return err
+		}
+		active.tags[id] = next
+	}
+	return nil
 }
 
 func cloneCredentialUpdates(updates map[string]interface{}) map[string]interface{} {
@@ -8054,7 +8166,7 @@ func (db *DB) batchUpdateAccountColumns(ctx context.Context, tx *sql.Tx, ids []i
 	if update.SkipWarmTier.Set {
 		add("skip_warm_tier", update.SkipWarmTier.Value, true)
 	}
-	if update.Tags.Set {
+	if update.Tags.Set && (update.TagsMode == "" || update.TagsMode == AccountTagsReplace) {
 		if db.isSQLite() {
 			add("tags", encodeTagsJSON(update.Tags.Values), true)
 		} else {

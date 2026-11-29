@@ -470,8 +470,13 @@ func (s *Store) NextForSessionWithDispatchGuardForProvider(opts SelectionOptions
 // 绑定不存在（首次绑定）时续链会落到 Fresh 选号，Provider 缺失会让 Antigravity 请求
 // 在重试链上丢掉加权避险上下文。
 func (s *Store) NextForContinuationWithDispatchForProvider(opts SelectionOptions, key string, apiKeyID int64, exclude map[int64]bool, filter AccountFilter) (*Account, string) {
-	account, proxyURL, _ := s.nextForSessionWithFilter(key, apiKeyID, exclude, filter, true, opts)
+	account, proxyURL, _ := s.NextForContinuationWithDispatchGuardForProvider(opts, key, apiKeyID, exclude, filter)
 	return account, proxyURL
+}
+
+// NextForContinuationWithDispatchGuardForProvider also reports the acquired branch.
+func (s *Store) NextForContinuationWithDispatchGuardForProvider(opts SelectionOptions, key string, apiKeyID int64, exclude map[int64]bool, filter AccountFilter) (*Account, string, SessionAffinityGuard) {
+	return s.nextForSessionWithFilter(key, apiKeyID, exclude, filter, true, opts)
 }
 
 // WaitForDispatchAvailableForProvider 是 WaitForDispatchAvailable 的 SelectionOptions 变体，

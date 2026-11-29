@@ -1,15 +1,140 @@
 package wsrelay
 
 import (
+	"context"
+	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/codex2api/auth"
+	"github.com/codex2api/proxy"
 	"github.com/gorilla/websocket"
+	"github.com/tidwall/gjson"
 )
+
+func TestNativeCodexReusableWebSocketDropsSocketWithoutTerminal(t *testing.T) {
+	t.Setenv("CODEX_WS_STATELESS_ONESHOT", "false")
+	setBusyRuntimeSettings(t, func(settings *proxy.RuntimeSettings) {
+		settings.CodexWSStatelessSlots = 1
+		settings.CodexWSDownstreamKeepaliveSlots = 1
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	firstDeltaSeen := make(chan struct{})
+	var handshakes atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := (&websocket.Upgrader{}).Upgrade(w, r, nil)
+		if err != nil {
+			t.Errorf("upgrade: %v", err)
+			return
+		}
+		defer conn.Close()
+		socket := handshakes.Add(1)
+		deadline, _ := ctx.Deadline()
+		_ = conn.SetReadDeadline(deadline)
+		_ = conn.SetWriteDeadline(deadline)
+		for {
+			_, frame, err := conn.ReadMessage()
+			if err != nil {
+				return
+			}
+			if got := gjson.GetBytes(frame, "type").String(); got != "response.create" {
+				t.Errorf("upstream frame type = %q, want response.create", got)
+				return
+			}
+			input := gjson.GetBytes(frame, "input").String()
+			delta := fmt.Sprintf(`{"type":"response.output_text.delta","delta":%q}`, fmt.Sprintf("%s@%d", input, socket))
+			if err := conn.WriteMessage(websocket.TextMessage, []byte(delta)); err != nil {
+				t.Errorf("write delta: %v", err)
+				return
+			}
+			if input == "broken" {
+				select {
+				case <-firstDeltaSeen:
+				case <-ctx.Done():
+				}
+				return // Drop TCP without a WS close frame or a response terminal.
+			}
+			// No response ID: this tests generic slot reuse, not the separate
+			// policy that reserves a socket with a live continuation binding.
+			if err := conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.completed","response":{"status":"completed","output":[]}}`)); err != nil {
+				t.Errorf("write terminal: %v", err)
+				return
+			}
+		}
+	}))
+	t.Cleanup(server.Close)
+	previous := proxy.GetResinConfig()
+	proxy.SetResinConfig(&proxy.ResinConfig{BaseURL: server.URL, PlatformName: "test"})
+	t.Cleanup(func() { proxy.SetResinConfig(previous) })
+	manager := NewManager()
+	t.Cleanup(manager.Stop)
+	executor := NewExecutorWithManager(manager)
+	account := &auth.Account{DBID: 42, AccessToken: "fixture-token"}
+
+	var poolKey string
+	for _, turn := range []struct {
+		input      string
+		wantSocket int32
+	}{
+		{"broken", 1}, {"replacement", 2}, {"reused", 2},
+	} {
+		body := []byte(fmt.Sprintf(`{"model":"gpt-5.5","input":%q}`, turn.input))
+		response, err := executor.ExecuteRequestViaWebsocket(ctx, account, body, "stateless-"+turn.input, "", "fixture-key", nil, nil, "native-break-pool")
+		if err != nil {
+			t.Fatalf("%s: execute websocket: %v", turn.input, err)
+		}
+		var events []string
+		readErr := response.ReadStream(func(data []byte) bool {
+			event := gjson.ParseBytes(data)
+			kind := event.Get("type").String()
+			if kind == "response.output_text.delta" {
+				kind = event.Get("delta").String()
+				if kind == "broken@1" && len(events) == 0 {
+					close(firstDeltaSeen)
+				}
+			}
+			events = append(events, kind)
+			return true
+		})
+		if err := response.Close(); err != nil {
+			t.Fatalf("%s: close websocket response: %v", turn.input, err)
+		}
+		key := response.conn.PoolKey
+		if turn.input == "broken" {
+			poolKey = key
+			if poolKey == "" || proxy.IsStatelessWebsocketSessionID(response.sessionID) {
+				t.Fatalf("first request did not use a reusable pool slot: pool key=%q session=%q", poolKey, response.sessionID)
+			}
+			var closeErr *websocket.CloseError
+			if !errors.As(readErr, &closeErr) || closeErr.Code != websocket.CloseAbnormalClosure {
+				t.Errorf("broken: read error = %v, want abnormal WS close (1006)", readErr)
+			}
+			if _, exists := manager.connections.Load(poolKey); exists || response.conn.IsConnected() {
+				t.Error("broken socket must be closed and removed before the next acquisition")
+			}
+		} else if key != poolKey || readErr != nil {
+			t.Errorf("%s: slot/read error = %q/%v, want original slot %q and clean completion", turn.input, key, readErr, poolKey)
+		}
+		wantEvents := []string{fmt.Sprintf("%s@%d", turn.input, turn.wantSocket)}
+		if turn.input != "broken" {
+			wantEvents = append(wantEvents, "response.completed")
+		}
+		if !slices.Equal(events, wantEvents) {
+			t.Errorf("%s: socket-tagged events = %q, want %q", turn.input, events, wantEvents)
+		}
+	}
+	if got := handshakes.Load(); got != 2 {
+		t.Errorf("handshakes = %d, want only the initial socket and its replacement", got)
+	}
+}
 
 // TestDiscardConnectionClosesAndRemovesFromPool 验证 DiscardConnection 关闭底层连接
 // 并把连接/会话从池中移除。
