@@ -100,3 +100,11 @@ test("full-form save composition never writes guard settings", () => {
     prompt_filter_custom_patterns: '[{"id":"r1"}]',
   });
 });
+
+test('saving unrelated settings does not send a stale import training opt-out', () => {
+  for (const enabled of [true, false]) {
+    const snapshot = { site_name: 'Example', import_training_opt_out_enabled: enabled };
+    assert.deepEqual(buildWritableSettingsPayload(snapshot), { site_name: 'Example' });
+    assert.equal(snapshot.import_training_opt_out_enabled, enabled);
+  }
+});

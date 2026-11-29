@@ -3383,6 +3383,9 @@ export default function Settings() {
 
     try {
       const updated = await api.updateSettings(getSettingsPatchValues(optimistic, patchKeys))
+      if (patch.import_training_opt_out_enabled !== undefined && updated.import_training_opt_out_enabled !== patch.import_training_opt_out_enabled) {
+        throw new Error(t('settings.importTrainingOptOutNotSaved'))
+      }
       // 本次请求提交的字段已被服务器确认；记录到快照里，"最后一次服务器确认
       // 的设置"才能作为后续失败的可靠回滚目标。
       // 为每个字段检查版本：若同一字段有更新版本的响应已提前到达，旧响应不应覆盖新基线。
@@ -4408,6 +4411,14 @@ export default function Settings() {
                           aria-label={t('settings.importUsageProbe')}
                           checked={settingsForm.import_usage_probe_enabled}
                           onCheckedChange={(checked) => autoSaveBooleanField('import_usage_probe_enabled', checked)}
+                        />
+                      </SettingField>
+                      <SettingField label={t('settings.importTrainingOptOut')} description={t('settings.importTrainingOptOutDesc')} layout="switch">
+                        <Switch
+                          aria-label={t('settings.importTrainingOptOut')}
+                          checked={settingsForm.import_training_opt_out_enabled === true}
+                          disabled={typeof settingsForm.import_training_opt_out_enabled !== 'boolean' || savingSettings || autoSaveStatus === 'saving'}
+                          onCheckedChange={(checked) => autoSaveBooleanField('import_training_opt_out_enabled', checked)}
                         />
                       </SettingField>
                       <SettingField label={t('settings.lazyMode')} description={t('settings.lazyModeDesc')} layout="switch">

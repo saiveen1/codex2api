@@ -9706,6 +9706,7 @@ type settingsResponse struct {
 	UsageProbeConcurrency               int    `json:"usage_probe_concurrency"`
 	UsageProbeResponsesFallbackEnabled  bool   `json:"usage_probe_responses_fallback_enabled"`
 	ImportUsageProbeEnabled             bool   `json:"import_usage_probe_enabled"`
+	ImportTrainingOptOutEnabled         bool   `json:"import_training_opt_out_enabled"`
 	RecoveryProbeIntervalMinutes        int    `json:"recovery_probe_interval_minutes"`
 	LazyMode                            bool   `json:"lazy_mode"`
 	CodexOAuthKeepaliveEnabled          bool   `json:"codex_oauth_keepalive_enabled"`
@@ -9913,6 +9914,7 @@ type updateSettingsReq struct {
 	UsageProbeConcurrency               *int                             `json:"usage_probe_concurrency"`
 	UsageProbeResponsesFallbackEnabled  *bool                            `json:"usage_probe_responses_fallback_enabled"`
 	ImportUsageProbeEnabled             *bool                            `json:"import_usage_probe_enabled"`
+	ImportTrainingOptOutEnabled         *bool                            `json:"import_training_opt_out_enabled"`
 	RecoveryProbeIntervalMinutes        *int                             `json:"recovery_probe_interval_minutes"`
 	LazyMode                            *bool                            `json:"lazy_mode"`
 	CodexOAuthKeepaliveEnabled          *bool                            `json:"codex_oauth_keepalive_enabled"`
@@ -10689,7 +10691,11 @@ func (h *Handler) GetSettings(c *gin.Context) {
 	if outputGuardSettings.Enabled != nil {
 		outputGuardEnabled = *outputGuardSettings.Enabled
 	}
-	dbSettings, _ := h.db.GetSystemSettings(ctx)
+	dbSettings, err := h.db.GetSystemSettings(ctx)
+	if err != nil {
+		writeError(c, http.StatusInternalServerError, "读取系统设置失败")
+		return
+	}
 	_, adminAuthSource := h.resolveAdminSecret(c.Request.Context())
 	adminSecret := ""
 	var resinURL, resinPlatformName string
@@ -10774,6 +10780,7 @@ func (h *Handler) GetSettings(c *gin.Context) {
 		UsageProbeConcurrency:               h.store.GetUsageProbeConcurrency(),
 		UsageProbeResponsesFallbackEnabled:  h.store.UsageProbeResponsesFallbackEnabled(),
 		ImportUsageProbeEnabled:             h.store.ImportUsageProbeEnabled(),
+		ImportTrainingOptOutEnabled:         dbSettings != nil && dbSettings.ImportTrainingOptOutEnabled,
 		RecoveryProbeIntervalMinutes:        h.store.GetRecoveryProbeIntervalMinutes(),
 		LazyMode:                            h.store.GetLazyMode(),
 		CodexOAuthKeepaliveEnabled:          h.store.GetCodexOAuthKeepalive(),
@@ -11058,6 +11065,10 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 	}
 	h.settingsUpdateMu.Lock()
 	defer h.settingsUpdateMu.Unlock()
+	if req.ImportTrainingOptOutEnabled != nil {
+		h.updateImportTrainingOptOut(c, req)
+		return
+	}
 	if req.ResponseCacheConfigGeneration != nil {
 		writeError(c, http.StatusBadRequest, "response_cache_config_generation 为只读字段")
 		return
@@ -12809,6 +12820,7 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 		UsageProbeConcurrency:               h.store.GetUsageProbeConcurrency(),
 		UsageProbeResponsesFallbackEnabled:  h.store.UsageProbeResponsesFallbackEnabled(),
 		ImportUsageProbeEnabled:             h.store.ImportUsageProbeEnabled(),
+		ImportTrainingOptOutEnabled:         existingSettings != nil && existingSettings.ImportTrainingOptOutEnabled,
 		RecoveryProbeIntervalMinutes:        h.store.GetRecoveryProbeIntervalMinutes(),
 		LazyMode:                            h.store.GetLazyMode(),
 		CodexOAuthKeepaliveEnabled:          h.store.GetCodexOAuthKeepalive(),

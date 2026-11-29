@@ -1405,6 +1405,7 @@ func (db *DB) migrate(ctx context.Context) error {
 				usage_probe_concurrency INT DEFAULT 16,
 				usage_probe_responses_fallback_enabled BOOLEAN DEFAULT TRUE,
 				import_usage_probe_enabled BOOLEAN DEFAULT TRUE,
+				import_training_opt_out_enabled BOOLEAN NOT NULL DEFAULT FALSE,
 				recovery_probe_interval_minutes INT DEFAULT 30,
 			scheduler_mode VARCHAR(20) DEFAULT 'round_robin',
 			response_cache_local_max_bytes BIGINT NOT NULL DEFAULT 67108864,
@@ -1502,6 +1503,7 @@ func (db *DB) migrate(ctx context.Context) error {
 	ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS usage_probe_concurrency INT DEFAULT 16;
 	ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS usage_probe_responses_fallback_enabled BOOLEAN DEFAULT TRUE;
 	ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS import_usage_probe_enabled BOOLEAN DEFAULT TRUE;
+	ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS import_training_opt_out_enabled BOOLEAN NOT NULL DEFAULT FALSE;
 	ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS recovery_probe_interval_minutes INT DEFAULT 30;
 	ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS background_quiet_hours TEXT DEFAULT '[]';
 	ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS scheduler_mode VARCHAR(20) DEFAULT 'round_robin';
@@ -2519,6 +2521,7 @@ type SystemSettings struct {
 	UsageProbeConcurrency              int
 	UsageProbeResponsesFallbackEnabled bool
 	ImportUsageProbeEnabled            *bool // nil defaults to true
+	ImportTrainingOptOutEnabled        bool  // Read-only snapshot; write via SaveImportTrainingOptOutEnabled.
 	RecoveryProbeIntervalMinutes       int
 	SchedulerMode                      string
 	AffinityMode                       string // session 粘性模式: bounded / off / strict
@@ -2874,7 +2877,8 @@ func (db *DB) GetSystemSettings(ctx context.Context) (*SystemSettings, error) {
 		       COALESCE(auto_reset_credits_on_exhaustion_enabled, false),
 		       COALESCE(codex_ws_downstream_keepalive_slots, 8),
 		       COALESCE(background_quiet_hours, '[]'),
-		       COALESCE(claude_oauth_keepalive_enabled, false)
+		       COALESCE(claude_oauth_keepalive_enabled, false),
+		       import_training_opt_out_enabled
 			FROM system_settings WHERE id = 1
 		`).Scan(
 		&s.SiteName, &s.SiteLogo,
@@ -2964,6 +2968,7 @@ func (db *DB) GetSystemSettings(ctx context.Context) (*SystemSettings, error) {
 		&s.CodexTelemetryTimingDebug,
 		&s.AutoResetCreditsOnExhaustionEnabled,
 		&s.CodexWSDownstreamKeepaliveSlots, &s.BackgroundQuietHours, &s.ClaudeOAuthKeepaliveEnabled,
+		&s.ImportTrainingOptOutEnabled,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
@@ -3440,6 +3445,31 @@ func updateSystemSettingsWithExecer(ctx context.Context, execer systemSettingsEx
 		s.PreservePromptFilterReviewAPIKey, NormalizeCodexWSDownstreamKeepaliveSlots(s.CodexWSDownstreamKeepaliveSlots),
 		s.ImportUsageProbeEnabled == nil || *s.ImportUsageProbeEnabled, quietHours, s.ClaudeOAuthKeepaliveEnabled)
 	return err
+}
+
+// LoadImportTrainingOptOutEnabled reads the current flag from the shared database.
+// Missing settings default to false. On read failure, callers must not opt out.
+func (db *DB) LoadImportTrainingOptOutEnabled(ctx context.Context) (bool, error) {
+	var enabled bool
+	err := db.conn.QueryRowContext(ctx, `SELECT import_training_opt_out_enabled FROM system_settings WHERE id = 1`).Scan(&enabled)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return enabled, nil
+}
+
+// SaveImportTrainingOptOutEnabled updates only this flag; unrelated settings saves cannot overwrite it.
+func (db *DB) SaveImportTrainingOptOutEnabled(ctx context.Context, enabled bool) error {
+	return db.withSQLiteWriteLock(ctx, func() error {
+		_, err := db.conn.ExecContext(ctx, `
+			INSERT INTO system_settings (id, import_training_opt_out_enabled) VALUES (1, $1)
+			ON CONFLICT (id) DO UPDATE SET import_training_opt_out_enabled = EXCLUDED.import_training_opt_out_enabled
+		`, enabled)
+		return err
+	})
 }
 
 // UpdateCodexSyncedCLIVersion 只更新后台同步得到的 Codex CLI 版本，避免用
