@@ -679,6 +679,12 @@ Codex 的流式 remote compact v2（`POST /v1/responses`，`stream:true`，`inpu
 
 ### 账号管理
 
+#### 单账号关闭 ChatGPT 训练数据共享
+
+入口：管理后台 → 账号 → 打开一个已启用、未锁定且活跃的原生 Codex OAuth 账号详情 → **ChatGPT 训练数据共享**。只有管理员明确确认后，才会对该账号发起一次退出训练的请求；打开页面、导入或刷新账号都不会触发。此动作不删除聊天记录，也不是网关的日志开关。这里的“单账号”指所选记录对应的上游 ChatGPT 账号；指向同一上游账号的本地记录不各自拥有一份训练偏好。
+
+`POST /api/admin/accounts/:id/training-opt-out` 使用管理端认证，JSON 请求体为 `{"confirmed":true}`。返回 `{"status":"confirmed"}` 表示上游明确报告该设置已关闭；`{"status":"submitted"}` 仅表示请求已提交，不能据此推断已关闭。遇到未确认或失败时，请到该账号 ChatGPT 的「设置 → 数据控制」核实。使用的是网页兼容接口，不是受保证的公开管理 API；没有批量操作、后台重试或持久化的实时状态徽章。
+
 #### HTML 动画降智检测
 
 管理后台侧边栏「降智检测」位于 `/admin/quality-test`，可切换「检测工作台」、「提示词预设」（`?view=presets`）和「检测记录」（`?view=history`）。默认题目为用 SVG 绘制鹈鹕骑自行车的 2D 动画，可以编辑提示词并选择账号、模型和思考强度；账号下拉按订阅类型显示颜色标识。

@@ -74,6 +74,7 @@ type Handler struct {
 	systemUpdate             *systemUpdater
 	systemUpdateOnce         sync.Once
 	refreshAccount           func(context.Context, int64) error
+	trainingOptOutSubmit     trainingOptOutSubmitFunc
 	probeUsage               func(context.Context, *auth.Account) error
 
 	promptRequestRecording bool
@@ -1210,6 +1211,9 @@ func (h *Handler) RegisterRoutes(r *gin.Engine) {
 		if c.FullPath() == "/api/admin"+accountImportFolderRoute && c.Writer.Status() == http.StatusNoContent {
 			return // Staging, preparing, and cancelling do not change accounts.
 		}
+		if c.FullPath() == "/api/admin"+trainingOptOutRoute {
+			return // No local account state changed.
+		}
 		if shouldInvalidateAccountSnapshotCaches(c.Request.Method, c.Request.URL.Path, c.Writer.Status()) {
 			h.invalidateAccountSnapshotCaches()
 		}
@@ -1316,6 +1320,7 @@ func (h *Handler) RegisterRoutes(r *gin.Engine) {
 	api.POST("/accounts/:id/reset-credits", h.ResetCredits)
 	api.GET("/accounts/:id/reset-credits", h.GetResetCredits)
 	api.GET("/accounts/:id/wham-daily-usage", h.GetAccountWhamDailyUsage)
+	api.POST(trainingOptOutRoute, h.TrainingOptOut)
 	api.POST("/accounts/:id/invite", h.SendInvite)
 	api.GET("/accounts/:id/invite/eligibility", h.GetInviteEligibility)
 	api.GET("/accounts/:id/invite/tracking", h.GetInviteTracking)

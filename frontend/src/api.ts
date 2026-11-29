@@ -1132,6 +1132,8 @@ export const api = {
     }),
   refreshAccount: (id: number) =>
     request<MessageResponse>(`/accounts/${id}/refresh`, { method: 'POST' }),
+  optOutAccountTraining: (id: number) =>
+    request<{ status: 'confirmed' | 'submitted' }>(`/accounts/${id}/training-opt-out`, { method: 'POST', body: JSON.stringify({ confirmed: true }) }),
   getScheduledConnectionTests: (id: number) =>
     request<import('./types').ScheduledConnectionTestResponse>(`/accounts/${id}/scheduled-tests`),
   updateScheduledConnectionTests: (id: number, data: import('./types').ScheduledConnectionTestConfig) =>

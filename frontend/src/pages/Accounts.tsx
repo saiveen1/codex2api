@@ -272,6 +272,7 @@ import { useTranslation } from "react-i18next";
 import AccountUsageModal from "../components/AccountUsageModal";
 import AccountHealthBar from "../components/AccountHealthBar";
 import AccountDetailSheet from "../components/AccountDetailSheet";
+import AccountTrainingOptOut from "../components/AccountTrainingOptOut";
 import RequestCountPills, {
   CountBreakdownTooltip,
 } from "../components/RequestCountPills";
@@ -9466,6 +9467,7 @@ export default function Accounts() {
             intelligenceBar={detailAccount ? intelligenceBars[String(detailAccount.id)] : undefined}
             intelligenceError={intelligenceBarsError}
             account={detailAccount}
+            providerSlot={detailAccount ? <AccountTrainingOptOut key={detailAccount.id} account={detailAccount} /> : null}
             groups={
               detailAccount
                 ? resolveAccountGroups(detailAccount.group_ids ?? [], allGroups)

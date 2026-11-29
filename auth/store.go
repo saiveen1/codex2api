@@ -807,6 +807,35 @@ func (a *Account) GetAccessToken() string {
 	return strings.TrimSpace(a.AccessToken)
 }
 
+// TrainingOptOutBearer snapshots the original OAuth identity, not a custom workspace override.
+func (a *Account) TrainingOptOutBearer(row *database.AccountRow) (token, workspace string) {
+	if a == nil || row == nil || row.Platform != "openai" || row.Type != "oauth" ||
+		row.Status != "active" || !row.Enabled || row.Locked {
+		return "", ""
+	}
+	upstream := strings.ToLower(strings.TrimSpace(row.GetCredential("upstream_type")))
+	mode := strings.ToLower(strings.TrimSpace(row.GetCredential("auth_mode")))
+	if (upstream != "" && upstream != "codex") || (mode != "" && mode != "oauth") ||
+		row.GetCredential("api_key") != "" || row.GetCredential("base_url") != "" {
+		return "", ""
+	}
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	now := time.Now()
+	if a.DBID != row.ID || a.CredentialGeneration != row.CredentialGeneration ||
+		strings.TrimSpace(a.ProxyURL) != strings.TrimSpace(row.ProxyURL) ||
+		!a.chatGPTWebEligibleLocked(now, false) || a.runtimeStatusLocked(now) != "active" {
+		return "", ""
+	}
+	token = strings.TrimSpace(a.AccessToken)
+	workspace = openaiidentity.NormalizeWorkspaceID(a.AccountID)
+	if token != strings.TrimSpace(row.GetCredential("access_token")) || workspace == "" ||
+		workspace != openaiidentity.NormalizeWorkspaceID(row.GetCredential("account_id")) {
+		return "", ""
+	}
+	return token, workspace
+}
+
 func (a *Account) GetCustomHeaders() map[string]string {
 	if a == nil {
 		return nil
@@ -5599,10 +5628,15 @@ func (s *Store) resolveProxyForAccountSnapshot(acc *Account) (string, bool) {
 	return s.resolveProxyForAccountRoute(acc, true)
 }
 
-// ResolveChatGPTWebProxy never treats Resin as an implicit exit: the web worker
-// receives the concrete proxy itself and does not traverse the Codex executor.
-func (s *Store) ResolveChatGPTWebProxy(acc *Account) (string, bool) {
+// ResolveUsableForwardProxyForAccount resolves the account route without
+// treating Resin as an implicit exit. Use this when the request is not going via Resin.
+func (s *Store) ResolveUsableForwardProxyForAccount(acc *Account) (string, bool) {
 	return s.resolveProxyForAccountRoute(acc, false)
+}
+
+// ResolveChatGPTWebProxy uses a concrete proxy for the web worker, not Resin.
+func (s *Store) ResolveChatGPTWebProxy(acc *Account) (string, bool) {
+	return s.ResolveUsableForwardProxyForAccount(acc)
 }
 
 func (s *Store) resolveProxyForAccountRoute(acc *Account, allowResin bool, plannedProxies ...string) (string, bool) {
