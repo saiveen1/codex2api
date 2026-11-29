@@ -82,8 +82,9 @@ func submitTrainingOptOut(ctx context.Context, transport http.RoundTripper, egre
 		return "", errTrainingOptOutUpstream
 	}
 	defer resp.Body.Close()
-	mediaType, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
-	if mediaType == "text/html" || resp.Header.Get("Cf-Mitigated") != "" {
+	contentType := resp.Header.Get("Content-Type")
+	mediaType, _, parseErr := mime.ParseMediaType(contentType)
+	if (contentType != "" && parseErr != nil) || mediaType == "text/html" || resp.Header.Get("Cf-Mitigated") != "" {
 		return "", errTrainingOptOutUpstream
 	}
 	switch resp.StatusCode {

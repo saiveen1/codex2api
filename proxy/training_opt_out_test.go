@@ -40,6 +40,7 @@ func TestTrainingOptOutTransport(t *testing.T) {
 		{"empty HTML", 202, "text/html", "", ""},
 		{"challenge header", 202, "", "", ""},
 		{"wrong media type", 200, "text/html", `{"training_allowed":false}`, ""},
+		{"malformed media type", 200, "application/json; broken", `{"training_allowed":false}`, ""},
 		{"generic JSON", 200, "application/json", `{}`, ""},
 		{"empty 200", 200, "", "", ""},
 		{"202 with error", 202, "application/json", `{"error":"denied"}`, ""},
