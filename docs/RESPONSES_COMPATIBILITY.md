@@ -2,9 +2,10 @@
 
 Codex2API 的 Responses 入口同时服务 Codex 客户端、OpenAI SDK 和不同上游。兼容程度取决于实际选中的账号、协议及上游能力；模型名称、模型目录和 HTTP 200 都不能证明全部官方功能可用。
 
-## 原生 Codex 断流的两条回归边界
+## SSE 与 WebSocket 断流回归边界
 
 - **Responses SSE**：客户端已收到正文、上游异常 EOF 且没有终态时，结束事件是 `response.failed`（`upstream_stream_break`），不是 `response.completed` 或 `[DONE]`。失败事件沿用该流已观察到的响应 ID、模型；没有观察到的标识不补造。回归入口：`proxy/TestNativeCodexResponsesSSEUnexpectedEOFAfterVisibleDelta`。
+- **OpenAI Responses relay SSE（`/v1/responses`）**：正文已交付且上游在终态前断流时，同样以 `response.failed`（`upstream_stream_break`）结束，不补发成功事件或重试。`response.id`、`response.model` 分别沿用本次尝试已下发的响应生命周期帧中的字段；没看到的字段省略，不从请求、错误或输出 item 补造。回归入口：`proxy/TestOpenAIResponsesRelaySSEUnexpectedEOFAfterVisibleDelta`。
 - **可复用的上游 WebSocket**：收到增量但连接在终态前异常关闭，不能交还这个坏连接供下一次请求复用；新连接正常完成后仍可以复用。回归入口：`proxy/wsrelay/TestNativeCodexReusableWebSocketDropsSocketWithoutTerminal`。这不是“所有请求一律新建连接”，也不改变重试条件。
 
 ## 请求字段与严格模式

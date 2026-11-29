@@ -10,9 +10,11 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/codex2api/config"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
 )
@@ -110,6 +112,120 @@ func TestNativeCodexResponsesSSEUnexpectedEOFAfterVisibleDelta(t *testing.T) {
 		if got := failed.Get(field.path).String(); got != field.want {
 			t.Errorf("response.failed response.%s = %q, want %q", field.path, got, field.want)
 		}
+	}
+}
+
+func TestOpenAIResponsesRelaySSEUnexpectedEOFAfterVisibleDelta(t *testing.T) {
+	previous := CurrentRuntimeSettings()
+	settings := previous
+	settings.CodexForceWebsocket = false
+	settings.ContinuousRetryPolicy.Enabled = false
+	settings.StreamFlushPolicy = StreamFlushPolicyImmediate
+	ApplyRuntimeSettings(settings)
+	t.Cleanup(func() { ApplyRuntimeSettings(previous) })
+
+	const id, model = "resp_relay_truncated", "gpt-upstream-version"
+	for _, tc := range []struct {
+		name, prefix, id, model string
+	}{
+		{"both", `data: {"type":"response.created","response":{"id":"` + id + `"}}` + "\n\n" +
+			`data: {"type":"response.in_progress","response":{"id":"` + id + `","model":"` + model + `"}}` + "\n\n", id, model},
+		{"id_only", `data: {"type":"response.created","response":{"id":"` + id + `","model":12}}` + "\n\n", id, ""},
+		{"model_only", `data: {"type":"response.created","response":{"id":"  ","model":"` + model + `"}}` + "\n\n", "", model},
+		{"neither", `event: error` + "\n" +
+			`data: {"type":"error","error":{"code":"invalid_request_error","id":"err_not_response","model":"error_model"},"response":{"id":"err_fake","model":"fake_model"}}` + "\n\n" +
+			`data: {"type":"response.output_item.added","id":"item_top","item":{"id":"item_nested"},"response":{"id":"item_fake","model":"item_model"}}` + "\n\n", "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			deltaSeen := make(chan struct{})
+			var calls atomic.Int32
+			upstreamFrames := tc.prefix + `data: {"type":"response.output_text.delta","item_id":"item_delta","delta":"visible"}` + "\n\n"
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				if r.Method != http.MethodPost || r.URL.Path != "/v1/responses" || r.Header.Get("Authorization") != "Bearer sk-direct" {
+					t.Errorf("request did not use the OpenAI Responses relay fixture: %s %s", r.Method, r.URL.Path)
+				}
+				w.Header().Set("Content-Type", "text/event-stream")
+				w.Header().Set("Content-Length", strconv.Itoa(len(upstreamFrames)+1))
+				w.Header().Set("Connection", "close")
+				if _, err := io.WriteString(w, upstreamFrames); err != nil {
+					t.Errorf("write upstream frames: %v", err)
+					return
+				}
+				w.(http.Flusher).Flush()
+				// A short HTTP body creates an unexpected EOF only after the client saw output.
+				select {
+				case <-deltaSeen:
+				case <-ctx.Done():
+				}
+			}))
+			t.Cleanup(upstream.Close)
+			store := newOpenAIResponsesRelayStore(upstream.URL)
+			store.SetMaxRetries(1)
+			t.Cleanup(store.Stop)
+			handler := NewHandler(store, nil, &config.Config{AllowAnonymousV1: true}, nil)
+			router := gin.New()
+			router.POST("/v1/responses", handler.Responses)
+			gateway := httptest.NewServer(router)
+			t.Cleanup(gateway.Close)
+
+			req, err := http.NewRequestWithContext(ctx, http.MethodPost, gateway.URL+"/v1/responses",
+				strings.NewReader(`{"model":"gpt-4.1-direct","stream":true,"input":"hello"}`))
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set("Content-Type", "application/json")
+			resp, err := gateway.Client().Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			if resp.StatusCode != http.StatusOK || !strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream") {
+				t.Fatalf("status/content type = %d/%q, want a committed SSE response", resp.StatusCode, resp.Header.Get("Content-Type"))
+			}
+
+			var wire bytes.Buffer
+			var types []string
+			var failed gjson.Result
+			sawDelta := false
+			if err := ReadSSEStream(io.TeeReader(resp.Body, &wire), func(data []byte) bool {
+				if !gjson.ValidBytes(data) {
+					t.Errorf("invalid JSON SSE data: %q", data)
+				}
+				event := gjson.ParseBytes(data)
+				kind := event.Get("type").String()
+				types = append(types, kind)
+				if kind == "response.output_text.delta" && event.Get("delta").String() == "visible" && !sawDelta {
+					sawDelta = true
+					close(deltaSeen)
+				}
+				if kind == "response.failed" {
+					failed = event.Get("response")
+				}
+				return true
+			}); err != nil {
+				t.Fatalf("client read SSE: %v; stream=%q", err, wire.String())
+			}
+			if _, err := io.Copy(&wire, resp.Body); err != nil {
+				t.Fatalf("read downstream EOF: %v", err)
+			}
+			if !sawDelta || len(types) < 2 || !slices.Equal(types[len(types)-2:], []string{"response.output_text.delta", "response.failed"}) ||
+				slices.Contains(types[:len(types)-1], "response.failed") || slices.Contains(types, "response.completed") || strings.Contains(wire.String(), "data: [DONE]") {
+				t.Fatalf("want visible text followed by exactly one failure and no success terminal; stream=%q", wire.String())
+			}
+			if got := calls.Load(); got != 1 {
+				t.Errorf("upstream calls = %d, want 1 after client-visible output", got)
+			}
+			for _, field := range []struct{ path, want string }{
+				{"status", "failed"}, {"error.code", ErrorCodeUpstreamStreamBreak}, {"id", tc.id}, {"model", tc.model},
+			} {
+				if got := failed.Get(field.path); got.Exists() != (field.want != "") || got.String() != field.want {
+					t.Errorf("response.failed response.%s = %q (present=%t), want %q (present=%t)", field.path, got.String(), got.Exists(), field.want, field.want != "")
+				}
+			}
+		})
 	}
 }
 

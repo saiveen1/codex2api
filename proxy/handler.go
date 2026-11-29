@@ -5123,6 +5123,8 @@ func (h *Handler) Responses(c *gin.Context) {
 				streamWriter.diag = streamDiag
 				clientGone := false
 				var pendingFirstTokenEvents bytes.Buffer
+				var streamBreakIdentity responsesStreamBreakIdentity
+				var queuedSSEBytes, idAt, modelAt int64
 				emptyIncomplete := &emptyIncompleteTracker{}
 				readErr = readSSEStreamWithContinuousRetryKeepalive(readCtx, resp.Body, func(sseEvent string, data []byte) bool {
 					// [OutputGuard 前置检查] 必须早于 provenance/usage 记录、事件重写、
@@ -5225,7 +5227,22 @@ func (h *Handler) Responses(c *gin.Context) {
 						// 首包前静默换号分支。必须写出时改写降载码为客户端可重试码。
 						shouldDefer := shouldDeferPreContentSSEEvent(eventType, contentTokenSeen, gotTerminal, preflightPassthrough) ||
 							(!contentTokenSeen && !visibleBody && !gotTerminal && isRetryableUpstreamErrorFrame(eventType, data, continuousRetryPolicy))
-						wrote, err := writeDeferredSSEData(streamWriter, &pendingFirstTokenEvents, sanitizeCapacityShedEventForClient(eventType, data), shouldDefer)
+						data = sanitizeCapacityShedEventForClient(eventType, data)
+						// Identity is usable only once its complete frame has been written,
+						// not while deferred, coalesced, or retained by the output filter.
+						queuedSSEBytes += int64(len(sseDataPrefix) + len(data) + len(sseDataSuffix))
+						if (idAt == 0 || modelAt == 0) && (isPreContentLifecycleEvent(eventType) || eventType == "response.queued") && gjson.ValidBytes(data) {
+							if object := parsed.Get("response.object"); !object.Exists() || object.String() == "response" {
+								streamBreakIdentity.observe(parsed)
+								if idAt == 0 && streamBreakIdentity.id != "" {
+									idAt = queuedSSEBytes
+								}
+								if modelAt == 0 && streamBreakIdentity.model != "" {
+									modelAt = queuedSSEBytes
+								}
+							}
+						}
+						wrote, err := writeDeferredSSEData(streamWriter, &pendingFirstTokenEvents, data, shouldDefer)
 						if err != nil {
 							writeErr = err
 							clientGone = true
@@ -5243,7 +5260,14 @@ func (h *Handler) Responses(c *gin.Context) {
 				// 已写正文后的上游断流：合成 response.failed 终态（code=
 				// upstream_stream_break），避免下游收到静默 EOF 的"假 200"(issue #473)。
 				if shouldWriteStreamBreakEvent(gotTerminal, wroteAnyBody, c.Request.Context().Err(), writeErr) {
-					if err := writeResponsesStreamBreakEvent(streamWriter); err != nil {
+					delivered := streamWriter.deliveredBytes()
+					if idAt > delivered {
+						streamBreakIdentity.id = ""
+					}
+					if modelAt > delivered {
+						streamBreakIdentity.model = ""
+					}
+					if err := writeResponsesStreamBreakEventWithIdentity(streamWriter, streamBreakIdentity); err != nil {
 						log.Printf("写入合成 response.failed 断流事件失败 (OpenAI Responses relay): %v", err)
 					}
 				}
