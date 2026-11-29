@@ -127,14 +127,17 @@ func TestOpenAIResponsesRelaySSEUnexpectedEOFAfterVisibleDelta(t *testing.T) {
 	const id, model = "resp_relay_truncated", "gpt-upstream-version"
 	for _, tc := range []struct {
 		name, prefix, id, model string
+		malformedFrames         int
 	}{
 		{"both", `data: {"type":"response.created","response":{"id":"` + id + `"}}` + "\n\n" +
-			`data: {"type":"response.in_progress","response":{"id":"` + id + `","model":"` + model + `"}}` + "\n\n", id, model},
-		{"id_only", `data: {"type":"response.created","response":{"id":"` + id + `","model":12}}` + "\n\n", id, ""},
-		{"model_only", `data: {"type":"response.created","response":{"id":"  ","model":"` + model + `"}}` + "\n\n", "", model},
+			`data: {"type":"response.in_progress","response":{"id":"` + id + `","model":"` + model + `"}}` + "\n\n", id, model, 0},
+		{"id_only", `data: {"type":"response.created","response":{"id":"` + id + `","model":12}}` + "\n\n", id, "", 0},
+		{"model_only", `data: {"type":"response.created","response":{"id":"  ","model":"` + model + `"}}` + "\n\n", "", model, 0},
 		{"neither", `event: error` + "\n" +
 			`data: {"type":"error","error":{"code":"invalid_request_error","id":"err_not_response","model":"error_model"},"response":{"id":"err_fake","model":"fake_model"}}` + "\n\n" +
-			`data: {"type":"response.output_item.added","id":"item_top","item":{"id":"item_nested"},"response":{"id":"item_fake","model":"item_model"}}` + "\n\n", "", ""},
+			`data: {"type":"response.output_item.added","id":"item_top","item":{"id":"item_nested"},"response":{"id":"item_fake","model":"item_model"}}` + "\n\n", "", "", 0},
+		{"multiline_unframed", `data: {"type":"response.created",` + "\n" +
+			`data: "response":{"id":"` + id + `","model":"` + model + `"}}` + "\n\n", "", "", 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
@@ -189,10 +192,12 @@ func TestOpenAIResponsesRelaySSEUnexpectedEOFAfterVisibleDelta(t *testing.T) {
 			var wire bytes.Buffer
 			var types []string
 			var failed gjson.Result
+			malformedFrames := 0
 			sawDelta := false
 			if err := ReadSSEStream(io.TeeReader(resp.Body, &wire), func(data []byte) bool {
 				if !gjson.ValidBytes(data) {
-					t.Errorf("invalid JSON SSE data: %q", data)
+					malformedFrames++
+					return true
 				}
 				event := gjson.ParseBytes(data)
 				kind := event.Get("type").String()
@@ -210,6 +215,9 @@ func TestOpenAIResponsesRelaySSEUnexpectedEOFAfterVisibleDelta(t *testing.T) {
 			}
 			if _, err := io.Copy(&wire, resp.Body); err != nil {
 				t.Fatalf("read downstream EOF: %v", err)
+			}
+			if malformedFrames != tc.malformedFrames {
+				t.Fatalf("malformed JSON SSE data frames = %d, want %d; stream=%q", malformedFrames, tc.malformedFrames, wire.String())
 			}
 			if !sawDelta || len(types) < 2 || !slices.Equal(types[len(types)-2:], []string{"response.output_text.delta", "response.failed"}) ||
 				slices.Contains(types[:len(types)-1], "response.failed") || slices.Contains(types, "response.completed") || strings.Contains(wire.String(), "data: [DONE]") {

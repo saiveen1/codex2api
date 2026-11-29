@@ -5231,7 +5231,10 @@ func (h *Handler) Responses(c *gin.Context) {
 						// Identity is usable only once its complete frame has been written,
 						// not while deferred, coalesced, or retained by the output filter.
 						queuedSSEBytes += int64(len(sseDataPrefix) + len(data) + len(sseDataSuffix))
-						if (idAt == 0 || modelAt == 0) && (isPreContentLifecycleEvent(eventType) || eventType == "response.queued") && gjson.ValidBytes(data) {
+						// Relay writes one data: prefix; a multiline JSON snapshot may not
+						// survive as a complete JSON event on the client side.
+						if (idAt == 0 || modelAt == 0) && (isPreContentLifecycleEvent(eventType) || eventType == "response.queued") &&
+							bytes.IndexAny(bytes.TrimRight(data, " \t\r\n"), "\r\n") < 0 && gjson.ValidBytes(data) {
 							if object := parsed.Get("response.object"); !object.Exists() || object.String() == "response" {
 								streamBreakIdentity.observe(parsed)
 								if idAt == 0 && streamBreakIdentity.id != "" {
