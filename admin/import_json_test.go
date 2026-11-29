@@ -1131,7 +1131,9 @@ func TestImportedATAndRTWarmupsReserveCapacityAtHighProbeSetting(t *testing.T) {
 		}
 		accounts = append(accounts, account)
 	}
-	handler.commitImportedRuntimeAccounts(accounts, "test_import", false)
+	if err := handler.commitImportedRuntimeAccounts(context.Background(), accounts, nil, nil, "test_import", false); err != nil {
+		t.Fatal(err)
+	}
 
 	// 4 个 AT 各探测一次；4 个 RT 各刷新并探测一次。
 	const wantFinished = 12

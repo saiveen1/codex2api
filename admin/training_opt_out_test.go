@@ -2,8 +2,10 @@ package admin
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -12,6 +14,7 @@ import (
 	"time"
 
 	"github.com/codex2api/auth"
+	"github.com/codex2api/database"
 	"github.com/codex2api/proxy"
 	"github.com/gin-gonic/gin"
 )
@@ -175,4 +178,238 @@ func trainingOptOutAdminFixture(t *testing.T, overrides map[string]any) (*Handle
 		return rec
 	}
 	return h, id, serve
+}
+
+func newImportTrainingOptOutFixture(t *testing.T) *Handler {
+	t.Helper()
+	gin.SetMode(gin.TestMode)
+	h, _ := newTestAdminHandlerFixture(t)
+	h.adminSecretEnv = "privacy-import-fixture"
+	h.store.SetUsageProbeConcurrency(1)
+	h.store.SetImportUsageProbeEnabled(false)
+	h.probeUsage = func(context.Context, *auth.Account) error {
+		t.Error("the privacy setting must not enable quota probes")
+		return nil
+	}
+	no := false
+	if err := h.db.SaveInviteGuideConfig(t.Context(), database.InviteGuideConfig{Enabled: &no}); err != nil {
+		t.Fatal(err)
+	}
+	return h
+}
+
+func TestImportTrainingOptOutMixedFilesAndDuplicates(t *testing.T) {
+	h := newImportTrainingOptOutFixture(t)
+	ctx := t.Context()
+	group, err := h.db.CreateAccountGroup(ctx, "privacy-fixture", "", "", 0, 0, sql.NullInt64{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	old, err := h.db.InsertAccountWithCredentials(ctx, "older", map[string]any{
+		"access_token": "old-at", "workspace_id": "older-workspace", "account_id": "older-workspace", "email": "older@example.invalid",
+	}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.store.LoadAccountByID(ctx, old); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.db.SaveImportTrainingOptOutEnabled(ctx, true); err != nil {
+		t.Fatal(err)
+	}
+	const egress = "http://import-proxy.example:8080"
+	calls := make(chan int64, 10)
+	h.trainingOptOutSubmit = func(ctx context.Context, store *auth.Store, account *auth.Account, token, workspace string) (string, error) {
+		calls <- account.ID()
+		if token != "new-at" || workspace != "native-workspace" || account.ID() == old {
+			t.Error("privacy request was not bound to the newly created native workspace")
+		}
+		if route, usable := store.ResolveUsableForwardProxyForAccount(account); !usable || route != egress {
+			t.Error("incorrect or unavailable imported proxy")
+		}
+		if groups, err := h.db.GetAccountGroupIDs(ctx, account.ID()); err != nil || len(groups) != 1 || groups[0] != group {
+			t.Errorf("submission ran before group binding: %v, %v", groups, err)
+		}
+		return "confirmed", nil
+	}
+	router := testFolderImportRouter(h)
+	importFiles := func(files ...string) importEvent {
+		return testFolderImportResult(t, testFolderImportRequest(t, router, h.adminSecretEnv, "", "", 0, files, map[string]string{
+			"format": "json", "group_ids": fmt.Sprint(group), "proxy_url": egress,
+		}))
+	}
+	const native = `{"access_token":"new-at","workspace_id":"native-workspace","account_id":"native-workspace","email":"new@example.invalid","custom_headers":{"ChatGPT-Account-ID":"route-override"}}`
+	const duplicate = `{"access_token":"old-at","workspace_id":"older-workspace","account_id":"older-workspace","email":"older@example.invalid"}`
+	const external = `{"type":"oauth","platform":"anthropic","access_token":"other-at","workspace_id":"other-workspace","account_id":"other-workspace","email":"other@example.invalid"}`
+	const personalToken = `{"access_token":"at-personal-fixture","workspace_id":"pat-workspace","account_id":"pat-workspace","email":"pat@example.invalid","plan_type":"plus"}`
+	result := importFiles(native, duplicate, external, native, personalToken)
+	// Identical rows within the upload collapse before the existing-account duplicate counter.
+	if result.Success != 3 || result.Duplicate != 1 || result.Updated != 0 || result.Failed != 0 {
+		t.Fatalf("unexpected mixed import counts: %+v", result)
+	}
+	drainImportProbeQueue(t, h)
+	if len(calls) != 1 {
+		t.Fatalf("want a single automatic opt-out, got %d", len(calls))
+	}
+	id := <-calls
+	row, err := h.db.GetAccountByID(ctx, id)
+	if err != nil || !row.Enabled || row.Status != "active" {
+		t.Fatalf("opt-out changed the imported account's scheduling status: %v", err)
+	}
+	rotated := strings.Replace(duplicate, "old-at", "rotated-at", 1)
+	if result := importFiles(rotated); result.Updated != 1 || result.Success != 0 {
+		t.Fatalf("expected an update, not an insertion: %+v", result)
+	}
+	drainImportProbeQueue(t, h)
+	if len(calls) != 0 {
+		t.Fatal("an existing account update triggered automatic opt-out")
+	}
+}
+
+func TestImportTrainingOptOutDisabledWhileQueued(t *testing.T) {
+	h := newImportTrainingOptOutFixture(t)
+	ctx := t.Context()
+	calls := make(chan int64, 4)
+	h.trainingOptOutSubmit = func(_ context.Context, _ *auth.Store, account *auth.Account, _, _ string) (string, error) {
+		calls <- account.ID()
+		return "submitted", nil
+	}
+	importAccount := func(suffix string) {
+		payload := map[string]any{"access_token": "fixture-oauth-" + suffix, "account_id": "workspace-" + suffix, "workspace_id": "workspace-" + suffix, "email": suffix + "@example.invalid"}
+		if result := testFolderImportResult(t, runWorkspaceFileImport(t, h, ctx, "json", payload)); result.Success != 1 {
+			t.Fatalf("expected one new account: %+v", result)
+		}
+	}
+	importAccount("switch-default-off")
+	drainImportProbeQueue(t, h)
+	if err := h.db.SaveImportTrainingOptOutEnabled(ctx, true); err != nil {
+		t.Fatal(err)
+	}
+	started, release := make(chan struct{}), make(chan struct{})
+	defer func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	}()
+	h.runImportProbeTask(func(context.Context) { close(started); <-release })
+	waitImportProbeSignal(t, started)
+	importAccount("switch-queued")
+	h.importProbeQueueMu.Lock()
+	queued := len(h.importProbeQueue)
+	h.importProbeQueueMu.Unlock()
+	if queued != 1 {
+		t.Fatalf("wanted one queued privacy task, got %d", queued)
+	}
+	if err := h.db.SaveImportTrainingOptOutEnabled(ctx, false); err != nil {
+		t.Fatal(err)
+	}
+	close(release)
+	drainImportProbeQueue(t, h)
+	if len(calls) != 0 {
+		t.Fatal("default-off or disabled queued work submitted a privacy change")
+	}
+	if err := h.db.SaveImportTrainingOptOutEnabled(ctx, true); err != nil {
+		t.Fatal(err)
+	}
+	importAccount("switch-new-on")
+	drainImportProbeQueue(t, h)
+	if len(calls) != 1 {
+		t.Fatalf("enabling must submit for the new account only, got %d calls", len(calls))
+	}
+}
+
+func TestImportTrainingOptOutAfterManualRTRefresh(t *testing.T) {
+	h := newImportTrainingOptOutFixture(t)
+	ctx := t.Context()
+	group, err := h.db.CreateAccountGroup(ctx, "refresh-privacy-fixture", "", "", 0, 0, sql.NullInt64{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.db.SaveImportTrainingOptOutEnabled(ctx, true); err != nil {
+		t.Fatal(err)
+	}
+	const egress = "http://rt-proxy.example:8080"
+	var refreshed []int64 // The fixture uses one worker; the queue fence synchronizes reads.
+	h.refreshAccount = func(ctx context.Context, id int64) error {
+		refreshed = append(refreshed, id)
+		account := h.store.FindByID(id)
+		if route, usable := h.store.ResolveUsableForwardProxyForAccount(account); !usable || route != egress {
+			t.Error("RT refreshed with the wrong account proxy")
+		}
+		if groups, err := h.db.GetAccountGroupIDs(ctx, id); err != nil || len(groups) != 1 || groups[0] != group {
+			t.Errorf("RT refreshed before group binding: %v, %v", groups, err)
+		}
+		row, err := h.db.GetAccountByID(ctx, id)
+		if err != nil || row.GetCredential("refresh_token") == "rt-no-at" {
+			return err // No AT is a real skipped result, not a second refresh or fake confirmation.
+		}
+		if err := h.db.UpdateCredentials(ctx, id, map[string]any{"access_token": "refreshed-at", "account_id": "refreshed-workspace", "workspace_id": "refreshed-workspace"}); err != nil {
+			return err
+		}
+		row, err = h.db.GetAccountByID(ctx, id)
+		if err != nil {
+			return err
+		}
+		account.Mu().Lock()
+		account.AccessToken = "refreshed-at"
+		account.AccountID = "refreshed-workspace"
+		account.CredentialGeneration = row.CredentialGeneration
+		account.Mu().Unlock()
+		return nil
+	}
+	calls := make(chan int64, 4)
+	h.trainingOptOutSubmit = func(_ context.Context, _ *auth.Store, account *auth.Account, token, workspace string) (string, error) {
+		calls <- account.ID()
+		if token != "refreshed-at" || workspace != "refreshed-workspace" {
+			t.Error("privacy request did not use the identity returned by the import refresh")
+		}
+		return "submitted", nil
+	}
+	router := testFolderImportRouter(h)
+	postRT := func(body string) importEvent {
+		req := httptest.NewRequest(http.MethodPost, "/api/admin/accounts?stream=true", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Admin-Key", h.adminSecretEnv)
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, req)
+		return testFolderImportResult(t, w)
+	}
+	result := postRT(fmt.Sprintf(`{"refresh_token":"rt-can-refresh\nrt-no-at","proxy_url":%q,"group_ids":[%d]}`, egress, group))
+	if result.Success != 2 || len(result.CreatedIDs) != 2 {
+		t.Fatalf("expected two new accounts: %+v", result)
+	}
+	if result := postRT(`{"refresh_token":"rt-skip","skip_refresh":true}`); result.Success != 1 {
+		t.Fatalf("expected a saved account with refresh skipped: %+v", result)
+	}
+	drainImportProbeQueue(t, h)
+	if len(refreshed) != 2 || len(calls) != 1 || <-calls != result.CreatedIDs[0] {
+		t.Fatalf("expected two ordinary import refreshes and one opt-out; refreshes %v", refreshed)
+	}
+}
+
+func TestImportTrainingOptOutGatewayDelivery(t *testing.T) {
+	h := newImportTrainingOptOutFixture(t)
+	if err := h.db.SaveImportTrainingOptOutEnabled(t.Context(), true); err != nil {
+		t.Fatal(err)
+	}
+	calls := make(chan int64, 2)
+	h.trainingOptOutSubmit = func(_ context.Context, _ *auth.Store, a *auth.Account, _, _ string) (string, error) {
+		calls <- a.ID()
+		return "submitted", nil
+	}
+	raw := json.RawMessage(`{"platform":"openai","type":"oauth","workspace_name":"Fixture","credentials":{"email":"gateway@example.invalid","access_token":"gateway-fixture-at","refresh_token":"gateway-fixture-rt","chatgpt_user_id":"user-fixture","chatgpt_account_id":"workspace-fixture"}}`)
+	target := oauthGatewayTarget{h}
+	created, err := target.Import(t.Context(), raw, nil, "", false)
+	if err != nil || created.Success != 1 || len(created.CreatedIDs) != 1 {
+		t.Fatalf("gateway import: %+v %v", created, err)
+	}
+	if replay, err := target.Import(t.Context(), raw, nil, "", false); err == nil || replay.Failed != 1 {
+		t.Fatalf("unexpected gateway replay: %+v %v", replay, err)
+	}
+	drainImportProbeQueue(t, h)
+	if len(calls) != 1 || <-calls != created.CreatedIDs[0] {
+		t.Fatal("gateway privacy submission did not match the only new account")
+	}
 }

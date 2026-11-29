@@ -229,7 +229,13 @@ func (t oauthGatewayTarget) Import(ctx context.Context, raw json.RawMessage, gro
 		if err := t.h.store.LoadAccountByID(ctx, id); err != nil {
 			return accepted, service.LocalImportError("runtime_load_pending")
 		}
-		t.h.triggerImportedAccountUsageProbe(id, "oauth_gateway")
+		account := t.h.store.FindByID(id)
+		if account != nil && account.GetAccessToken() != "" &&
+			nativeCodexTrainingOptOutSource(result.Platform, result.Type, c.UpstreamType, c.AuthMode) && t.h.importTrainingOptOutEnabled(ctx) {
+			t.h.scheduleNewImportedAccountWarmup(account, "oauth_gateway", true)
+		} else {
+			t.h.triggerImportedAccountUsageProbe(id, "oauth_gateway")
+		}
 	}
 	return accepted, nil
 }

@@ -754,27 +754,36 @@ func (h *Handler) scheduleImportedAccountWarmup(acc *auth.Account, id int64, sou
 }
 
 // commitImportedRuntimeAccounts 一次写入内存池，再按需排队预热。逐条 AddAccount
-// 会反复抢号池写锁；预热必须在入池之后，refreshAccountByID 靠 DBID 回查运行时账号。
-func (h *Handler) commitImportedRuntimeAccounts(accounts []*auth.Account, source string, skipRefresh bool) {
-	if h == nil || h.store == nil || len(accounts) == 0 {
-		return
+// 会反复抢号池写锁。新账号先入池，再绑定分组，最后才安排预热和隐私设置。
+func (h *Handler) commitImportedRuntimeAccounts(ctx context.Context, accounts []*auth.Account, ids, groupIDs []int64, source string, skipRefresh bool) error {
+	if h.store != nil {
+		h.store.AddAccounts(accounts)
 	}
-	h.store.AddAccounts(accounts)
-	if skipRefresh {
-		for _, account := range accounts {
-			if account != nil && account.GetAccessToken() != "" {
-				id := account.ID()
-				h.runImportProbeTask(func(ctx context.Context) { h.refreshImportedDaybreak(ctx, id) })
-			}
-		}
-		return
+	groupErr := h.bindImportedAccountGroups(ctx, ids, groupIDs)
+	if h.store == nil || len(accounts) == 0 {
+		return groupErr
 	}
-	for _, acc := range accounts {
-		if acc == nil {
+	trainingOptOut := groupErr == nil && h.importTrainingOptOutEnabled(ctx)
+	for _, account := range accounts {
+		if account == nil {
 			continue
 		}
-		h.scheduleImportedAccountWarmup(acc, acc.DBID, source)
+		if !skipRefresh {
+			h.scheduleNewImportedAccountWarmup(account, source, trainingOptOut)
+			continue
+		}
+		if account.GetAccessToken() != "" {
+			h.runImportProbeTask(func(ctx context.Context) {
+				h.refreshImportedDaybreak(ctx, account.ID())
+				if trainingOptOut {
+					h.runImportedAccountTrainingOptOut(ctx, account)
+				}
+			})
+		} else if trainingOptOut {
+			logImportTrainingOptOut(account.ID(), "skipped") // The caller explicitly skipped refresh.
+		}
 	}
+	return groupErr
 }
 
 func (h *Handler) applyImportedAccountUsageState(account *auth.Account, source string) {
@@ -796,10 +805,10 @@ const importRefreshTransientRetryLimit = 3
 var importRefreshTransientRetryDelay = 2 * time.Minute
 
 func (h *Handler) refreshImportedAccountAndProbe(ctx context.Context, accountID int64, source string) {
-	h.refreshImportedAccountWithRetry(ctx, accountID, source, 0)
+	h.refreshImportedAccountWithRetry(ctx, accountID, source, 0, nil)
 }
 
-func (h *Handler) refreshImportedAccountWithRetry(ctx context.Context, accountID int64, source string, attempt int) {
+func (h *Handler) refreshImportedAccountWithRetry(ctx context.Context, accountID int64, source string, attempt int, trainingOptOut *auth.Account) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -810,25 +819,34 @@ func (h *Handler) refreshImportedAccountWithRetry(ctx context.Context, accountID
 	cancel()
 	if err != nil {
 		log.Printf("导入账号 %d 刷新失败(第 %d 次): %v", accountID, attempt+1, err)
-		if h.scheduleImportedRefreshRetry(accountID, source, attempt, err) {
+		if h.scheduleImportedRefreshRetry(accountID, source, attempt, err, trainingOptOut) {
 			return
 		}
 		h.markImportedRefreshFailure(accountID, err)
+		if trainingOptOut != nil {
+			logImportTrainingOptOut(accountID, "skipped")
+		}
 		return
 	}
 	log.Printf("导入账号 %d 刷新成功", accountID)
 	// 裸 RT 导入时身份要等首次刷新后才可知：此刻回查身份重复，
 	// 若与已有账号同一身份则合并凭证并移除本账号（保留旧账号的用量统计）。
 	if h.mergeRefreshedDuplicateIntoExistingContext(ctx, accountID, source) {
+		if trainingOptOut != nil {
+			logImportTrainingOptOut(accountID, "skipped")
+		}
 		return
 	}
 	h.probeImportedAccountUsage(ctx, accountID, source)
+	if trainingOptOut != nil {
+		h.runImportedAccountTrainingOptOut(ctx, trainingOptOut)
+	}
 }
 
 // scheduleImportedRefreshRetry 对瞬时刷新失败安排一次延迟重试:到点后重新走
 // 导入并发闸,不在闸内睡眠占槽。重试窗口内账号保持「刷新中」——这是真实状态
 // 且有界(最多 limit+1 次尝试)。永久失败或重试耗尽返回 false,交给调用方落状态。
-func (h *Handler) scheduleImportedRefreshRetry(accountID int64, source string, attempt int, err error) bool {
+func (h *Handler) scheduleImportedRefreshRetry(accountID int64, source string, attempt int, err error, trainingOptOut *auth.Account) bool {
 	if h == nil || h.store == nil || err == nil {
 		return false
 	}
@@ -841,7 +859,7 @@ func (h *Handler) scheduleImportedRefreshRetry(accountID int64, source string, a
 	}
 	time.AfterFunc(importRefreshTransientRetryDelay, func() {
 		h.runImportProbeTask(func(ctx context.Context) {
-			h.refreshImportedAccountWithRetry(ctx, accountID, source, attempt+1)
+			h.refreshImportedAccountWithRetry(ctx, accountID, source, attempt+1, trainingOptOut)
 		})
 	})
 	return true
@@ -3996,7 +4014,6 @@ func (h *Handler) AddAccount(c *gin.Context) {
 		pending = append(pending, h.newCodexAccountFromSeed(id, req.ProxyURL, seed))
 	}
 	h.db.BatchInsertAccountEventsAsync(createdIDs.snapshot(), "added", "manual")
-	h.commitImportedRuntimeAccounts(pending, "manual_add", req.SkipRefresh)
 
 	// 记录安全审计日志
 	security.SecurityAuditLog("ACCOUNTS_ADDED", fmt.Sprintf("success=%d updated=%d duplicate=%d failed=%d ip=%s", successCount, revivedCount, duplicateCount, failCount, c.ClientIP()))
@@ -4012,7 +4029,7 @@ func (h *Handler) AddAccount(c *gin.Context) {
 		msg += fmt.Sprintf("，%d 个失败", failCount)
 	}
 	boundGroups := len(groupIDs) > 0
-	if err := h.bindImportedAccountGroups(ctx, createdIDs.snapshot(), groupIDs); err != nil {
+	if err := h.commitImportedRuntimeAccounts(ctx, pending, createdIDs.snapshot(), groupIDs, "manual_add", req.SkipRefresh); err != nil {
 		// 账号已入库，只是分组没绑上——必须说出来，否则用户以为绑好了。
 		boundGroups = false
 		msg += "，但分组绑定失败: " + err.Error()
@@ -4098,11 +4115,10 @@ func (h *Handler) streamAddAccounts(c *gin.Context, req addAccountReq, seeds []t
 		progress(i + 1)
 	}
 	h.db.BatchInsertAccountEventsAsync(createdIDs.snapshot(), "added", "manual")
-	h.commitImportedRuntimeAccounts(pending, "manual_add", req.SkipRefresh)
 
 	security.SecurityAuditLog("ACCOUNTS_ADDED", fmt.Sprintf("success=%d updated=%d duplicate=%d failed=%d ip=%s", successCount, revivedCount, duplicateCount, failCount, c.ClientIP()))
 	// 绑定必须在 complete 事件之前完成：前端收到 complete 就会刷新列表。
-	if err := h.bindImportedAccountGroups(ctx, createdIDs.snapshot(), groupIDs); err != nil {
+	if err := h.commitImportedRuntimeAccounts(ctx, pending, createdIDs.snapshot(), groupIDs, "manual_add", req.SkipRefresh); err != nil {
 		sendImportEvent(c, importEvent{
 			Type: "progress", Current: total, Total: total,
 			Success: successCount, Updated: revivedCount, Duplicate: duplicateCount, Failed: failCount,
@@ -4313,7 +4329,6 @@ func (h *Handler) AddATAccount(c *gin.Context) {
 		log.Printf("AT 账号 %d 已加入号池 (id=%d, email=%s)", i+1, id, newAcc.Email)
 	}
 	h.db.BatchInsertAccountEventsAsync(createdIDs.snapshot(), "added", "manual_at")
-	h.commitImportedRuntimeAccounts(pending, "manual_at", false)
 
 	security.SecurityAuditLog("AT_ACCOUNTS_ADDED", fmt.Sprintf("success=%d updated=%d duplicate=%d failed=%d ip=%s", successCount, updatedCount, duplicateCount, failCount, c.ClientIP()))
 
@@ -4328,7 +4343,7 @@ func (h *Handler) AddATAccount(c *gin.Context) {
 		msg += fmt.Sprintf("，%d 个失败", failCount)
 	}
 	boundGroups := len(groupIDs) > 0
-	if err := h.bindImportedAccountGroups(ctx, createdIDs.snapshot(), groupIDs); err != nil {
+	if err := h.commitImportedRuntimeAccounts(ctx, pending, createdIDs.snapshot(), groupIDs, "manual_at", false); err != nil {
 		boundGroups = false
 		msg += "，但分组绑定失败: " + err.Error()
 	}
@@ -4456,11 +4471,10 @@ func (h *Handler) streamAddATAccounts(c *gin.Context, req addATAccountReq, token
 		progress(i + 1)
 	}
 	h.db.BatchInsertAccountEventsAsync(createdIDs.snapshot(), "added", "manual_at")
-	h.commitImportedRuntimeAccounts(pending, "manual_at", false)
 
 	security.SecurityAuditLog("AT_ACCOUNTS_ADDED", fmt.Sprintf("success=%d updated=%d duplicate=%d failed=%d ip=%s", successCount, updatedCount, duplicateCount, failCount, c.ClientIP()))
 	// 绑定必须在 complete 事件之前完成：前端收到 complete 就会刷新列表。
-	if err := h.bindImportedAccountGroups(ctx, createdIDs.snapshot(), groupIDs); err != nil {
+	if err := h.commitImportedRuntimeAccounts(ctx, pending, createdIDs.snapshot(), groupIDs, "manual_at", false); err != nil {
 		sendImportEvent(c, importEvent{
 			Type: "progress", Current: total, Total: total,
 			Success: successCount, Updated: updatedCount, Duplicate: duplicateCount, Failed: failCount,
@@ -5100,6 +5114,7 @@ type importToken struct {
 	refreshToken          string
 	sessionToken          string
 	accessToken           string // AT-only 兼容路径
+	skipTrainingOptOut    bool
 	name                  string
 	email                 string
 	idToken               string
@@ -5230,6 +5245,9 @@ func agentIdentityImportTokenFromNode(node *jsonAgentIdentityNode, fallbackName 
 
 // jsonAccountEntry CLIProxyAPI 凭证 JSON 条目
 type jsonAccountEntry struct {
+	Platform              string                 `json:"platform"`
+	Type                  string                 `json:"type"`
+	UpstreamType          string                 `json:"upstream_type"`
 	AuthMode              string                 `json:"auth_mode"`
 	AgentIdentity         *jsonAgentIdentityNode `json:"agent_identity"`
 	AgentRuntimeID        string                 `json:"agent_runtime_id"`
@@ -5287,6 +5305,8 @@ type sub2apiImportPayload struct {
 
 type sub2apiAccountEntry struct {
 	Name        string                    `json:"name"`
+	Platform    string                    `json:"platform"`
+	Type        string                    `json:"type"`
 	Credentials sub2apiAccountCredentials `json:"credentials"`
 	// 代理是账号属性而不是凭据，不同导出实现有的写在条目根上、有的塞进
 	// credentials，两处都收，根上的优先。
@@ -5305,6 +5325,7 @@ func (a sub2apiAccountEntry) proxyFields() (string, string, *bool) {
 }
 
 type sub2apiAccountCredentials struct {
+	UpstreamType          string                 `json:"upstream_type"`
 	AuthMode              string                 `json:"auth_mode"`
 	AgentIdentity         *jsonAgentIdentityNode `json:"agent_identity"`
 	AgentRuntimeID        string                 `json:"agent_runtime_id"`
@@ -5543,6 +5564,7 @@ func jsonAccountEntriesToTokens(entries []jsonAccountEntry) []importToken {
 				refreshToken:          rt,
 				sessionToken:          st,
 				accessToken:           at,
+				skipTrainingOptOut:    !nativeCodexTrainingOptOutSource(entry.Platform, entry.Type, entry.UpstreamType, entry.AuthMode),
 				name:                  name,
 				email:                 email,
 				idToken:               idTok,
@@ -5620,6 +5642,7 @@ func sub2apiAccountEntryToTokens(account sub2apiAccountEntry) []importToken {
 				refreshToken:          rt,
 				sessionToken:          st,
 				accessToken:           at,
+				skipTrainingOptOut:    !nativeCodexTrainingOptOutSource(account.Platform, account.Type, c.UpstreamType, c.AuthMode),
 				name:                  name,
 				email:                 email,
 				idToken:               idTok,
@@ -6415,17 +6438,18 @@ func (h *Handler) writeImportedAccounts(c *gin.Context, tokens []importToken, se
 	createdATIDs := &importedAccountIDs{}
 	createdRTIDs := &importedAccountIDs{}
 	type pendingRuntimeAccount struct {
-		account *auth.Account
-		source  string
+		account            *auth.Account
+		source             string
+		skipTrainingOptOut bool
 	}
 	var pendingMu sync.Mutex
 	pendingRuntime := make([]pendingRuntimeAccount, 0, len(newTokens))
-	addPendingRuntime := func(account *auth.Account, source string) {
+	addPendingRuntime := func(account *auth.Account, source string, skipTrainingOptOut bool) {
 		if account == nil {
 			return
 		}
 		pendingMu.Lock()
-		pendingRuntime = append(pendingRuntime, pendingRuntimeAccount{account: account, source: source})
+		pendingRuntime = append(pendingRuntime, pendingRuntimeAccount{account: account, source: source, skipTrainingOptOut: skipTrainingOptOut})
 		pendingMu.Unlock()
 	}
 	// 写库并发根据近一分钟代理流量与连接池压力动态调整。生产者在启动 goroutine
@@ -6536,7 +6560,7 @@ func (h *Handler) writeImportedAccounts(c *gin.Context, tokens []importToken, se
 					} else {
 						createdRTIDs.add(id)
 					}
-					addPendingRuntime(newAcc, importSource)
+					addPendingRuntime(newAcc, importSource, tok.skipTrainingOptOut)
 				}
 				atomic.AddInt64(&current, 1)
 				return
@@ -6565,7 +6589,7 @@ func (h *Handler) writeImportedAccounts(c *gin.Context, tokens []importToken, se
 				atomic.AddInt64(&current, 1)
 
 				newAcc := h.newCodexAccountFromSeed(id, proxyURL, seed)
-				addPendingRuntime(newAcc, "import_at")
+				addPendingRuntime(newAcc, "import_at", tok.skipTrainingOptOut)
 			} else {
 				// RT 导入路径；如果导入文件里同时带 AT，则先沿用它，后台调度到期前再刷新。
 				if name == "" {
@@ -6589,7 +6613,7 @@ func (h *Handler) writeImportedAccounts(c *gin.Context, tokens []importToken, se
 				atomic.AddInt64(&current, 1)
 
 				newAcc := h.newCodexAccountFromSeed(id, proxyURL, seed)
-				addPendingRuntime(newAcc, "import")
+				addPendingRuntime(newAcc, "import", tok.skipTrainingOptOut)
 			}
 		}(i, t)
 	}
@@ -6607,7 +6631,6 @@ func (h *Handler) writeImportedAccounts(c *gin.Context, tokens []importToken, se
 		h.store.AddAccounts(accounts)
 		for _, pending := range pendingRuntime {
 			h.applyImportedAccountUsageState(pending.account, pending.source)
-			h.scheduleImportedAccountWarmup(pending.account, pending.account.DBID, pending.source)
 		}
 	}
 	close(done)
@@ -6626,12 +6649,17 @@ func (h *Handler) writeImportedAccounts(c *gin.Context, tokens []importToken, se
 	// 晚一步绑定会让人以为没生效。Agent Identity 条目一起绑，避免同一次导入
 	// 只有一半账号进了分组。
 	newAccountIDs := append(createdIDs.snapshot(), agentCreatedIDs...)
-	if err := h.bindImportedAccountGroups(c.Request.Context(), newAccountIDs, importGroupIDsFromContext(c)); err != nil {
+	groupErr := h.bindImportedAccountGroups(c.Request.Context(), newAccountIDs, importGroupIDsFromContext(c))
+	if groupErr != nil {
 		sendImportEvent(c, importEvent{
 			Type: "progress", Current: total, Total: total,
 			Success: suc, Updated: upd, Duplicate: duplicateCount, Failed: fai,
-			Warning: "账号已导入，但分组绑定失败: " + err.Error(),
+			Warning: "账号已导入，但分组绑定失败: " + groupErr.Error(),
 		})
+	}
+	trainingOptOut := len(pendingRuntime) != 0 && groupErr == nil && h.importTrainingOptOutEnabled(c.Request.Context())
+	for _, pending := range pendingRuntime {
+		h.scheduleNewImportedAccountWarmup(pending.account, pending.source, trainingOptOut && !pending.skipTrainingOptOut)
 	}
 	// 邀请资格探测排在 complete 之前入队，但不等待结果：探测走导入闸门的后台
 	// worker，前端拿到 created_ids 后自行轮询方案接口。阻塞在这里会把一次导入
@@ -13422,6 +13450,7 @@ func (h *Handler) MigrateAccounts(c *gin.Context) {
 		tokens = append(tokens, importToken{
 			refreshToken:          rt,
 			accessToken:           at,
+			skipTrainingOptOut:    !nativeCodexTrainingOptOutSource("", entry.Type, "", ""),
 			name:                  name,
 			email:                 strings.TrimSpace(entry.Email),
 			idToken:               strings.TrimSpace(entry.IDToken),

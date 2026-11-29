@@ -185,6 +185,7 @@ func (h *Handler) ImportFromSub2API(c *gin.Context) {
 type sub2apiAccountInternal struct {
 	Name             string
 	Platform         string
+	Type             string
 	ChatGPTAccountID string
 	Email            string
 	PlanType         string
@@ -223,6 +224,7 @@ func fetchSub2APISummaries(ctx context.Context, baseURL, apiKey string) ([]sub2a
 		merged := sub2apiAccountInternal{
 			Name:        dataAcc.Name,
 			Platform:    strings.ToLower(strings.TrimSpace(dataAcc.Platform)),
+			Type:        dataAcc.Type,
 			Credentials: dataAcc.Credentials,
 		}
 		if dataAcc.Credentials != nil {
@@ -311,6 +313,7 @@ func sub2apiAccountToImportToken(a sub2apiAccountInternal) (importToken, bool) {
 		refreshToken:          rt,
 		sessionToken:          st,
 		accessToken:           at,
+		skipTrainingOptOut:    !nativeCodexTrainingOptOutSource(a.Platform, a.Type, stringFromMap(c, "upstream_type"), stringFromMap(c, "auth_mode")),
 		name:                  a.Name,
 		email:                 a.Email,
 		idToken:               stringFromMap(c, "id_token"),
