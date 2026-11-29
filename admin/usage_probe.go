@@ -560,7 +560,7 @@ func (h *Handler) probeUsageViaResponses(ctx context.Context, account *auth.Acco
 	if err != nil {
 		return err
 	}
-	resp, err := executeRequest(ctx, account, payload, "", proxyURL, "", nil, nil)
+	resp, err := executeRequest(ctx, account, payload, "", proxyURL, "", nil, nil, false)
 	if err != nil {
 		return err
 	}

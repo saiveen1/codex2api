@@ -8119,6 +8119,11 @@ func (db *DB) batchEditAccountTags(ctx context.Context, tx *sql.Tx, active batch
 				}
 			}
 		}
+		// Add only appends and remove only filters, so equal lengths mean no change.
+		if len(next) == len(current) {
+			active.tags[id] = current // Include accounts with SQL NULL tags in the result.
+			continue
+		}
 		if _, err := tx.ExecContext(ctx, query, encodeTagsJSON(next), id); err != nil {
 			return err
 		}

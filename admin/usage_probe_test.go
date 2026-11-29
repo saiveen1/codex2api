@@ -468,6 +468,32 @@ func TestProbeUsageSnapshotWhamCannotClearResponsesCooldownWhenUsageStatusIgnore
 	}
 }
 
+func TestMaintenanceUsageProbeForcesHTTP(t *testing.T) {
+	previous := proxy.CurrentRuntimeSettings()
+	t.Cleanup(func() { proxy.ApplyRuntimeSettings(previous) })
+	settings := previous
+	settings.CodexForceWebsocket = true
+	proxy.ApplyRuntimeSettings(settings)
+
+	store := auth.NewStore(nil, nil, &database.SystemSettings{TestModel: "gpt-5.4"})
+	account := &auth.Account{DBID: 1, AccessToken: "token", Status: auth.StatusReady}
+	wantErr := errors.New("probe intercepted")
+	called := false
+	h := &Handler{store: store, executeUsageProbe: func(_ context.Context, _ *auth.Account, _ []byte, _, _, _ string, _ *proxy.DeviceProfileConfig, _ http.Header, useWebsocket ...bool) (*http.Response, error) {
+		called = true
+		if len(useWebsocket) != 1 || useWebsocket[0] {
+			t.Fatalf("useWebsocket = %v, want explicit false", useWebsocket)
+		}
+		return nil, wantErr
+	}}
+	if err := h.probeUsageViaResponses(context.Background(), account); !errors.Is(err, wantErr) {
+		t.Fatalf("probeUsageViaResponses() error = %v, want %v", err, wantErr)
+	}
+	if !called {
+		t.Fatal("Responses probe executor was not called")
+	}
+}
+
 func TestProbeUsageSnapshotResponsesSuccessRecoversIgnoredUsageCooldown(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
