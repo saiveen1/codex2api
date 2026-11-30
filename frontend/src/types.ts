@@ -534,6 +534,7 @@ export interface AccountRow {
   email: string
   email_domain?: string
   chatgpt_account_id?: string
+  training_opt_out_receipt?: { status: 'confirmed' | 'submitted'; observed_at_ms: number }
   token_workspace_id?: string
   workspace_name?: string
   workspace_id_override?: string

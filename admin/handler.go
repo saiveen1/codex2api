@@ -1861,6 +1861,8 @@ func isDashboardRateLimitedAccount(status string, cooldownReason string) bool {
 // ==================== Accounts ====================
 
 type accountResponse struct {
+	TrainingOptOutReceipt *database.TrainingOptOutReceipt `json:"training_opt_out_receipt,omitempty"`
+
 	CodexLastRefreshAt       string `json:"codex_last_refresh_at,omitempty"`
 	CodexRefreshError        string `json:"codex_refresh_error,omitempty"`
 	ClaudeLastRefreshAt      string `json:"claude_last_refresh_at,omitempty"`
@@ -2199,10 +2201,15 @@ func (h *Handler) ListAccounts(c *gin.Context) {
 		}
 	}
 	recovery, _ := h.accountRecoveryStatuses(recoveryIDs)
+	receipts, err := h.db.AccountTrainingOptOutReceipts(ctx, rows)
+	if err != nil {
+		log.Print("list training opt-out receipts unavailable")
+	}
 	accounts := make([]accountResponse, 0, len(rows))
 	for _, row := range rows {
 		resp := h.buildAccountResponse(row, accountMap[row.ID], reqCounts[row.ID], usage5h[row.ID], usage7d[row.ID], view != "page")
 		resp.OAuthRecovery = currentAccountRecoveryStatus(recovery[row.ID], row.CredentialGeneration, row.CredentialFamilyID)
+		resp.TrainingOptOutReceipt = receipts[row.ID]
 		accounts = append(accounts, resp)
 	}
 
@@ -2307,6 +2314,11 @@ func (h *Handler) GetAccount(c *gin.Context) {
 	}
 	runtimeAccount := h.store.FindByID(id)
 	resp := h.buildAccountResponse(row, runtimeAccount, requestCounts[id], usage5h[id], usage7d[id], true)
+	receipts, receiptErr := h.db.AccountTrainingOptOutReceipts(ctx, []*database.AccountRow{row})
+	if receiptErr != nil {
+		log.Printf("training opt-out receipt unavailable for account %d", id)
+	}
+	resp.TrainingOptOutReceipt = receipts[id]
 	if row.CredentialFamilyID != "" {
 		recovery, _ := h.accountRecoveryStatuses(map[int64]struct{}{id: {}})
 		resp.OAuthRecovery = currentAccountRecoveryStatus(recovery[id], row.CredentialGeneration, row.CredentialFamilyID)

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/codex2api/auth"
+	"github.com/codex2api/database"
 	"github.com/codex2api/internal/openaiidentity"
 	"github.com/codex2api/proxy"
 	"github.com/gin-gonic/gin"
@@ -24,10 +25,12 @@ const trainingOptOutRoute = "/accounts/:id/training-opt-out"
 type trainingOptOutSubmitFunc func(context.Context, *auth.Store, *auth.Account, string, string) (string, error)
 
 var (
-	errTrainingOptOutUnavailable = errors.New("training opt-out account verification unavailable")
-	errTrainingOptOutNotFound    = errors.New("training opt-out account not found")
-	errTrainingOptOutIneligible  = errors.New("training opt-out account is ineligible")
-	errImportTrainingOptOutSkip  = errors.New("training opt-out import is no longer eligible")
+	errTrainingOptOutUnavailable     = errors.New("training opt-out account verification unavailable")
+	errTrainingOptOutNotFound        = errors.New("training opt-out account not found")
+	errTrainingOptOutIneligible      = errors.New("training opt-out account is ineligible")
+	errImportTrainingOptOutSkip      = errors.New("training opt-out import is no longer eligible")
+	errTrainingOptOutReceiptNotSaved = errors.New("training opt-out receipt not saved")
+	errTrainingOptOutIdentityChanged = errors.New("training opt-out account identity changed")
 )
 
 func (h *Handler) TrainingOptOut(c *gin.Context) {
@@ -55,6 +58,10 @@ func (h *Handler) TrainingOptOut(c *gin.Context) {
 		writeError(c, http.StatusServiceUnavailable, "暂时无法核验账号")
 	case errors.Is(err, errTrainingOptOutIneligible):
 		writeError(c, http.StatusConflict, "仅支持具有有效凭据的活跃原生 Codex OAuth 账号")
+	case errors.Is(err, errTrainingOptOutIdentityChanged):
+		writeError(c, http.StatusConflict, "上游已返回回执，但账号身份已变化；未将结果记到当前账号")
+	case errors.Is(err, errTrainingOptOutReceiptNotSaved):
+		writeError(c, http.StatusServiceUnavailable, "上游已返回回执，但本地保存失败；请在 ChatGPT 数据控制中核实")
 	case errors.Is(err, proxy.ErrTrainingOptOutEgress):
 		writeError(c, http.StatusConflict, "账号出口不可用")
 	case errors.Is(err, context.DeadlineExceeded):
@@ -122,7 +129,23 @@ func (h *Handler) submitAccountTrainingOptOut(parent context.Context, id int64, 
 	if submit == nil {
 		submit = proxy.SetTrainingOptOut
 	}
-	return submit(ctx, h.store, account, token, workspace)
+	status, err := submit(ctx, h.store, account, token, workspace)
+	if err != nil || (status != "confirmed" && status != "submitted") {
+		return status, err
+	}
+	receipt := database.TrainingOptOutReceipt{Status: status, ObservedAtMS: time.Now().UnixMilli()}
+	// Commit only the observed receipt, even if the HTTP client disconnects.
+	saveCtx, cancelSave := context.WithTimeout(context.WithoutCancel(parent), 3*time.Second)
+	defer cancelSave()
+	saved, err := h.db.SaveTrainingOptOutReceipt(saveCtx, id, row.CredentialGeneration, receipt)
+	if err != nil {
+		log.Printf("training_opt_out account_id=%d receipt=%s persistence_failed", id, status)
+		return "", errTrainingOptOutReceiptNotSaved
+	}
+	if !saved {
+		return "", errTrainingOptOutIdentityChanged
+	}
+	return status, nil
 }
 
 func (h *Handler) importTrainingOptOutEnabled(ctx context.Context) bool {

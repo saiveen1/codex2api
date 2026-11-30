@@ -26,7 +26,7 @@ import type { IntelligenceBar } from "../lib/intelligenceCheck";
 import { accountGroupChanges } from "../lib/accountQuickConfig";
 import { saveAccountScheduler, schedulerAPIKeyOptions } from "../lib/accountScheduler";
 import type { ChangeEvent, DragEvent, ReactNode } from "react";
-import { memo, useCallback, useEffect, useRef, useState, useMemo } from "react";
+import { memo, useCallback, useEffect, useRef, useState, useMemo, useSyncExternalStore } from "react";
 
 import { useLocation, useNavigate } from "react-router-dom";
 import { api, getAdminKey, resetAdminAuthState } from "../api";
@@ -276,7 +276,8 @@ import { useTranslation } from "react-i18next";
 import AccountUsageModal from "../components/AccountUsageModal";
 import AccountHealthBar from "../components/AccountHealthBar";
 import AccountDetailSheet from "../components/AccountDetailSheet";
-import AccountTrainingOptOut from "../components/AccountTrainingOptOut";
+import AccountTrainingOptOutBadge, { useAccountTrainingOptOutText } from "../components/AccountTrainingOptOutBadge";
+import { canOptOutAccountTraining, isTrainingOptOutPending, optOutAccountTraining, subscribeTrainingOptOut } from "../lib/accountTrainingOptOut";
 import RequestCountPills, {
   CountBreakdownTooltip,
 } from "../components/RequestCountPills";
@@ -1144,6 +1145,7 @@ interface AccountRowActions {
   openOneOffTest: (account: AccountRow, kind: OneOffTestKind) => void;
   refresh: (account: AccountRow) => void;
   generateAuthJson: (account: AccountRow) => void;
+  trainingOptOut: (account: AccountRow) => void;
   toggleEnabled: (account: AccountRow) => void;
   toggleLock: (account: AccountRow) => void;
   resetStatus: (account: AccountRow) => void | Promise<void>;
@@ -1340,6 +1342,7 @@ const AccountTableRow = memo(function AccountTableRow({
                                     </span>
                                   )}
                                   <div className="flex flex-wrap items-center gap-1">
+                                    <AccountTrainingOptOutBadge account={account} />
                                     {showEmailDomainTags &&
                                       getAccountEmailDomain(account) && (
                                         <EmailDomainBadge
@@ -1687,6 +1690,7 @@ const AccountTableRow = memo(function AccountTableRow({
                                     onGenerateAuthJson={() =>
                                       actions.generateAuthJson(account)
                                     }
+                                    onTrainingOptOut={() => actions.trainingOptOut(account)}
                                     onToggleEnabled={() =>
                                       actions.toggleEnabled(account)
                                     }
@@ -1790,6 +1794,7 @@ const AccountCardItem = memo(function AccountCardItem({
       onOneOffTest={(kind) => actions.openOneOffTest(account, kind)}
       onRefresh={() => actions.refresh(account)}
       onGenerateAuthJson={() => actions.generateAuthJson(account)}
+      onTrainingOptOut={() => actions.trainingOptOut(account)}
       onToggleEnabled={() => actions.toggleEnabled(account)}
       onToggleLock={() => actions.toggleLock(account)}
       onResetStatus={() => actions.resetStatus(account)}
@@ -2373,6 +2378,7 @@ export default function Accounts() {
   const selectAllRef = useRef<HTMLInputElement>(null);
   const { toast, showToast } = useToast();
   const { confirm, confirmDialog } = useConfirmDialog();
+  const trainingOptOutText = useAccountTrainingOptOutText();
   // 代理字段统一走 ProxyField(手填+测试+代理池下拉),与 Grok/Claude/Antigravity 同构。
   const renderProxyInput = ({
     value,
@@ -2966,6 +2972,24 @@ export default function Accounts() {
     }));
     return account;
   }, [setData]);
+  async function handleTrainingOptOut(account: AccountRow) {
+    const text = trainingOptOutText;
+    try {
+      const status = await optOutAccountTraining(account.id, () => confirm({
+        title: text.action,
+        description: <><strong>{account.email || account.name || `#${account.id}`} (ID {account.id})</strong><br />{text.description}</>,
+        confirmText: text.action,
+        icon: <EyeOff className="size-5" />,
+      }));
+      if (status === "confirmed") showToast(text.confirmed);
+      if (status === "submitted") showToast(text.submitted, "info", 9000);
+      if (status === "confirmed" || status === "submitted") {
+        void refreshAccountRow(account.id).catch(() => void reloadSilently());
+      }
+    } catch (error) {
+      showToast(`${text.failed}: ${getErrorMessage(error)}`, "error", 9000);
+    }
+  }
   // 删除后先本地摘行,再静默对齐统计卡。reload() 会把顶部打成「加载中」,
   // 大号池上连点删除等于反复整页转圈。
   const refreshAfterAccountRemoval = useCallback((ids: number[]) => {
@@ -6399,6 +6423,7 @@ export default function Accounts() {
     openOneOffTest: (account, kind) => setOneOffTest({ account, kind }),
     refresh: (account) => void handleRefresh(account),
     generateAuthJson: (account) => void handleGenerateAuthJSON(account),
+    trainingOptOut: (account) => void handleTrainingOptOut(account),
     toggleEnabled: (account) => void handleToggleEnabled(account),
     toggleLock: (account) => void handleToggleLock(account),
     resetStatus: (account) => handleResetStatus(account),
@@ -6425,6 +6450,7 @@ export default function Accounts() {
       openOneOffTest: (account, kind) => rowActionsImplRef.current?.openOneOffTest(account, kind),
       refresh: (a) => rowActionsImplRef.current?.refresh(a),
       generateAuthJson: (a) => rowActionsImplRef.current?.generateAuthJson(a),
+      trainingOptOut: (a) => rowActionsImplRef.current?.trainingOptOut(a),
       toggleEnabled: (a) => rowActionsImplRef.current?.toggleEnabled(a),
       toggleLock: (a) => rowActionsImplRef.current?.toggleLock(a),
       resetStatus: (a) => rowActionsImplRef.current?.resetStatus(a),
@@ -9493,7 +9519,7 @@ export default function Accounts() {
             intelligenceBar={detailAccount ? intelligenceBars[String(detailAccount.id)] : undefined}
             intelligenceError={intelligenceBarsError}
             account={detailAccount}
-            providerSlot={detailAccount ? <AccountTrainingOptOut key={detailAccount.id} account={detailAccount} /> : null}
+            providerSlot={detailAccount ? <AccountTrainingOptOutBadge account={detailAccount} /> : null}
             groups={
               detailAccount
                 ? resolveAccountGroups(detailAccount.group_ids ?? [], allGroups)
@@ -13546,6 +13572,7 @@ function AccountRowActionsMenu({
   onChannelMonitor,
   onRefresh,
   onGenerateAuthJson,
+  onTrainingOptOut,
   onToggleEnabled,
   onToggleLock,
   onResetStatus,
@@ -13565,6 +13592,7 @@ function AccountRowActionsMenu({
   onChannelMonitor?: () => void;
   onRefresh: () => void;
   onGenerateAuthJson: () => void;
+  onTrainingOptOut: () => void;
   onToggleEnabled: () => void;
   onToggleLock: () => void;
   onResetStatus: () => void;
@@ -13581,6 +13609,8 @@ function AccountRowActionsMenu({
     account.grok_api ||
     account.agent_identity;
   const resetCredits = account.rate_limit_reset_credits ?? 0;
+  const trainingOptOutText = useAccountTrainingOptOutText();
+  const trainingOptOutPending = useSyncExternalStore(subscribeTrainingOptOut, () => isTrainingOptOutPending(account.id));
 
   const items: HeaderActionMenuItem[] = [
     ...(includeTest
@@ -13655,6 +13685,13 @@ function AccountRowActionsMenu({
           : undefined,
       onSelect: onGenerateAuthJson,
     },
+    ...(canOptOutAccountTraining(account) ? [{
+      key: "training-opt-out",
+      label: trainingOptOutPending ? trainingOptOutText.pending : trainingOptOutText.action,
+      icon: <EyeOff className="size-3.5" />,
+      disabled: trainingOptOutPending,
+      onSelect: onTrainingOptOut,
+    }] : []),
     {
       key: "toggle-enabled",
       label:
@@ -13920,6 +13957,7 @@ function AccountMobileCard({
   onOneOffTest,
   onRefresh,
   onGenerateAuthJson,
+  onTrainingOptOut,
   onToggleEnabled,
   onToggleLock,
   onResetStatus,
@@ -13962,6 +14000,7 @@ function AccountMobileCard({
   onOneOffTest: (kind: OneOffTestKind) => void;
   onRefresh: () => void;
   onGenerateAuthJson: () => void;
+  onTrainingOptOut: () => void;
   onToggleEnabled: () => void;
   onToggleLock: () => void;
   onResetStatus: () => void;
@@ -14058,6 +14097,7 @@ function AccountMobileCard({
               )}
             </div>
             <AccountUAStatus display={account.codex_ua_display} />
+            <AccountTrainingOptOutBadge account={account} />
             {chatgptAccountId && (
               <div
                 className="codex-account-card__chatgpt-id"
@@ -14317,6 +14357,7 @@ function AccountMobileCard({
           onChannelMonitor={onChannelMonitor}
           onRefresh={onRefresh}
           onGenerateAuthJson={onGenerateAuthJson}
+          onTrainingOptOut={onTrainingOptOut}
           onToggleEnabled={onToggleEnabled}
           onToggleLock={onToggleLock}
           onResetStatus={onResetStatus}

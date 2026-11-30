@@ -93,6 +93,57 @@ func TestTrainingOptOutAdminRoute(t *testing.T) {
 	}
 }
 
+func TestTrainingOptOutReceiptFollowsCurrentAccount(t *testing.T) {
+	h, id, serve := trainingOptOutAdminFixture(t, nil)
+	ctx := t.Context()
+	row, err := h.db.GetAccountByID(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	router := gin.New()
+	h.RegisterRoutes(router)
+	readReceipt := func(want string) {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, fmt.Sprintf("/api/admin/accounts/%d", id), nil)
+		req.Header.Set("X-Admin-Key", "admin-secret")
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		var response accountResponse
+		if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &response) != nil {
+			t.Fatalf("detail response: %d %s", rec.Code, rec.Body.String())
+		}
+		got := response.TrainingOptOutReceipt
+		if want == "" && got != nil || want != "" && (got == nil || got.Status != want || got.ObservedAtMS <= 0) {
+			t.Fatalf("receipt = %+v, want %q", got, want)
+		}
+	}
+	readReceipt("")
+	for _, step := range []struct {
+		upstream, saved string
+		httpStatus      int
+	}{
+		{"submitted", "submitted", 200},
+		{"confirmed", "confirmed", 200},
+		{"submitted", "confirmed", 200},
+		{"malformed", "confirmed", 502},
+	} {
+		h.trainingOptOutSubmit = func(context.Context, *auth.Store, *auth.Account, string, string) (string, error) {
+			return step.upstream, nil
+		}
+		if rec := serve(http.MethodPost, id, "application/json", `{"confirmed":true}`, true); rec.Code != step.httpStatus {
+			t.Fatalf("post response: %d %s", rec.Code, rec.Body.String())
+		}
+		readReceipt(step.saved)
+	}
+	if _, applied, err := h.db.UpdateAccountCredentialsCAS(ctx, id, row.CredentialGeneration, map[string]any{"account_id": "replacement"}); err != nil || !applied {
+		t.Fatalf("replace credentials: applied=%v err=%v", applied, err)
+	}
+	if saved, err := h.db.SaveTrainingOptOutReceipt(ctx, id, row.CredentialGeneration, database.TrainingOptOutReceipt{Status: "confirmed", ObservedAtMS: 1}); err != nil || saved {
+		t.Fatalf("stale write: saved=%v err=%v", saved, err)
+	}
+	readReceipt("")
+}
+
 func TestTrainingOptOutAccountScope(t *testing.T) {
 	for _, tc := range []struct {
 		name   string

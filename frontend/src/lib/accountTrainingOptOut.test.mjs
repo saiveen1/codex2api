@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import test from 'node:test'
-import { canOptOutAccountTraining, isTrainingOptOutPending, optOutAccountTraining, subscribeTrainingOptOut } from './accountTrainingOptOut.ts'
+import { canOptOutAccountTraining, isNativeTrainingOptOutAccount, isTrainingOptOutPending, optOutAccountTraining, subscribeTrainingOptOut } from './accountTrainingOptOut.ts'
 
 const account = { id: 42, account_type: 'oauth', status: 'active', enabled: true }
 
@@ -13,6 +13,8 @@ test('only native Codex OAuth, not deleted or other providers', () => {
     { enabled: false }, { locked: true }, { deleted_at: '2026-01-01' }, { agent_identity: true },
     ...['openai_responses_api', 'grok_api', 'claude_api', 'kiro_api', 'opencode_api', 'antigravity_api'].map(key => ({ [key]: true })),
   ]) assert.equal(canOptOutAccountTraining({ ...account, ...override }), false, JSON.stringify(override))
+  assert.equal(isNativeTrainingOptOutAccount({ ...account, enabled: false, locked: true }), true)
+  assert.equal(isNativeTrainingOptOutAccount({ ...account, openai_responses_api: true }), false)
 })
 
 test('confirmation gates the POST; duplicate requests are blocked and outcomes stay distinct', async t => {
@@ -62,12 +64,15 @@ test('confirmation gates the POST; duplicate requests are blocked and outcomes s
   assert.deepEqual(changes, [true, false, true, false, true, false, true, false, true, false, true, false, true, false])
 })
 
-test('details integrate the action and submitted is not reported as confirmed', async () => {
+test('row actions use the privacy icon and detail only displays the receipt', async () => {
   const page = await readFile(new URL('../pages/Accounts.tsx', import.meta.url), 'utf8')
-  const component = await readFile(new URL('../components/AccountTrainingOptOut.tsx', import.meta.url), 'utf8')
-  assert.match(page, /providerSlot=\{detailAccount \? <AccountTrainingOptOut key=\{detailAccount.id\} account=\{detailAccount\}/)
-  assert.match(component, /if \(status === 'confirmed'\) showToast\(text.confirmed\)/)
-  assert.match(component, /if \(status === 'submitted'\) showToast\(text.submitted, 'info'/)
-  assert.match(component, /if \(!canOptOutAccountTraining\(account\)\) return null/)
-  for (const phrase of ['数据控制', '資料控制', 'Data Controls', '不会删除历史数据', '不會刪除歷史資料', 'does not delete historical data']) assert.ok(component.includes(phrase), phrase)
+  const badge = await readFile(new URL('../components/AccountTrainingOptOutBadge.tsx', import.meta.url), 'utf8')
+  assert.match(page, /canOptOutAccountTraining\(account\)[\s\S]*?key: "training-opt-out",[\s\S]*?icon: <EyeOff[^>]+\/>[\s\S]*?onSelect: onTrainingOptOut/)
+  assert.match(page, /providerSlot=\{detailAccount \? <AccountTrainingOptOutBadge account=\{detailAccount\}/)
+  assert.match(page, /if \(status === "confirmed"\) showToast\(text.confirmed\)/)
+  assert.match(page, /if \(status === "submitted"\) showToast\(text.submitted, "info"/)
+  assert.match(page, /void refreshAccountRow\(account.id\)/)
+  assert.match(badge, /status === 'confirmed' \? text.confirmedBadge : status === 'submitted' \? text.submittedBadge : text.unknownBadge/)
+  assert.doesNotMatch(badge, /<button|<Button/)
+  for (const phrase of ['曾确认关闭', '关闭待确认', '训练共享：未知', '数据控制', '資料控制', 'Data Controls', '不会删除历史数据', '不會刪除歷史資料', 'does not delete historical data']) assert.ok(badge.includes(phrase), phrase)
 })

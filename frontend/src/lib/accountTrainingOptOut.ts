@@ -1,10 +1,14 @@
 import { api } from '../api.ts'
 import type { AccountRow } from '../types'
 
-export function canOptOutAccountTraining(account: AccountRow & { deleted_at?: string | null }): boolean {
-  return account.account_type === 'oauth' && account.status === 'active' && account.enabled === true && !account.locked && !account.deleted_at &&
+export function isNativeTrainingOptOutAccount(account: AccountRow & { deleted_at?: string | null }): boolean {
+  return account.account_type === 'oauth' && account.status !== 'deleted' && !account.deleted_at &&
     !account.openai_responses_api && !account.grok_api && !account.claude_api && !account.kiro_api &&
     !account.opencode_api && !account.antigravity_api && !account.agent_identity
+}
+
+export function canOptOutAccountTraining(account: AccountRow): boolean {
+  return isNativeTrainingOptOutAccount(account) && account.status === 'active' && account.enabled === true && !account.locked
 }
 
 const pending = new Set<number>()

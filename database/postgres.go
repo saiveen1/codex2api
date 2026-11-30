@@ -506,6 +506,9 @@ func New(driver string, dsn string, schema ...string) (*DB, error) {
 		if err := db.ensureCodexRefreshSchema(ctx); err != nil {
 			return nil, fmt.Errorf("初始化 Codex 刷新保护表失败: %w", err)
 		}
+		if err := db.ensureTrainingOptOutSchema(ctx); err != nil {
+			return nil, fmt.Errorf("initialize training opt-out receipts: %w", err)
+		}
 		if err := db.ensureChatGPTWebSchema(ctx); err != nil {
 			backgroundTaskCancel()
 			_ = conn.Close()
