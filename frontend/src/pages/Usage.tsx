@@ -131,8 +131,7 @@ function UpstreamResponseModelBadge({
   )
 }
 
-// 网关自身发起的请求按 internal_reason 细分:测连 / 降智检测 / 超窗摘要,
-// 其余未知原因统一显示为"内部请求"。
+// 网关发起的内部任务按已知原因显示；调度诊断是原请求的日志记录，单独标识。
 const INTERNAL_REQUEST_PRESENTATION: Record<string, { labelKey: string; tooltipKey: string; Icon: typeof Brain }> = {
   scheduled_connection_test: { labelKey: 'usage.internalScheduledActivation', tooltipKey: 'usage.internalScheduledActivationTooltip', Icon: PlugZap },
   connection_test: { labelKey: 'usage.internalConnectionTest', tooltipKey: 'usage.internalConnectionTestTooltip', Icon: PlugZap },
@@ -146,18 +145,28 @@ function InternalRequestBadge({ log }: { log: UsageLog }) {
   const reason = log.internal_reason?.trim()
   if (!reason) return null
 
+  const isDispatchDiagnostic = reason === 'dispatch_terminal_diagnostic'
   const presentation = INTERNAL_REQUEST_PRESENTATION[reason]
-  const Icon = presentation?.Icon ?? Brain
-  const label = presentation ? t(presentation.labelKey) : t('usage.internalRequest')
+  const Icon = isDispatchDiagnostic ? AlertTriangle : presentation?.Icon ?? Brain
+  const label = isDispatchDiagnostic
+    ? t(log.attempt_index > 0 ? 'usage.upstreamFailedAttempt' : 'usage.dispatchDiagnostic')
+    : t(presentation?.labelKey ?? 'usage.internalRequest')
   const parentRequestId = log.parent_request_id?.trim()
-  const title = parentRequestId
-    ? t('usage.internalRequestParentTooltip', { parentRequestId })
-    : t(presentation?.tooltipKey ?? 'usage.internalRequestTooltip')
+  const title = isDispatchDiagnostic
+    ? t('usage.dispatchDiagnosticTooltip')
+    : parentRequestId
+      ? t('usage.internalRequestParentTooltip', { parentRequestId })
+      : t(presentation?.tooltipKey ?? 'usage.internalRequestTooltip')
 
   return (
     <Badge
       variant="outline"
-      className="gap-0.5 whitespace-nowrap border-transparent bg-fuchsia-500/12 text-[11px] font-semibold text-fuchsia-700 dark:bg-fuchsia-500/20 dark:text-fuchsia-300"
+      className={cn(
+        'gap-0.5 whitespace-nowrap border-transparent text-[11px] font-semibold',
+        isDispatchDiagnostic
+          ? 'bg-amber-500/12 text-amber-700 dark:bg-amber-500/20 dark:text-amber-300'
+          : 'bg-fuchsia-500/12 text-fuchsia-700 dark:bg-fuchsia-500/20 dark:text-fuchsia-300',
+      )}
       title={title}
     >
       <Icon className="size-3" />
