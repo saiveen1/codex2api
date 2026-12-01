@@ -650,7 +650,10 @@ func (m *Manager) AcquireConnection(
 						overflow = busyOverflowNotAttempted
 					default:
 						busyOverflowAttempted = true
-						owc, opr, result := m.tryAcquireBusyOverflow(ctx, account, wsURL, sessionKey, headers, proxyOverride)
+						owc, opr, result, err := m.tryAcquireBusyOverflow(ctx, account, wsURL, sessionKey, headers, proxyOverride)
+						if err != nil {
+							return nil, nil, err
+						}
 						if owc != nil {
 							log.Printf("[WS] busy session 溢出到同账号兄弟连接 (account=%d, waited=%s)", account.ID(), waited.Round(time.Millisecond))
 							return owc, opr, nil
@@ -743,11 +746,8 @@ func (m *Manager) AcquireConnection(
 	}
 }
 
-// tryAcquireBusyOverflow 在 busy session 等待超过 patience 后，尝试在同账号的有界
-// overflow 槽位（<sessionKey>#ovf-N）上复用空闲兄弟连接或新建一条（issue #413）。
-// 单遍、尽力而为：槽位也在忙则换下一个；账号容量满或拨号/租约失败即放弃，调用方
-// 回落到继续等待原连接——失败路径不会比不开启 overflow 更差。
-// 兄弟连接正常入池，由既有的 IdleTimeout/容量裁剪回收。
+// Try the reusable siblings first. Only a chat attempt holding this account's
+// scheduler slot may open a private socket when the siblings are unavailable.
 func (m *Manager) tryAcquireBusyOverflow(
 	ctx context.Context,
 	account *auth.Account,
@@ -755,13 +755,15 @@ func (m *Manager) tryAcquireBusyOverflow(
 	baseSessionKey string,
 	headers http.Header,
 	proxyOverride string,
-) (*WsConnection, *PendingRequest, busyOverflowResult) {
+) (*WsConnection, *PendingRequest, busyOverflowResult, error) {
 	proxyURL := requestProxyKey(ctx, account, proxyOverride)
 	kind := requestConnectionCapacityKind(ctx)
 	accountLimit := connectionLimit(kind)
 	accountLock, releaseAccountLock := m.accountLock(account.ID())
 	defer releaseAccountLock()
 	owner := pendingOwnerForContext(ctx)
+	admittedChat := kind == capacityChat && !proxy.IsCodexDetectorRequest(ctx) && proxy.HasWSAccountAdmission(ctx, account)
+	allowPrivateDial := admittedChat
 	var result busyOverflowResult
 	for i := 1; i <= BusyOverflowSlots; i++ {
 		slotSession := fmt.Sprintf("%s%s%d", baseSessionKey, busyOverflowKeyInfix, i)
@@ -788,10 +790,11 @@ func (m *Manager) tryAcquireBusyOverflow(
 							m.trimIdleAccountConnections(account.ID(), connectionLimit(connectionBudgetKind(wc)), wc)
 							accountLock.Unlock()
 							lock.Unlock()
-							return wc, pr, ""
+							return wc, pr, "", nil
 						}
 						m.discardAcquisitionFailure(wc, leaseErr)
 						result = result.merge(busyOverflowLeaseFailed)
+						allowPrivateDial = false // A lease failure is not contention.
 					} else if exists && current == wc && m.hasLiveResponseBinding(wc) {
 						result = result.merge(busyOverflowBindingProtected)
 					} else {
@@ -824,13 +827,16 @@ func (m *Manager) tryAcquireBusyOverflow(
 			// 账号连接容量已满：不为 overflow 挤占更多连接，放弃降级回到等待
 			accountLock.Unlock()
 			lock.Unlock()
-			return nil, nil, busyOverflowCapacity
+			return nil, nil, busyOverflowCapacity, nil
 		}
 		accountLock.Unlock()
 		wc, err := m.createConnection(ctx, connectionDialRequest{account: account, url: wsURL, sessionKey: slotSession, headers: headers, proxyOverride: proxyOverride, capacity: capacity})
 		if err != nil {
 			lock.Unlock()
-			return nil, nil, busyOverflowDialFailed
+			if admittedChat {
+				return nil, nil, busyOverflowDialFailed, err
+			}
+			return nil, nil, busyOverflowDialFailed, nil
 		}
 		m.connections.Store(key, wc)
 		if m.afterConnectionStored != nil {
@@ -846,15 +852,28 @@ func (m *Manager) tryAcquireBusyOverflow(
 		if leaseErr != nil {
 			m.DiscardConnection(wc)
 			lock.Unlock()
-			return nil, nil, busyOverflowLeaseFailed
+			if admittedChat {
+				return nil, nil, busyOverflowLeaseFailed, leaseErr
+			}
+			return nil, nil, busyOverflowLeaseFailed, nil
 		}
 		lock.Unlock()
 		if fn := m.getOnConnected(); fn != nil {
 			fn(account.ID(), wc.session)
 		}
-		return wc, pr, ""
+		return wc, pr, "", nil
 	}
-	return nil, nil, result
+	if allowPrivateDial {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, result, err
+		}
+		// Local one-shot key: normal dial reservation, actual-slot continuation
+		// binding and unbound-on-close cleanup. Never put this key on the wire.
+		key := privateOverflowPrefix + proxy.NewUpstreamSessionUUID()
+		wc, pr, err := m.AcquireConnection(ctx, account, wsURL, key, headers, proxyOverride)
+		return wc, pr, result, err
+	}
+	return nil, nil, result, nil
 }
 
 // StatelessConnectionSlots 无显式会话的请求在每个 (account, cacheKey) 维度下

@@ -282,7 +282,10 @@ func TestWSBusyOverflowReportsActualSlotFailures(t *testing.T) {
 	defer second.session.RemovePendingRequest(secondPending.RequestID)
 	check := func(want busyOverflowResult) {
 		t.Helper()
-		got, pending, reason := manager.tryAcquireBusyOverflow(context.Background(), account, url, base, nil, "")
+		got, pending, reason, err := manager.tryAcquireBusyOverflow(context.Background(), account, url, base, nil, "")
+		if err != nil {
+			t.Fatal(err)
+		}
 		if got != nil || pending != nil || reason != want {
 			t.Fatalf("overflow = (%p, %v, %s), want %s", got, pending, reason, want)
 		}

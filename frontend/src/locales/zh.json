@@ -5369,7 +5369,7 @@
     "codexWSBusyAcquireMaxWait": "busy 会话等待上限",
     "codexWSBusyAcquireMaxWaitDesc": "单个请求跨重试共享的 WS 忙连接排队时间，默认 30 秒。等满后避开已超时的账号；仅在仍有其他合适账号时继续。此上限不包含握手和模型生成耗时。",
     "codexWSBusyOverflowEnabled": "busy 会话溢出兄弟连接",
-    "codexWSBusyOverflowEnabledDesc": "排队超过下方短等待仍未空闲时，在同账号上复用或新建有界的兄弟连接立即发出请求，消除固定约 30 秒的首字长尾。请求的 prompt_cache_key 不变，上游缓存不受影响。默认关闭。",
+    "codexWSBusyOverflowEnabledDesc": "短等待后优先使用同账号的两个备用连接。备用连接都忙或保留给续接时，已取得账号并发位的独立聊天请求可按需新建连接；不改上游缓存键，不抢占续接连接。默认关闭。",
     "codexWSBusyPatience": "溢出前短等待",
     "codexWSBusyPatienceDesc": "触发溢出前先等待原连接空闲的秒数：前一请求在短间隙内结束时直接复用原连接，保住连接局部性。默认 2 秒。",
     "codexOverloadPause": "过载自动暂停",

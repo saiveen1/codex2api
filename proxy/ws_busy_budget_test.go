@@ -74,6 +74,9 @@ func TestWSBusyHTTPResponsesBudgetAndHardExclusion(t *testing.T) {
 			const sessionID = "ws-busy-http-test-session"
 			key := sessionAffinityKey(sessionID, 0)
 			WebsocketExecuteFunc = func(ctx context.Context, account *auth.Account, _ []byte, _, _, _ string, _ *DeviceProfileConfig, _ http.Header, _ string) (*http.Response, error) {
+				if !HasWSAccountAdmission(ctx, account) {
+					t.Error("selected account admission missing from HTTP upstream attempt")
+				}
 				if attempts[account.ID()] {
 					t.Errorf("busy account %d was retried", account.ID())
 					return nil, context.Canceled
@@ -140,7 +143,10 @@ func TestWSBusyNativeResponsesTurnsIsolateBudgetAndDoNotPenalize(t *testing.T) {
 	account := &auth.Account{DBID: 1, AccessToken: "test-token", PlanType: "pro", AccountID: "ws-busy-turn-test"}
 	store.AddAccount(account)
 	var calls atomic.Int32
-	WebsocketExecuteFunc = func(ctx context.Context, _ *auth.Account, _ []byte, _, _, _ string, _ *DeviceProfileConfig, _ http.Header, _ string) (*http.Response, error) {
+	WebsocketExecuteFunc = func(ctx context.Context, selected *auth.Account, _ []byte, _, _, _ string, _ *DeviceProfileConfig, _ http.Header, _ string) (*http.Response, error) {
+		if selected != account || !HasWSAccountAdmission(ctx, selected) {
+			t.Error("selected account admission missing from native WS upstream attempt")
+		}
 		call := calls.Add(1)
 		if budget := wsBusyWaitBudgetFromContext(ctx); budget == nil || WSBusyWaitRemaining(ctx, limit) != limit {
 			t.Errorf("native upstream call %d remaining = %v (marked=%v), want %v", call, WSBusyWaitRemaining(ctx, limit), budget != nil, limit)

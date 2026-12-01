@@ -110,6 +110,11 @@ func (m *Manager) releaseUnusedChatCapacity(wc *WsConnection) {
 	if wc.session.hasUserContext() || wc.session.PendingCount() != 0 {
 		return
 	}
+	// This request-unique key cannot service a later request without a response binding.
+	if isPrivateOverflowSessionKey(wc.session.ID) {
+		m.discardConnectionFor(wc, closeCapacityReclaim)
+		return
+	}
 	m.capacityMu.Lock()
 	slot := wc.capacitySlot.Load()
 	keep := slot != nil && !slot.released.Load() && wc.IsConnected()

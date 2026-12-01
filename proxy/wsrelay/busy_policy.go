@@ -24,13 +24,19 @@ import (
 //	                                    范围 0~max wait。短请求间隙内空闲的原连接
 //	                                    仍被优先复用，保住连接局部性。
 
-// BusyOverflowSlots 每个 busy session 允许的 overflow 兄弟槽位数。有界且入池复用，
-// 避免同会话高并发时逐请求握手触发上游握手限流。
+// BusyOverflowSlots is the reusable sibling fast path, not the maximum number
+// of concurrent admitted chat requests on this account.
 const BusyOverflowSlots = 2
 
 // busyOverflowKeyInfix 标记 overflow 槽位的 session key；带该标记的 key 自身不再
 // 二次 overflow，防止槽位递归膨胀。
 const busyOverflowKeyInfix = "#ovf-"
+
+const privateOverflowPrefix = "stateless-" + busyOverflowKeyInfix
+
+func isPrivateOverflowSessionKey(key string) bool {
+	return strings.HasPrefix(key, privateOverflowPrefix)
+}
 
 type busyOverflowResult string
 

@@ -5380,7 +5380,7 @@
     "codexWSBusyAcquireMaxWait": "Busy Session Max Wait",
     "codexWSBusyAcquireMaxWaitDesc": "Time a request may spend waiting for busy WS connections across retries (default: 30s). After a timeout, the request can try another eligible account, not the timed-out one. Handshake and generation time are separate.",
     "codexWSBusyOverflowEnabled": "Busy Session Overflow",
-    "codexWSBusyOverflowEnabledDesc": "When queueing outlasts the patience below, reuse or create a bounded sibling connection on the same account and send immediately, removing the fixed ~30s first-token tail. The request's prompt_cache_key is unchanged, so upstream caching is unaffected. Disabled by default.",
+    "codexWSBusyOverflowEnabledDesc": "After the patience interval, try two reusable siblings on the same account. If both are busy or reserved for continuations, an independently executable chat request that holds an account slot can open its own connection. Cache keys and existing bindings are unchanged. Disabled by default.",
     "codexWSBusyPatience": "Overflow Patience",
     "codexWSBusyPatienceDesc": "Seconds to wait for the original connection to go idle before overflowing: requests finishing within a short gap still reuse it and keep connection locality. Default 2s.",
     "codexOverloadPause": "Overload Auto-Pause",
