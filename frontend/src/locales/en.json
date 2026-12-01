@@ -5374,7 +5374,7 @@
     "codexWSSizeRouterEnabled": "Route Oversized Requests to HTTP",
     "codexWSSizeRouterEnabledDesc": "Learns the trigger size from actual WS close 1009 (message too big) events and sends later requests of similar size straight to the HTTP upstream, avoiding the first-token delay of waiting for a doomed WS attempt before the serial fallback. Learned threshold expires after 6 hours and recalibrates. Enabled by default.",
     "codexWSBusyAcquireMaxWait": "Busy Session Max Wait",
-    "codexWSBusyAcquireMaxWaitDesc": "Concurrent requests of the same session queue for the in-use WS connection; once the cumulative wait exceeds this cap the attempt fails and retries on another account. Default 30s.",
+    "codexWSBusyAcquireMaxWaitDesc": "Time a request may spend waiting for busy WS connections across retries (default: 30s). After a timeout, the request can try another eligible account, not the timed-out one. Handshake and generation time are separate.",
     "codexWSBusyOverflowEnabled": "Busy Session Overflow",
     "codexWSBusyOverflowEnabledDesc": "When queueing outlasts the patience below, reuse or create a bounded sibling connection on the same account and send immediately, removing the fixed ~30s first-token tail. The request's prompt_cache_key is unchanged, so upstream caching is unaffected. Disabled by default.",
     "codexWSBusyPatience": "Overflow Patience",

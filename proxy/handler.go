@@ -3928,6 +3928,15 @@ func (h *Handler) waitBeforeRetryWithBudget(ctx context.Context, retryOrdinal, r
 	return h.waitBeforeRetryWithBudgetMode(ctx, retryOrdinal, retryLimit, true, responses...)
 }
 
+func (h *Handler) waitBeforeRetryForRequestError(ctx context.Context, err error, retryOrdinal, retryLimit int, policy database.ContinuousRetryPolicy) bool {
+	if isWsBusyAcquireTimeoutError(err) {
+		// The manager already spent the busy sleep budget. Try another
+		// account immediately; the timed-out account is hard excluded.
+		return ctx.Err() == nil
+	}
+	return h.waitBeforeRetryWithBudget(ctx, retryOrdinal, continuousRetryLimitForRequestError(err, retryLimit, policy))
+}
+
 // waitBeforeRetryWithFirstTokenTimeout preserves the finite TTFT shortcut, but
 // 无限预算必须走统一退避，避免首字超时形成零等待循环。
 func (h *Handler) waitBeforeRetryWithFirstTokenTimeout(ctx context.Context, firstTokenTimeout bool, retryOrdinal, retryLimit int, responses ...*http.Response) bool {
@@ -4166,6 +4175,7 @@ func outputGuardHTTPGateArmed() bool {
 
 // Responses 处理 /v1/responses 请求（原生透传，增强输入验证）
 func (h *Handler) Responses(c *gin.Context) {
+	c.Request = c.Request.WithContext(ensureWSBusyWaitBudget(c.Request.Context()))
 	// 1. 读取请求体
 	handlerStart := time.Now()
 	rawBody, err := readRawRequestBody(c)
@@ -4809,7 +4819,7 @@ func (h *Handler) Responses(c *gin.Context) {
 				log.Printf("OpenAI Responses 上游请求失败 (attempt %d): %v", attempt+1, reqErr)
 				if shouldRetry {
 					rememberContinuousRetryRequestFailure(c.Request.Context(), reqErr)
-					if !h.waitBeforeRetryWithBudget(c.Request.Context(), generalRetries, continuousRetryLimitForRequestError(reqErr, maxRetries, continuousRetryPolicy)) {
+					if !h.waitBeforeRetryForRequestError(c.Request.Context(), reqErr, generalRetries, maxRetries, continuousRetryPolicy) {
 						return
 					}
 					if !h.bindBufferedStickyRetryAffinity(c.Request.Context(), affinityKey, account, proxyURL, stickyRetry, continuousRetryPolicy) {
@@ -5595,7 +5605,7 @@ func (h *Handler) Responses(c *gin.Context) {
 				sendAPIKeyModelRequestQuotaError(c, reqErr)
 				return
 			}
-			timedOut := ttftGuard.TimedOut()
+			timedOut := ttftGuard.TimedOut() && !isWsBusyAcquireTimeoutError(reqErr)
 			ttftGuard.Stop()
 			if timedOut {
 				reqErr = firstTokenTimeoutError(currentFirstTokenTimeout())
@@ -5624,7 +5634,7 @@ func (h *Handler) Responses(c *gin.Context) {
 				h.store.ReportRequestFailure(account, kind, time.Duration(durationMs)*time.Millisecond)
 			}
 			h.store.Release(account)
-			if retryable && !stickyRetry {
+			if retryable && !stickyRetry && !(turnContinuationPinned && kind == upstreamErrorKindWsBusyAcquire) {
 				h.store.UnbindSessionAffinity(affinityKey, account.ID())
 			}
 			if timedOut && shouldRetry {
@@ -5653,7 +5663,7 @@ func (h *Handler) Responses(c *gin.Context) {
 			log.Printf("上游请求失败 (attempt %d): %v", attempt+1, reqErr)
 			if shouldRetry {
 				rememberContinuousRetryRequestFailure(c.Request.Context(), reqErr)
-				if !h.waitBeforeRetryWithBudget(c.Request.Context(), generalRetries, continuousRetryLimitForRequestError(reqErr, maxRetries, continuousRetryPolicy)) {
+				if !h.waitBeforeRetryForRequestError(c.Request.Context(), reqErr, generalRetries, maxRetries, continuousRetryPolicy) {
 					return
 				}
 				if !h.bindBufferedStickyRetryAffinity(c.Request.Context(), affinityKey, account, proxyURL, stickyRetry, continuousRetryPolicy) {
@@ -7441,6 +7451,7 @@ func (h *Handler) ResponsesCompact(c *gin.Context) {
 
 // ChatCompletions 处理 OpenAI Chat Completions 请求，并在流式响应中发送协议保活。
 func (h *Handler) ChatCompletions(c *gin.Context) {
+	c.Request = c.Request.WithContext(ensureWSBusyWaitBudget(c.Request.Context()))
 	// 1. 读取请求体
 	rawBody, err := readRawRequestBody(c)
 	if err != nil {
@@ -7828,7 +7839,7 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 				sendAPIKeyModelRequestQuotaError(c, reqErr)
 				return
 			}
-			timedOut := ttftGuard.TimedOut()
+			timedOut := ttftGuard.TimedOut() && !isWsBusyAcquireTimeoutError(reqErr)
 			ttftGuard.Stop()
 			if timedOut {
 				reqErr = firstTokenTimeoutError(currentFirstTokenTimeout())
@@ -7886,7 +7897,7 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 			log.Printf("上游请求失败 (attempt %d): %v", attempt+1, reqErr)
 			if shouldRetry {
 				rememberContinuousRetryRequestFailure(c.Request.Context(), reqErr)
-				if !h.waitBeforeRetryWithBudget(c.Request.Context(), generalRetries, continuousRetryLimitForRequestError(reqErr, maxRetries, continuousRetryPolicy)) {
+				if !h.waitBeforeRetryForRequestError(c.Request.Context(), reqErr, generalRetries, maxRetries, continuousRetryPolicy) {
 					return
 				}
 				if !h.bindBufferedStickyRetryAffinity(c.Request.Context(), affinityKey, account, proxyURL, stickyRetry, continuousRetryPolicy) {

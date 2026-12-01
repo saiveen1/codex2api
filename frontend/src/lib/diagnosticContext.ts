@@ -252,6 +252,24 @@ export function candidateSamples(value: unknown): { id: number; reason: string }
   }).sort((a, b) => Number(b.reason === 'account_key_denied') - Number(a.reason === 'account_key_denied'))
 }
 
+const overflowLabels = new Map<string, string>([
+  ['disabled', '未启用'], ['not_attempted', '未尝试'], ['slots_busy', '备用连接也在使用中'],
+  ['binding_protected', '备用连接保留给续接请求'], ['capacity', '无可用容量'],
+  ['dial_failed', '新建连接失败'], ['lease_failed', '取得读租约失败'],
+  ['mixed', '多个槽位受不同原因阻塞'], ['overflow_lane', '已在备用槽，不再扩展'],
+])
+
+export function getWSBusyEvidence(event: DiagnosticRecord) {
+  const evidence = diagnosticRecord(diagnosticRecord(event.attempt)?.ws_busy)
+  if (!evidence) return undefined
+  const id = diagnosticString(evidence.connection_id)
+  return {
+    connection: id && /^[1-9]\d{0,19}$/.test(id) ? id : undefined,
+    holder: evidence.holder === 'intelligence_check' ? '降智巡检' : evidence.holder === 'business' ? '业务请求' : '未知',
+    overflow: overflowLabels.get(diagnosticString(evidence.overflow) ?? '') ?? '未知',
+  }
+}
+
 export function getSelectionReason(event: DiagnosticRecord) {
   const reason = event.selection_reason
   return reason === 'fresh' || reason === 'affinity' || reason === 'continuation' || reason === 'overflow' || reason === 'pinned' || reason === 'retained_http_fallback' ? reason : undefined
@@ -289,6 +307,7 @@ export function usageDiagnosticStatus(
     ? { failed: false as const, hasSelection: true as const }
     : { failed: false as const }
   const failure = (label: string) => ({ failed: true as const, label, httpStatus: diagnosticNumber(event?.downstream_http_status) ?? log.status_code })
+  if (log.upstream_error_kind === 'ws_busy_acquire' || diagnosticRecord(event?.attempt)?.transport === 'ws_busy_acquire') return failure('网关 WS 连接等待超时')
   if (!event) return failure(parsed.state === 'legacy' ? '历史未采集' : '诊断详情不可读')
   const error = getDiagnosticError(event)
   const stage = diagnosticString(event.stage)

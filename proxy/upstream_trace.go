@@ -98,6 +98,10 @@ func attachUpstreamTrace(c *gin.Context, store *auth.Store) {
 	if c == nil || c.Request == nil {
 		return
 	}
+	// HTTP handlers also share this marker when tracing was already installed.
+	if ctx := c.Request.Context(); wsBusyWaitBudgetFromContext(ctx) == nil {
+		c.Request = c.Request.WithContext(withNewWSBusyWaitBudget(ctx))
+	}
 	if upstreamTraceFromContext(c.Request.Context()) != nil {
 		return
 	}

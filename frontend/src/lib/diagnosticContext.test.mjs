@@ -14,7 +14,19 @@ import {
   parseDiagnosticContext,
   getUsageResponseTiming,
   getSelectionReason,
+  getWSBusyEvidence,
 } from './diagnosticContext.ts'
+
+test('WS busy evidence is attempt-scoped; old or ordinary failures do not imply a detector', () => {
+  const log = { status_code: 598, upstream_error_kind: 'ws_busy_acquire' }
+  assert.equal(usageDiagnosticStatus(log).label, '网关 WS 连接等待超时')
+  assert.notEqual(usageDiagnosticStatus({ ...log, upstream_error_kind: 'transport' }).label, '网关 WS 连接等待超时')
+  assert.equal(getWSBusyEvidence({ selection_reason: 'affinity' }), undefined)
+  assert.deepEqual(getWSBusyEvidence({ attempt: { ws_busy: { connection_id: '7', holder: 'intelligence_check', overflow: 'binding_protected' } } }),
+    { connection: '7', holder: '降智巡检', overflow: '备用连接保留给续接请求' })
+  assert.deepEqual(getWSBusyEvidence({ attempt: { ws_busy: { connection_id: 'private/key', holder: 'private', overflow: 'toString' } } }),
+    { connection: undefined, holder: '未知', overflow: '未知' })
+})
 
 test('diagnostic context safely distinguishes historical, invalid, and oversized values', () => {
   assert.deepEqual(parseDiagnosticContext(), { state: 'legacy' })

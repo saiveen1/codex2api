@@ -23,7 +23,7 @@ func (e *Executor) acquireContinuation(ctx context.Context, input websocketConti
 		if wc == nil {
 			return nil, nil, "", &proxy.ResponsesContinuationLostError{Reason: "original_connection_unavailable"}
 		}
-		connection, pending, key := e.manager.acquirePreferredConnection(input)
+		connection, pending, key := e.manager.acquirePreferredConnection(ctx, input)
 		if connection != nil {
 			if waited {
 				log.Printf("[WS] 续链等待后复用原连接 account=%d waited_ms=%d", input.accountID, time.Since(start).Milliseconds())

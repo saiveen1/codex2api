@@ -32,6 +32,7 @@ type codexSelectionAttempt struct {
 	started           time.Time
 	failureStatus     int
 	failureKind       string
+	busyEvidence      *wsBusyAcquireError
 	failureDurationMs int
 	logged            bool
 }
@@ -63,7 +64,8 @@ func noteCodexSelectionFailure(c *gin.Context, status int, kind string, viaWebso
 }
 
 func noteCodexSelectionRequestError(c *gin.Context, err error, kind string, viaWebsocket bool) {
-	if currentCodexSelectionAttempt(c) == nil {
+	attempt := currentCodexSelectionAttempt(c)
+	if attempt == nil {
 		return
 	}
 	status, _, ok := continuousRetryHTTPErrorDetails(err)
@@ -73,6 +75,7 @@ func noteCodexSelectionRequestError(c *gin.Context, err error, kind string, viaW
 	if kind == "" {
 		kind = diagnosticTransportKind(err)
 	}
+	attempt.busyEvidence = wsBusyEvidence(err)
 	noteCodexSelectionFailure(c, status, kind, viaWebsocket)
 }
 
@@ -129,6 +132,9 @@ func (h *Handler) finishCodexSelectionAttempt(c *gin.Context, retry bool) {
 		StatusCode: attempt.failureStatus, DurationMs: attempt.failureDurationMs,
 		InternalReason: "dispatch_terminal_diagnostic", UpstreamErrorKind: attempt.failureKind,
 		DiagnosticContext: addCodexSelectionReason("", attempt.reason),
+	}
+	if attempt.busyEvidence != nil {
+		input.DiagnosticContext, _ = sjson.Set(input.DiagnosticContext, "attempt.ws_busy", attempt.busyEvidence)
 	}
 	populateAPIKeyMetaFromContext(c, input)
 	populateClientIPFromRequest(c, input)

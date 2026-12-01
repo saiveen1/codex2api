@@ -13,10 +13,11 @@ import (
 )
 
 type retryAccountExclusions struct {
-	hard        map[int64]bool
-	soft        map[int64]bool
-	transient   map[int64]bool
-	recoverable map[int64]bool
+	hard           map[int64]bool
+	soft           map[int64]bool
+	transient      map[int64]bool
+	recoverable    map[int64]bool
+	wsBusyTimedOut bool
 }
 
 // websocketHTTPFallbackState carries the already-acquired account lease across
@@ -154,6 +155,13 @@ func (r *retryAccountExclusions) MarkTransportFailure(accountID int64, retryLimi
 // been promoted to unlimited by the policy even though the legacy transport
 // classifier only sees a generic dial error.
 func (r *retryAccountExclusions) MarkRequestFailure(accountID int64, err error, retryLimit int, policies ...database.ContinuousRetryPolicy) {
+	if isWsBusyAcquireTimeoutError(err) {
+		r.MarkHard(accountID)
+		if r != nil && accountID != 0 {
+			r.wsBusyTimedOut = true
+		}
+		return
+	}
 	if isExplicitUpstreamCyberPolicyError(err) {
 		r.MarkHard(accountID)
 		return
@@ -622,6 +630,14 @@ func (h *Handler) nextRetryAccountWithGuard(ctx context.Context, affinityKey str
 		}
 		if h.codexPlanExcludesPool(apiKeyID, opts) {
 			return nil, "", auth.SessionAffinityGuard{}, nil
+		}
+		// Busy timeouts are hard exclusions for this request. If no eligible
+		// account remains even after ignoring resettable exclusions, queueing
+		// cannot let this request try the timed-out accounts again. Still wait
+		// normally when another eligible account merely has no free slot.
+		if exclusions != nil && exclusions.wsBusyTimedOut &&
+			!h.store.HasDispatchCandidate(affinityKey, apiKeyID, exclusions.forHardSelection(), filter, preserveBinding, policy) {
+			return nil, "", auth.SessionAffinityGuard{}, ctx.Err()
 		}
 		h.store.TriggerDispatchStateReconcileAsync()
 		// When this request's own soft/transient exclusions are all that stand

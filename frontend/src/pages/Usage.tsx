@@ -889,7 +889,7 @@ function UsageStatusCode({ log, diagnostic, onFilterStatus, onSearchRequest }: {
     } />}
   </span>
   return <DiagnosticDetailsButton log={log} onSearchRequest={onSearchRequest} trigger={
-    <button type="button" className={cn(triggerClass, 'flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5 py-1')} aria-label={`HTTP ${code}，${diagnostic.label}，查看诊断详情`} title={t('usage.statusErrorDetails')}>
+    <button type="button" className={cn(triggerClass, 'flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5 py-1')} aria-label={`${code === 598 && log.internal_reason === 'dispatch_terminal_diagnostic' ? '内部尝试' : 'HTTP'} ${code}，${diagnostic.label}，查看诊断详情`} title={t('usage.statusErrorDetails')}>
       {badge}<span className="min-w-0 max-w-[12rem] whitespace-normal break-words text-[11px] font-medium leading-snug text-foreground">{diagnostic.label}</span>
     </button>
   } />

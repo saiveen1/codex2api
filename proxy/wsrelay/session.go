@@ -56,6 +56,25 @@ const (
 
 // ==================== Pending 请求管理 ====================
 
+type pendingOwner uint8
+
+const (
+	pendingOwnerUnknown pendingOwner = iota
+	pendingOwnerBusiness
+	pendingOwnerIntelligenceCheck
+)
+
+func (owner pendingOwner) String() string {
+	switch owner {
+	case pendingOwnerBusiness:
+		return "business"
+	case pendingOwnerIntelligenceCheck:
+		return "intelligence_check"
+	default:
+		return "unknown"
+	}
+}
+
 // PendingRequest 等待响应的请求
 type PendingRequest struct {
 	// 请求 ID
@@ -78,6 +97,9 @@ type PendingRequest struct {
 
 	// 取消函数
 	Cancel context.CancelFunc
+
+	// Immutable after insertion into Session.pending; never stores request metadata.
+	owner pendingOwner
 
 	// 关闭标志，防止重复关闭
 	closed  bool
@@ -185,7 +207,12 @@ func (s *Session) IsConnected() bool {
 
 // AddPendingRequest 添加等待请求
 func (s *Session) AddPendingRequest(sessionID string) *PendingRequest {
+	return s.addPendingRequest(sessionID, pendingOwnerUnknown)
+}
+
+func (s *Session) addPendingRequest(sessionID string, owner pendingOwner) *PendingRequest {
 	pr := NewPendingRequest(sessionID)
+	pr.owner = owner
 	s.pending.Store(pr.RequestID, pr)
 	return pr
 }
@@ -221,6 +248,25 @@ func (s *Session) PendingCount() int {
 		return true
 	})
 	return count
+}
+
+// busyHolder snapshots the pending owner and presence together. A connection
+// normally has a single read lease; ambiguous ownership is reported as unknown.
+func (s *Session) busyHolder() (pendingOwner, bool) {
+	if s == nil {
+		return pendingOwnerUnknown, false
+	}
+	owner, busy := pendingOwnerUnknown, false
+	s.pending.Range(func(_, value any) bool {
+		next := value.(*PendingRequest).owner
+		if busy && owner != next {
+			owner = pendingOwnerUnknown
+			return false
+		}
+		owner, busy = next, true
+		return owner != pendingOwnerUnknown
+	})
+	return owner, busy
 }
 
 // DeliverResponse 投递响应到等待请求

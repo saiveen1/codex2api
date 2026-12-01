@@ -16,7 +16,8 @@ func WithCodexDetectorRequest(ctx context.Context) context.Context {
 	return context.WithValue(ctx, codexDetectorRequestKey{}, true)
 }
 
-func isCodexDetectorRequest(ctx context.Context) bool {
+// IsCodexDetectorRequest identifies admin intelligence probes on the local transport.
+func IsCodexDetectorRequest(ctx context.Context) bool {
 	if ctx == nil {
 		return false
 	}

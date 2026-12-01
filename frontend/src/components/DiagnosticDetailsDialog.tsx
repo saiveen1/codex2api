@@ -19,6 +19,7 @@ import {
   getDispatchDecision,
   getErrorAttempt,
   getSelectionReason,
+  getWSBusyEvidence,
   usageDiagnosticStatus,
   parseDiagnosticContext,
   type DiagnosticContextParseResult,
@@ -492,6 +493,7 @@ function DiagnosticDetailsContent({ log, actions }: { log: UsageLog; actions: Re
 
   const event = parsed.event
   const selection = getSelectionReason(event)
+  const busy = getWSBusyEvidence(event)
   const attempt = diagnosticRecord(event.attempt)
   const error = getDiagnosticError(event)
   const scopes = getDiagnosticRequestScopes(event)
@@ -513,7 +515,7 @@ function DiagnosticDetailsContent({ log, actions }: { log: UsageLog; actions: Re
     ['kind', diagnosticString(event.kind) ?? log.upstream_error_kind],
     ['outcome', formatEnum('outcome', event.outcome)],
     ['outcome status', text(event.outcome_status)],
-    ['downstream HTTP status', text(event.downstream_http_status, log.status_code ? String(log.status_code) : '—')],
+    ['downstream HTTP status', text(event.downstream_http_status, log.status_code && log.upstream_error_kind !== 'ws_busy_acquire' ? String(log.status_code) : '—')],
     ['duration', formatMilliseconds(event.duration_ms ?? log.duration_ms)],
     ['first token', formatMilliseconds(event.first_token_ms ?? log.first_token_ms)],
   ].filter(([, value]) => value !== '—')
@@ -523,6 +525,11 @@ function DiagnosticDetailsContent({ log, actions }: { log: UsageLog; actions: Re
     <div className="space-y-3">
       {attemptBadges}
       <DispatchOverview log={log} event={event} />
+      {busy && <section className="space-y-1 rounded-lg border border-border p-3 text-sm">
+        <p className="font-semibold">网关 WS 连接等待超时</p>
+        <p>超时时的占用来源：{busy.holder}{busy.connection && ` · 进程内连接 #${busy.connection}`}</p>
+        <p>备用连接：{busy.overflow}</p>
+      </section>}
       {log.account_id > 0 && <section className="space-y-1 rounded-lg border border-border p-3 text-sm">
         <p className="font-semibold">{selection ? t(`accounts.selectionReason.${selection}`) : t('accounts.selectionUnrecorded')}</p>
         <p>{log.attempt_index > 0 ? t('accounts.selectedAttempt', { index: log.attempt_index, id: log.account_id }) : t('opsErrors.accountReference', { id: log.account_id })}</p>
@@ -607,6 +614,7 @@ export function DiagnosticDetailsButton({ log, className, size = 'xs', variant =
   const event = parsed?.state === 'valid' ? parsed.event : undefined
   const requestId = diagnosticString(event?.request_id) ?? log.request_id
   const httpStatus = diagnosticNumber(event?.downstream_http_status) ?? log.status_code
+  const internalAttempt = log.internal_reason === 'dispatch_terminal_diagnostic' && httpStatus === 598 && diagnosticNumber(event?.downstream_http_status) === undefined
   const outcomeStatus = diagnosticNumber(event?.outcome_status)
   return (
     <Dialog open={open} onOpenChange={setOpen}>
@@ -619,7 +627,7 @@ export function DiagnosticDetailsButton({ log, className, size = 'xs', variant =
       <DialogContent className="grid-cols-[minmax(0,1fr)] motion-reduce:animate-none sm:max-w-3xl">
         <DialogHeader className="pr-5 text-left">
           <DialogTitle>诊断详情</DialogTitle>
-          <DialogDescription>HTTP {httpStatus}{outcomeStatus && outcomeStatus !== httpStatus ? ` · 业务终态 ${outcomeStatus}` : ''} · 仅显示安全诊断元数据</DialogDescription>
+          <DialogDescription>{internalAttempt ? '内部尝试' : 'HTTP'} {httpStatus}{outcomeStatus && outcomeStatus !== httpStatus ? ` · 业务终态 ${outcomeStatus}` : ''} · 仅显示安全诊断元数据</DialogDescription>
         </DialogHeader>
         <DiagnosticDetailsContent log={log} actions={
           <DiagnosticActions key={requestId} requestId={requestId} keyId={log.api_key_id} onSearchRequest={onSearchRequest ? (id) => { setOpen(false); onSearchRequest(id) } : undefined} />

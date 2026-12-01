@@ -5363,7 +5363,7 @@
     "codexWSSizeRouterEnabled": "超大请求直发 HTTP",
     "codexWSSizeRouterEnabledDesc": "从实际发生的 WS 1009（帧过大）中学习触发体积，后续同量级请求直接首发 HTTP 上游，避免先等 WS 必败再串行降级的首字延迟。学习结果 6 小时过期后自动重新校准。默认开启。",
     "codexWSBusyAcquireMaxWait": "busy 会话等待上限",
-    "codexWSBusyAcquireMaxWaitDesc": "同一会话的并发请求会排队等待占用中的 WS 连接空闲，累计等待超过该上限后报错并换号重试。默认 30 秒。",
+    "codexWSBusyAcquireMaxWaitDesc": "单个请求跨重试共享的 WS 忙连接排队时间，默认 30 秒。等满后避开已超时的账号；仅在仍有其他合适账号时继续。此上限不包含握手和模型生成耗时。",
     "codexWSBusyOverflowEnabled": "busy 会话溢出兄弟连接",
     "codexWSBusyOverflowEnabledDesc": "排队超过下方短等待仍未空闲时，在同账号上复用或新建有界的兄弟连接立即发出请求，消除固定约 30 秒的首字长尾。请求的 prompt_cache_key 不变，上游缓存不受影响。默认关闭。",
     "codexWSBusyPatience": "溢出前短等待",

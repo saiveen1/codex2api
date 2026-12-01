@@ -23,6 +23,7 @@ type diagnosticAttempt struct {
 	Index           int                     `json:"index"`
 	HTTPStatus      int                     `json:"http_status,omitempty"`
 	Transport       string                  `json:"transport,omitempty"`
+	WSBusy          *wsBusyAcquireError     `json:"ws_busy,omitempty"`
 	Protocol        string                  `json:"protocol,omitempty"`
 	RequestEncoding string                  `json:"request_encoding,omitempty"`
 	RequestCapture  string                  `json:"request_capture,omitempty"`
@@ -91,6 +92,8 @@ func diagnosticBase(ctx context.Context, event, stage string) diagnosticEvent {
 
 func diagnosticTransportKind(err error) string {
 	switch {
+	case wsBusyEvidence(err) != nil:
+		return upstreamErrorKindWsBusyAcquire
 	case errors.Is(err, context.Canceled):
 		return "canceled"
 	case errors.Is(err, context.DeadlineExceeded):
@@ -140,6 +143,7 @@ func noteDiagnosticDispatch(ctx context.Context, resp *http.Response, err error,
 			a.current.diagnostic.Error.Source = "upstream_handshake"
 		} else if err != nil {
 			a.current.diagnostic.Transport = diagnosticTransportKind(err)
+			a.current.diagnostic.WSBusy = wsBusyEvidence(err)
 		}
 	}
 	if failed {

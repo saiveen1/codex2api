@@ -6,12 +6,14 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/codex2api/auth"
+	"github.com/codex2api/proxy"
 	"github.com/codex2api/security"
 	"github.com/gorilla/websocket"
 )
@@ -57,8 +59,9 @@ type WsConnection struct {
 	// 连接状态
 	state atomic.Int32
 
-	capacitySlot atomic.Pointer[connectionCapacitySlot]
-	closeCause   atomic.Pointer[connectionCloseCause]
+	capacitySlot           atomic.Pointer[connectionCapacitySlot]
+	closeCause             atomic.Pointer[connectionCloseCause]
+	busyDiagnosticSequence atomic.Uint64
 
 	// 最后业务使用时间，心跳和空闲元数据不续期。
 	lastUsed atomic.Int64
@@ -151,6 +154,20 @@ func NewWsConnection(conn *websocket.Conn, session *Session, wsURL string) *WsCo
 	wc.lastUsed.Store(time.Now().UnixNano())
 	wc.state.Store(int32(StateConnected))
 	return wc
+}
+
+var busyConnectionSequence atomic.Uint64
+
+// busyConnectionID is assigned to the socket wrapper, not its reusable pool key.
+func (wc *WsConnection) busyConnectionID() string {
+	id := wc.busyDiagnosticSequence.Load()
+	if id == 0 {
+		id = busyConnectionSequence.Add(1)
+		if !wc.busyDiagnosticSequence.CompareAndSwap(0, id) {
+			id = wc.busyDiagnosticSequence.Load()
+		}
+	}
+	return strconv.FormatUint(id, 10)
 }
 
 // Touch 同步更新连接和会话的最后业务使用时间。
@@ -574,6 +591,8 @@ func (m *Manager) AcquireConnection(
 	var waited time.Duration
 	var createLeaseFailures int
 	var busyOverflowAttempted bool
+	var overflow busyOverflowResult
+	owner := pendingOwnerForContext(ctx)
 
 	for {
 		// 先取唤醒信号再检查池状态：检查之后发生的释放/销毁一定会关闭这个 channel。
@@ -593,7 +612,7 @@ func (m *Manager) AcquireConnection(
 						lock.Unlock()
 						continue
 					}
-					pr, leaseErr := m.addPendingAndBeginReadLease(wc, sessionKey, kind)
+					pr, leaseErr := m.addPendingAndBeginReadLease(wc, sessionKey, kind, owner)
 					if leaseErr == nil {
 						wc.account = account
 						wc.Touch()
@@ -615,37 +634,55 @@ func (m *Manager) AcquireConnection(
 				lock.Unlock()
 				continue
 			}
-			if wc.session != nil && wc.session.PendingCount() > 0 {
+			if holder, busy := wc.session.busyHolder(); busy {
 				lock.Unlock()
-				// 连接被同 session 的前一个请求占用：指数退避轮询等待其空闲，
-				// 累计等待超过上限则返回错误，避免无界阻塞与固定间隔空转抢锁。
-				// 到龄连接也会走到这里等在途请求结束，结束后下一轮循环轮转重建。
-				//
-				// 短等待(patience)后可溢出到同账号的兄弟槽位（issue #413，默认关闭）：
-				// 前一请求长时间流式输出时，同会话的并发请求不再等满整个上限。
-				// 只尝试一次；失败（容量满/拨号失败）回落到继续等待，最坏情况与关闭时一致。
-				if !busyOverflowAttempted && busyOverflowEnabled() && waited >= busyOverflowPatience() && !isBusyOverflowSessionKey(sessionKey) {
-					busyOverflowAttempted = true
-					if owc, opr, ok := m.tryAcquireBusyOverflow(ctx, account, wsURL, sessionKey, headers, proxyOverride); ok {
-						log.Printf("[WS] busy session 溢出到同账号兄弟连接 (account=%d, waited=%s)", account.ID(), waited.Round(time.Millisecond))
-						return owc, opr, nil
+				// 只有在途请求占用连接时才受等待预算约束；其它选连路径不受影响。
+				if err := ctx.Err(); err != nil {
+					return nil, nil, err
+				}
+				if !busyOverflowAttempted {
+					switch {
+					case !busyOverflowEnabled():
+						overflow = busyOverflowDisabled
+					case isBusyOverflowSessionKey(sessionKey):
+						overflow = busyOverflowLane
+					case waited < busyOverflowPatience():
+						overflow = busyOverflowNotAttempted
+					default:
+						busyOverflowAttempted = true
+						owc, opr, result := m.tryAcquireBusyOverflow(ctx, account, wsURL, sessionKey, headers, proxyOverride)
+						if owc != nil {
+							log.Printf("[WS] busy session 溢出到同账号兄弟连接 (account=%d, waited=%s)", account.ID(), waited.Round(time.Millisecond))
+							return owc, opr, nil
+						}
+						overflow = result
+						// 溢出期间原连接可能已空闲或被替换；先重新选连，再检查预算。
+						continue
 					}
 				}
-				if maxWait := busyAcquireMaxWait(); waited >= maxWait {
-					return nil, nil, fmt.Errorf("acquire websocket connection timed out after %s waiting for busy session", maxWait)
+				maxWait := busyAcquireMaxWait()
+				remaining := min(maxWait-waited, proxy.WSBusyWaitRemaining(ctx, maxWait))
+				if remaining <= 0 {
+					return nil, nil, proxy.NewWSBusyAcquireError(maxWait, wc.busyConnectionID(), holder.String(), string(overflow))
 				}
-				// 在途请求结束（RemovePendingRequest）或连接被销毁时立即唤醒，退避只是兜底。
-				slept, waitErr := waitForAccountChange(ctx, wake, wait)
+				// 在途请求结束或连接被销毁时立即唤醒，且退避不能超过剩余预算。
+				slept, waitErr := waitForAccountChange(ctx, wake, min(wait, remaining))
+				waited += slept
+				proxy.ChargeWSBusyWait(ctx, slept)
 				if waitErr != nil {
 					return nil, nil, waitErr
 				}
-				waited += slept
 				if wait < AcquireMaxBackoff {
 					wait *= 2
 					if wait > AcquireMaxBackoff {
 						wait = AcquireMaxBackoff
 					}
 				}
+				continue
+			}
+			// Pending 可能在首次复用检查后刚释放，不应丢弃已可复用的连接。
+			if canReuseConnection(wc) {
+				lock.Unlock()
 				continue
 			}
 			m.DiscardConnection(wc)
@@ -672,7 +709,7 @@ func (m *Manager) AcquireConnection(
 		if m.afterConnectionStored != nil {
 			m.afterConnectionStored(wc)
 		}
-		pr, leaseErr := m.addPendingAndBeginReadLease(wc, sessionKey, kind)
+		pr, leaseErr := m.addPendingAndBeginReadLease(wc, sessionKey, kind, owner)
 		if leaseErr == nil {
 			if earlyErr := wc.waitForEarlyReadFailure(ctx, newConnectionReadFailureGrace); earlyErr != nil {
 				wc.session.RemovePendingRequest(pr.RequestID)
@@ -718,12 +755,14 @@ func (m *Manager) tryAcquireBusyOverflow(
 	baseSessionKey string,
 	headers http.Header,
 	proxyOverride string,
-) (*WsConnection, *PendingRequest, bool) {
+) (*WsConnection, *PendingRequest, busyOverflowResult) {
 	proxyURL := requestProxyKey(ctx, account, proxyOverride)
 	kind := requestConnectionCapacityKind(ctx)
 	accountLimit := connectionLimit(kind)
 	accountLock, releaseAccountLock := m.accountLock(account.ID())
 	defer releaseAccountLock()
+	owner := pendingOwnerForContext(ctx)
+	var result busyOverflowResult
 	for i := 1; i <= BusyOverflowSlots; i++ {
 		slotSession := fmt.Sprintf("%s%s%d", baseSessionKey, busyOverflowKeyInfix, i)
 		key := m.poolKey(account.ID(), wsURL, slotSession, proxyURL)
@@ -734,6 +773,7 @@ func (m *Manager) tryAcquireBusyOverflow(
 			wc := v.(*WsConnection)
 			if canReuseConnection(wc) {
 				if m.hasLiveResponseBinding(wc) {
+					result = result.merge(busyOverflowBindingProtected)
 					lock.Unlock()
 					continue
 				}
@@ -741,16 +781,21 @@ func (m *Manager) tryAcquireBusyOverflow(
 					accountLock.Lock()
 					current, exists := m.connections.Load(key)
 					if exists && current == wc && canReuseConnection(wc) && !m.hasLiveResponseBinding(wc) {
-						pr, leaseErr := m.addPendingAndBeginReadLease(wc, slotSession, kind)
+						pr, leaseErr := m.addPendingAndBeginReadLease(wc, slotSession, kind, owner)
 						if leaseErr == nil {
 							wc.account = account
 							wc.Touch()
 							m.trimIdleAccountConnections(account.ID(), connectionLimit(connectionBudgetKind(wc)), wc)
 							accountLock.Unlock()
 							lock.Unlock()
-							return wc, pr, true
+							return wc, pr, ""
 						}
 						m.discardAcquisitionFailure(wc, leaseErr)
+						result = result.merge(busyOverflowLeaseFailed)
+					} else if exists && current == wc && m.hasLiveResponseBinding(wc) {
+						result = result.merge(busyOverflowBindingProtected)
+					} else {
+						result = result.merge(busyOverflowSlotsBusy)
 					}
 					accountLock.Unlock()
 					lock.Unlock()
@@ -759,6 +804,7 @@ func (m *Manager) tryAcquireBusyOverflow(
 				m.discardConnectionFor(wc, closeProbeFailed)
 			} else if wc.session != nil && wc.session.PendingCount() > 0 {
 				// 兄弟槽位也在忙：换下一个槽位
+				result = result.merge(busyOverflowSlotsBusy)
 				lock.Unlock()
 				continue
 			} else {
@@ -768,6 +814,7 @@ func (m *Manager) tryAcquireBusyOverflow(
 		}
 		accountLock.Lock()
 		if _, ok := m.connections.Load(key); ok {
+			result = result.merge(busyOverflowSlotsBusy)
 			accountLock.Unlock()
 			lock.Unlock()
 			continue
@@ -777,20 +824,19 @@ func (m *Manager) tryAcquireBusyOverflow(
 			// 账号连接容量已满：不为 overflow 挤占更多连接，放弃降级回到等待
 			accountLock.Unlock()
 			lock.Unlock()
-			return nil, nil, false
+			return nil, nil, busyOverflowCapacity
 		}
 		accountLock.Unlock()
 		wc, err := m.createConnection(ctx, connectionDialRequest{account: account, url: wsURL, sessionKey: slotSession, headers: headers, proxyOverride: proxyOverride, capacity: capacity})
 		if err != nil {
 			lock.Unlock()
-			log.Printf("[WS] busy overflow 新建连接失败，回落等待原连接 (account=%d): %v", account.ID(), err)
-			return nil, nil, false
+			return nil, nil, busyOverflowDialFailed
 		}
 		m.connections.Store(key, wc)
 		if m.afterConnectionStored != nil {
 			m.afterConnectionStored(wc)
 		}
-		pr, leaseErr := m.addPendingAndBeginReadLease(wc, slotSession, kind)
+		pr, leaseErr := m.addPendingAndBeginReadLease(wc, slotSession, kind, owner)
 		if leaseErr == nil {
 			if earlyErr := wc.waitForEarlyReadFailure(ctx, newConnectionReadFailureGrace); earlyErr != nil {
 				wc.session.RemovePendingRequest(pr.RequestID)
@@ -800,15 +846,15 @@ func (m *Manager) tryAcquireBusyOverflow(
 		if leaseErr != nil {
 			m.DiscardConnection(wc)
 			lock.Unlock()
-			return nil, nil, false
+			return nil, nil, busyOverflowLeaseFailed
 		}
 		lock.Unlock()
 		if fn := m.getOnConnected(); fn != nil {
 			fn(account.ID(), wc.session)
 		}
-		return wc, pr, true
+		return wc, pr, ""
 	}
-	return nil, nil, false
+	return nil, nil, result
 }
 
 // StatelessConnectionSlots 无显式会话的请求在每个 (account, cacheKey) 维度下
@@ -841,6 +887,7 @@ func (m *Manager) AcquireReusableConnection(
 	proxyURL := requestProxyKey(ctx, account, proxyOverride)
 	kind := requestConnectionCapacityKind(ctx)
 	accountLimit := connectionLimit(kind)
+	owner := pendingOwnerForContext(ctx)
 	if slots < 1 || slots > statelessConnectionSlots() {
 		slots = statelessConnectionSlots()
 	}
@@ -868,7 +915,7 @@ func (m *Manager) AcquireReusableConnection(
 						lock.Unlock()
 						continue
 					}
-					pr, leaseErr := m.addPendingAndBeginReadLease(wc, slotSession, kind)
+					pr, leaseErr := m.addPendingAndBeginReadLease(wc, slotSession, kind, owner)
 					if leaseErr == nil {
 						wc.account = account
 						wc.Touch()
@@ -922,7 +969,7 @@ func (m *Manager) AcquireReusableConnection(
 		if m.afterConnectionStored != nil {
 			m.afterConnectionStored(wc)
 		}
-		pr, leaseErr := m.addPendingAndBeginReadLease(wc, slotSession, kind)
+		pr, leaseErr := m.addPendingAndBeginReadLease(wc, slotSession, kind, owner)
 		if leaseErr == nil {
 			if earlyErr := wc.waitForEarlyReadFailure(ctx, newConnectionReadFailureGrace); earlyErr != nil {
 				wc.session.RemovePendingRequest(pr.RequestID)
@@ -948,18 +995,37 @@ func (m *Manager) AcquireReusableConnection(
 	return wc, pr, fallbackKey, err
 }
 
+func pendingOwnerForContext(ctx context.Context) pendingOwner {
+	if ctx == nil {
+		return pendingOwnerUnknown
+	}
+	if proxy.IsCodexDetectorRequest(ctx) {
+		return pendingOwnerIntelligenceCheck
+	}
+	// Executor requests carry this marker; low-level callers without a known
+	// request context (including AcquirePreferredConnection) remain anonymous.
+	if _, ok := ctx.Value(connectionCapacityContextKey{}).(connectionCapacityKind); ok {
+		return pendingOwnerBusiness
+	}
+	return pendingOwnerUnknown
+}
+
 // addPendingAndBeginReadLease keeps the Session reservation and the pump lease
 // atomic from an acquire caller's perspective. On failure it rolls the pending
 // request back; the caller discards the unusable connection while holding its
 // pool-key acquisition lock.
-func (m *Manager) addPendingAndBeginReadLease(wc *WsConnection, sessionKey string, kind connectionCapacityKind) (*PendingRequest, error) {
+func (m *Manager) addPendingAndBeginReadLease(wc *WsConnection, sessionKey string, kind connectionCapacityKind, owners ...pendingOwner) (*PendingRequest, error) {
 	if wc == nil || wc.session == nil {
 		return nil, fmt.Errorf("begin websocket read lease: connection has no session")
 	}
 	if err := m.ensureConnectionBudget(wc, kind); err != nil {
 		return nil, err
 	}
-	pr := wc.session.AddPendingRequest(sessionKey)
+	owner := pendingOwnerUnknown
+	if len(owners) > 0 {
+		owner = owners[0]
+	}
+	pr := wc.session.addPendingRequest(sessionKey, owner)
 	if err := wc.BeginReadLease(pr.RequestID); err != nil {
 		wc.session.RemovePendingRequest(pr.RequestID)
 		return nil, fmt.Errorf("reserve websocket connection: %w", err)
@@ -1213,10 +1279,10 @@ func (m *Manager) lookupResponseConn(responseID string, accountID int64, apiKey 
 // 成功返回 (连接, pendingRequest, 池内 sessionKey)；绑定失效或连接忙时返回 nil，
 // 此单次尝试保留兼容入口；生产续链通过 acquireContinuation 有界等待。
 func (m *Manager) AcquirePreferredConnection(responseID string, accountID int64, apiKey string) (*WsConnection, *PendingRequest, string) {
-	return m.acquirePreferredConnection(websocketContinuation{responseID: responseID, accountID: accountID, apiKey: apiKey})
+	return m.acquirePreferredConnection(nil, websocketContinuation{responseID: responseID, accountID: accountID, apiKey: apiKey})
 }
 
-func (m *Manager) acquirePreferredConnection(input websocketContinuation) (*WsConnection, *PendingRequest, string) {
+func (m *Manager) acquirePreferredConnection(ctx context.Context, input websocketContinuation) (*WsConnection, *PendingRequest, string) {
 	accountID := input.accountID
 	wc, sessionKey := m.lookupContinuationConn(input)
 	if wc == nil {
@@ -1250,7 +1316,7 @@ func (m *Manager) acquirePreferredConnection(input websocketContinuation) (*WsCo
 	if current != wc || !canReuseConnection(wc) {
 		return nil, nil, ""
 	}
-	pr, err := m.addPendingAndBeginReadLease(wc, sessionKey, capacityChat)
+	pr, err := m.addPendingAndBeginReadLease(wc, sessionKey, capacityChat, pendingOwnerForContext(ctx))
 	if err != nil {
 		m.discardAcquisitionFailure(wc, err)
 		return nil, nil, ""

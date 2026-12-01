@@ -32,6 +32,29 @@ const BusyOverflowSlots = 2
 // 二次 overflow，防止槽位递归膨胀。
 const busyOverflowKeyInfix = "#ovf-"
 
+type busyOverflowResult string
+
+const (
+	busyOverflowDisabled         busyOverflowResult = "disabled"
+	busyOverflowNotAttempted     busyOverflowResult = "not_attempted"
+	busyOverflowSlotsBusy        busyOverflowResult = "slots_busy"
+	busyOverflowBindingProtected busyOverflowResult = "binding_protected"
+	busyOverflowCapacity         busyOverflowResult = "capacity"
+	busyOverflowDialFailed       busyOverflowResult = "dial_failed"
+	busyOverflowLeaseFailed      busyOverflowResult = "lease_failed"
+	busyOverflowMixed            busyOverflowResult = "mixed"
+	busyOverflowLane             busyOverflowResult = "overflow_lane"
+)
+
+// A terminal overflow failure is returned directly. For a completed slot scan,
+// combine distinct reasons instead of making the diagnostic depend on slot order.
+func (r busyOverflowResult) merge(next busyOverflowResult) busyOverflowResult {
+	if r == "" || r == next {
+		return next
+	}
+	return busyOverflowMixed
+}
+
 // busyAcquireMaxWait 返回 busy/容量等待的累计上限（RuntimeSettings 已做 1~300s 钳位）。
 func busyAcquireMaxWait() time.Duration {
 	return time.Duration(proxy.CurrentRuntimeSettings().CodexWSBusyMaxWaitSec) * time.Second

@@ -17,6 +17,7 @@ import (
 	"github.com/codex2api/auth"
 	"github.com/codex2api/proxy"
 	"github.com/codex2api/proxy/internal/jsonbody"
+	"github.com/google/uuid"
 	"github.com/gorilla/websocket"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
@@ -217,8 +218,19 @@ func (e *Executor) ExecuteRequestViaWebsocket(
 		// A pooled handshake must belong to the same mapped conversation/thread.
 		poolSessionID = proxy.ScopeCodexFingerprintTransportKey(poolSessionID, account, ginHeaders)
 		baseKey = proxy.ScopeCodexFingerprintTransportKey(baseKey, account, ginHeaders)
-		if proxy.IsStatelessWebsocketSessionID(sessionID) && baseKey != "" && !statelessOneShotEnabled() {
-			wc, pr, poolSessionID, err2 = e.manager.AcquireReusableConnection(ctx, account, wsURL, baseKey, sessionID, statelessConnectionSlots(), headers, proxyOverride)
+		stateless := proxy.IsStatelessWebsocketSessionID(sessionID)
+		fallbackKey := sessionID
+		if proxy.IsCodexDetectorRequest(ctx) {
+			stateless = stateless || strings.TrimSpace(sessionID) == ""
+			baseKey, poolSessionID = detectorPoolKeys(baseKey, poolSessionID, stateless)
+			fallbackKey = poolSessionID
+		} else {
+			baseKey = escapeDetectorPoolKey(baseKey)
+			poolSessionID = escapeDetectorPoolKey(poolSessionID)
+			fallbackKey = escapeDetectorPoolKey(fallbackKey)
+		}
+		if stateless && baseKey != "" && !statelessOneShotEnabled() {
+			wc, pr, poolSessionID, err2 = e.manager.AcquireReusableConnection(ctx, account, wsURL, baseKey, fallbackKey, statelessConnectionSlots(), headers, proxyOverride)
 		} else {
 			wc, pr, err2 = e.manager.AcquireConnection(ctx, account, wsURL, poolSessionID, headers, proxyOverride)
 		}
@@ -294,6 +306,32 @@ func (e *Executor) ExecuteRequestViaWebsocket(
 		upstreamUserAgent: wc.upstreamUserAgent,
 		upstreamVersion:   wc.upstreamVersion,
 	}, nil
+}
+
+// Reserved local namespace; never used to prepare upstream headers or frames.
+const detectorPoolPrefix = "\x00codex-detector:"
+const detectorOneShotPrefix = "stateless-" + detectorPoolPrefix
+
+func detectorPoolKeys(baseKey, sessionKey string, stateless bool) (string, string) {
+	if baseKey != "" {
+		baseKey = detectorPoolPrefix + "base:" + baseKey
+	}
+	if stateless {
+		// Preserve one-shot cleanup and never reuse a fallback across requests.
+		return baseKey, detectorOneShotPrefix + uuid.NewString()
+	}
+	return baseKey, detectorPoolPrefix + "session:" + sessionKey
+}
+
+func escapeDetectorPoolKey(key string) string {
+	// Escape the marker on ordinary keys, even if supplied by the caller.
+	if strings.HasPrefix(key, "\x00") {
+		return "\x00" + key
+	}
+	if strings.HasPrefix(key, "stateless-\x00") {
+		return "stateless-\x00" + strings.TrimPrefix(key, "stateless-")
+	}
+	return key
 }
 
 func actualWebsocketPoolSessionID(wc *WsConnection, fallback string) string {

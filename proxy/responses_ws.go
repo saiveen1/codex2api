@@ -314,6 +314,8 @@ func stripNewAPIPolicyWebSocketEventID(payload []byte) ([]byte, string) {
 // 帧并保留连接，需要关闭连接的致命失败才返回 close error。
 func (h *Handler) forwardResponsesWebSocketTurn(c *gin.Context, conn *websocket.Conn, rawPayload []byte, policyEventID string, options *responsesWSForwardOptions) (returnErr error) {
 	resetUpstreamRequestTrace(c)
+	// The lane's parent context belongs to the connection; each turn owns a fresh budget.
+	c.Request = c.Request.WithContext(withNewWSBusyWaitBudget(c.Request.Context()))
 	defer finishRequestDiagnostic(c, nil, false)
 	defer releasePromptRequestFrameBody(c)
 	reservation, admitted := security.TryAcquireRequestMemory(int64(len(rawPayload)))
@@ -900,7 +902,7 @@ func (h *Handler) forwardResponsesWebSocketTurn(c *gin.Context, conn *websocket.
 				// A model-specific budget must not close the connection for other models.
 				return writeResponsesWSErrorForContext(c, conn, quotaErr.apiErr)
 			}
-			timedOut := ttftGuard.TimedOut()
+			timedOut := ttftGuard.TimedOut() && !isWsBusyAcquireTimeoutError(reqErr)
 			ttftGuard.Stop()
 			if timedOut {
 				reqErr = firstTokenTimeoutError(currentFirstTokenTimeout())
@@ -921,7 +923,7 @@ func (h *Handler) forwardResponsesWebSocketTurn(c *gin.Context, conn *websocket.
 			shouldRetry := retryEnabled && retryable && shouldRetryRequestError(reqErr, &generalRetries, maxRetries, continuousRetryPolicy)
 			// 传输类失败粘滞同号重试:不记账号失败、不解绑亲和、不硬排除(issue #331)
 			stickyRetry := h.shouldStickyTransportRetry(reqErr, kind, timedOut, shouldRetry, continuousRetryPolicy)
-			if retryable && kind != "" && !(timedOut && shouldRetry) && !stickyRetry {
+			if retryable && shouldPenalizeTransportKind(kind) && !(timedOut && shouldRetry) && !stickyRetry {
 				h.store.ReportRequestFailure(account, kind, time.Duration(durationMs)*time.Millisecond)
 			}
 			h.store.Release(account)
@@ -955,7 +957,7 @@ func (h *Handler) forwardResponsesWebSocketTurn(c *gin.Context, conn *websocket.
 			lastRetryableUpstreamErr = api.NewAPIError(api.ErrCodeUpstreamError, reqErr.Error(), api.ErrorTypeUpstream)
 			if shouldRetry {
 				rememberContinuousRetryRequestFailure(c.Request.Context(), reqErr)
-				if !h.waitBeforeRetryWithBudget(c.Request.Context(), generalRetries, continuousRetryLimitForRequestError(reqErr, maxRetries, continuousRetryPolicy)) {
+				if !h.waitBeforeRetryForRequestError(c.Request.Context(), reqErr, generalRetries, maxRetries, continuousRetryPolicy) {
 					return errResponsesWSClientGone
 				}
 				if !h.bindBufferedStickyRetryAffinity(c.Request.Context(), affinityKey, account, proxyURL, stickyRetry, continuousRetryPolicy) {
