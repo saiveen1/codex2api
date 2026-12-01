@@ -18,9 +18,10 @@ const sharedProxy = runtimeProxy(10, '共享节点', { exclusive: false })
 const exclusiveOne = runtimeProxy(11, '空闲专用一', { url: 'http://proxy-fixture-user:proxy-fixture-pass@exclusive.example.invalid:8080', test_location: '东京' })
 const exclusiveTwo = runtimeProxy(12, '空闲专用二')
 const authorizedProxy = runtimeProxy(13, '已授权专用', { allowed_account_ids: [42] })
+const boundExclusive = runtimeProxy(16, '已绑定专用', { bound_count: 3, allowed_account_ids: [42, 43, 44, 45] })
 const groupedProxies = [sharedProxy, exclusiveOne, exclusiveTwo, authorizedProxy,
   runtimeProxy(14, '停用专用', { enabled: false }), runtimeProxy(15, '测试失败专用', { test_status: 'error' }),
-  runtimeProxy(16, '已绑定专用', { bound_count: 1 }), runtimeProxy(17, '停用共享', { enabled: false, exclusive: false })]
+  boundExclusive, runtimeProxy(17, '停用共享', { enabled: false, exclusive: false })]
 let browser, script, css, artifacts
 before(async () => {
   // Keep the JSX transform and the in-memory React bundle in the same mode.
@@ -449,7 +450,7 @@ test('runtime proxy probes show latency without changing the preview or binding'
   assert.equal(state.submissions, 0)
 })
 
-test('batch proxy groups show availability and count effective rows instead of material lines', async t => {
+test('batch proxy groups allow an already-bound exclusive proxy and show its current binding count', async t => {
   const { page, state } = await fixture(t, { proxies: groupedProxies })
   await ready(page)
   const source = page.getByLabel('账号材料', { exact: true })
@@ -460,72 +461,47 @@ test('batch proxy groups show availability and count effective rows instead of m
   const menu = page.getByRole('listbox', { name: '从代理池选择', exact: true })
   const option = name => menu.getByRole('option', { name })
   const exclusive = option(/空闲专用一/)
-  const multiple = '专用代理只能分配给一个账号，请在下方单独选择。'
+  const bound = option(/已绑定专用/)
 
   await batch.click()
   await exclusive.waitFor()
   assert.deepEqual(await menu.getByRole('group').evaluateAll(groups => groups.map(group => group.getAttribute('aria-label'))), ['专用代理', '共享代理'])
-  assert.equal(await exclusive.isDisabled(), true)
-  assert.match(await exclusive.textContent(), /请先填写账号材料/)
+  assert.equal(await exclusive.isEnabled(), true)
+  assert.match(await exclusive.textContent(), /已绑定 0 个账号/)
   assert.match(await exclusive.textContent(), /东京/)
   assert.match(await exclusive.getAttribute('title'), /\*\*\*:\*\*\*@exclusive\.example\.invalid/)
   assert.doesNotMatch(await exclusive.getAttribute('title'), /proxy-fixture-(user|pass)/)
   assert.doesNotMatch(await exclusive.textContent(), /proxy-fixture-(user|pass)/)
   assert.equal(await option(/共享节点/).isEnabled(), true)
   assert.equal(await option(/停用共享/).count(), 0)
-  for (const [name, reason] of [[/已授权专用/, /已授权给其他账号/], [/停用专用/, /已停用/], [/测试失败专用/, /连通性测试失败/], [/已绑定专用/, /已绑定其他账号/]]) {
+  assert.equal(await option(/已授权专用/).isEnabled(), true)
+  assert.match(await option(/已授权专用/).textContent(), /已绑定 0 个账号/)
+  assert.equal(await bound.isEnabled(), true)
+  assert.match(await bound.textContent(), /已绑定 3 个账号/)
+  for (const [name, reason] of [[/停用专用/, /已停用/], [/测试失败专用/, /连通性测试失败/]]) {
     assert.equal(await option(name).isDisabled(), true)
     assert.match(await option(name).textContent(), reason)
   }
-  await page.keyboard.press('Escape')
-
-  await source.fill(material)
-  await batch.click()
-  await exclusive.click()
+  await bound.click()
   assert.equal(await batchInput.getAttribute('type'), 'password')
-  assert.equal(await batchInput.inputValue(), exclusiveOne.url)
-  assert.doesNotMatch(await batch.getAttribute('title'), /proxy-fixture-(user|pass)/)
-  await section.getByText('此专用代理将用于 1 个账号。', { exact: true }).waitFor()
+  assert.equal(await batchInput.inputValue(), boundExclusive.url)
+  await batch.getByText('已绑定 3 个账号', { exact: true }).waitFor()
+
+  const materials = `${material}\n${material.replace('fixture@', 'second@')}`
+  await source.fill(materials)
   await preview.click()
   await page.getByText(/^预检通过 ·/).waitFor()
-  assert.equal(state.previewInput.runtime_proxy, exclusiveOne.url)
-  assert.equal(state.previewInput.source_text, material)
+  assert.equal(state.previewInput.runtime_proxy, boundExclusive.url)
+  assert.equal(state.previewInput.source_text, materials)
   assert.deepEqual(state.previewInput.options, { proxy_mode: 'system' })
+  await batch.getByText('已绑定 3 个账号', { exact: true }).waitFor()
 
-  await source.fill(`${material}\n${material.replace('fixture@', 'second@')}`)
-  await section.getByText('此专用代理将用于 2 个账号。', { exact: true }).waitFor()
-  await section.getByText(multiple, { exact: true }).waitFor()
-  assert.equal(await preview.isDisabled(), true)
-  assert.equal(await batchInput.inputValue(), exclusiveOne.url)
-  await batch.click()
-  assert.equal(await exclusive.isDisabled(), true)
-  assert.equal(await exclusive.getAttribute('aria-selected'), 'true')
-  await exclusive.getByText(multiple, { exact: true }).waitFor()
-  await page.keyboard.press('Escape')
-
-  await page.getByText('单账号覆盖 (0)', { exact: true }).click()
-  const second = page.getByRole('group', { name: '账号 second@example.invalid 的运行代理', exact: true })
-  await second.locator('button[aria-haspopup="listbox"]').click()
-  await option(/共享节点/).click()
-  await section.getByText('此专用代理将用于 1 个账号。', { exact: true }).waitFor()
-  await batch.click()
-  assert.equal(await exclusive.isEnabled(), true)
-  await page.keyboard.press('Escape')
-  await preview.click()
-  await page.getByText(/^预检通过 ·/).waitFor()
-  assert.equal(state.previewInput.runtime_proxy, exclusiveOne.url)
-  assert.deepEqual(state.previewInput.accounts.map(account => account.runtime_proxy), [undefined, sharedProxy.url])
-
-  const firstInput = page.getByLabel('账号 fixture@example.invalid 的运行代理 URI', { exact: true })
-  await firstInput.fill(sharedProxy.url)
-  await section.getByText('此专用代理将用于 0 个账号。', { exact: true }).waitFor()
-  assert.equal(await preview.isDisabled(), true)
-  assert.equal(await batchInput.inputValue(), exclusiveOne.url)
-  await firstInput.clear()
-  assert.equal(await preview.isEnabled(), true)
+  state.proxies = state.proxies.map(proxy => proxy.id === boundExclusive.id ? { ...proxy, bound_count: 5 } : proxy)
+  await page.getByRole('button', { name: '刷新代理列表', exact: true }).click()
+  await batch.getByText('已绑定 5 个账号', { exact: true }).waitFor()
 })
 
-test('per-account proxy groups allow different exclusive proxies and reject manual duplicates', async t => {
+test('per-account selectors allow the same already-bound exclusive proxy for multiple accounts', async t => {
   const { page, state } = await fixture(t, { proxies: groupedProxies })
   await ready(page)
   await page.getByLabel('账号材料', { exact: true }).fill(`${material}\n${material.replace('fixture@', 'second@')}`)
@@ -536,38 +512,25 @@ test('per-account proxy groups allow different exclusive proxies and reject manu
   const menu = page.getByRole('listbox', { name: '从代理池选择', exact: true })
   const option = name => menu.getByRole('option', { name })
   const preview = page.getByRole('button', { name: '预检', exact: true })
-  const warning = '本批次已有其他账号使用此专用代理。'
   const secondInput = second.getByLabel('账号 second@example.invalid 的运行代理 URI', { exact: true })
 
   await first.getByText(/生效设置:.*共享节点/).waitFor()
   await second.getByText(/生效设置:.*共享节点/).waitFor()
   await first.locator('button[aria-haspopup="listbox"]').click()
-  await option(/空闲专用一/).waitFor()
+  await option(/已绑定专用/).waitFor()
   assert.deepEqual(await menu.getByRole('group').evaluateAll(groups => groups.map(group => group.getAttribute('aria-label'))), ['专用代理', '共享代理'])
-  await option(/空闲专用一/).click()
+  await option(/已绑定专用/).getByText('已绑定 3 个账号', { exact: true }).waitFor()
+  await option(/已绑定专用/).click()
+  await first.locator('button[aria-haspopup="listbox"]').getByText('已绑定 3 个账号', { exact: true }).waitFor()
 
   await second.locator('button[aria-haspopup="listbox"]').click()
-  assert.equal(await option(/空闲专用一/).isDisabled(), true)
-  await option(/空闲专用一/).getByText(warning, { exact: true }).waitFor()
-  await option(/空闲专用二/).click()
-  assert.equal(await secondInput.inputValue(), exclusiveTwo.url)
-  assert.equal(await preview.isEnabled(), true)
-
-  await secondInput.fill(` ${exclusiveOne.url} `)
-  await second.getByText(warning, { exact: true }).waitFor()
-  await first.getByText(warning, { exact: true }).waitFor()
-  assert.equal(await preview.isDisabled(), true)
-  assert.equal(await secondInput.inputValue(), ` ${exclusiveOne.url} `)
-  assert.equal(state.previewInput, null)
-  await secondInput.fill(authorizedProxy.url)
-  await second.getByText('此专用代理已授权给其他账号。', { exact: true }).waitFor()
-  assert.equal(await preview.isDisabled(), true)
-
-  await second.locator('button[aria-haspopup="listbox"]').click()
-  await option(/空闲专用二/).click()
+  assert.equal(await option(/已绑定专用/).isEnabled(), true)
+  await option(/已绑定专用/).click()
+  assert.equal(await secondInput.inputValue(), boundExclusive.url)
+  await secondInput.fill(` ${boundExclusive.url} `)
   await preview.click()
   await page.getByText(/^预检通过 ·/).waitFor()
-  assert.deepEqual(state.previewInput.accounts.map(account => account.runtime_proxy), [exclusiveOne.url, exclusiveTwo.url])
+  assert.deepEqual(state.previewInput.accounts.map(account => account.runtime_proxy), [boundExclusive.url, boundExclusive.url])
   assert.equal(state.previewInput.runtime_proxy, sharedProxy.url)
   assert.deepEqual(state.previewInput.options, { proxy_mode: 'system' })
   await page.getByRole('button', { name: '创建授权任务', exact: true }).click()
@@ -600,7 +563,7 @@ test('multiple account runtime proxies survive reordering and inherit the batch 
   assert.equal(state.lastInput.accounts[0].runtime_proxy, state.proxies[1].url)
 })
 
-test('JSON exclusive runtime pins reject duplicates, can inherit, and are omitted from repair', async t => {
+test('JSON exclusive runtime pins can be reused, inherited, and omitted from repair', async t => {
   const { page, state } = await fixture(t, { proxies: groupedProxies })
   await ready(page)
   await page.getByLabel('输入格式', { exact: true }).click()
@@ -608,8 +571,9 @@ test('JSON exclusive runtime pins reject duplicates, can inherit, and are omitte
   const source = page.getByLabel('账号材料', { exact: true })
   const account = { identifier: 'fixture@example.invalid', password: 'synthetic-password', totp_secret: 'JBSWY3DPEHPK3PXP', proxy: 'http://oauth-only.example.invalid:8080', runtime_proxy: exclusiveOne.url }
   await source.fill(JSON.stringify([account, { ...account, identifier: 'second@example.invalid' }]))
-  await page.locator('#oauth-submit-reason').filter({ hasText: '本批次已有其他账号使用此专用代理。' }).waitFor()
-  assert.equal(await page.getByRole('button', { name: '预检', exact: true }).isDisabled(), true)
+  await page.getByRole('button', { name: '预检', exact: true }).click()
+  await page.getByText(/^预检通过 ·/).waitFor()
+  assert.deepEqual(state.previewInput.accounts.map(row => row.runtime_proxy), [exclusiveOne.url, exclusiveOne.url])
   await source.fill(JSON.stringify([account]))
   await page.getByText('单账号覆盖 (1)', { exact: true }).click()
   const row = page.getByRole('group', { name: '账号 fixture@example.invalid 的运行代理', exact: true })

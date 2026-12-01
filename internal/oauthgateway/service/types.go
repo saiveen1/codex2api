@@ -26,7 +26,7 @@ type Target interface {
 
 // RuntimeDestinationTarget validates local pins and imports explicitly claimed exclusive proxies.
 type RuntimeDestinationTarget interface {
-	ValidateRuntimeDestination(context.Context, []int64, map[string]int) (map[string]int64, error)
+	ValidateRuntimeDestination(context.Context, []int64, map[string]struct{}) (map[string]int64, error)
 	ImportExclusive(context.Context, json.RawMessage, []int64, string, int64, bool) (upstream.ImportResult, error)
 }
 

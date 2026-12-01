@@ -356,7 +356,7 @@ func testOAuthGatewayNativeImport(t *testing.T, accountOverride bool) {
 func TestOAuthGatewayDestinationAndGateway401(t *testing.T) {
 	h, r, _ := newOAuthGatewayAdminFixture(t)
 	target := oauthGatewayTarget{h}
-	usage := map[string]int{"http://proxy.example.invalid:8080": 1}
+	usage := map[string]struct{}{"http://proxy.example.invalid:8080": {}}
 	if _, err := target.ValidateRuntimeDestination(t.Context(), nil, usage); err == nil {
 		t.Fatal("unregistered runtime proxy accepted")
 	}

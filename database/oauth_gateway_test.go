@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -233,7 +234,11 @@ func TestOAuthGatewayRuntimeProxyClaim(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.UpdateProxyAccess(ctx, exclusiveID, true, nil); err != nil {
+	owner, err := db.InsertAccount(ctx, "owner", "synthetic-owner", exclusive)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.UpdateProxyAccess(ctx, exclusiveID, true, []int64{owner}); err != nil {
 		t.Fatal(err)
 	}
 	creds := map[string]any{"email": "synthetic@example.invalid"}
@@ -269,22 +274,25 @@ func TestOAuthGatewayRuntimeProxyClaim(t *testing.T) {
 		}()
 	}
 	close(start)
-	var winner int64
+	ids := []int64{owner}
 	for range 2 {
 		result := <-results
-		if result.err == nil && winner == 0 {
-			winner = result.id
-		} else if !errors.Is(result.err, ErrOAuthGatewayProxyUnavailable) {
-			t.Fatalf("unexpected competing claim result: %+v", result)
+		if result.err != nil || result.id == 0 {
+			t.Fatalf("concurrent explicit binding failed: %+v", result)
+		}
+		ids = append(ids, result.id)
+		row, err := db.GetAccountByID(ctx, result.id)
+		if err != nil || row.ProxyURL != exclusive {
+			t.Fatalf("new account lost its pin: %v", err)
 		}
 	}
+	slices.Sort(ids)
 	p, err := db.GetProxy(ctx, exclusiveID)
-	if err != nil || winner == 0 || len(p.AllowedAccountIDs) != 1 || p.AllowedAccountIDs[0] != winner {
-		t.Fatalf("exclusive claim was not atomic: %v", err)
+	if err != nil || !p.Exclusive || !slices.Equal(p.AllowedAccountIDs, ids) {
+		t.Fatalf("exclusive authorizations were overwritten or partially committed: %v", err)
 	}
-	row, err := db.GetAccountByID(ctx, winner)
-	if err != nil || row.ProxyURL != exclusive {
-		t.Fatalf("winner lost its pin: %v", err)
+	if count, err := db.CountAccountsByProxyURL(ctx); err != nil || count[exclusive] != 3 {
+		t.Fatalf("incorrect persisted binding count: %v %v", count, err)
 	}
 	for range 2 {
 		if _, err := db.ImportOAuthGatewayAccount(ctx, "shared", creds, shared, nil, false, 0); err != nil {
@@ -297,7 +305,7 @@ func TestOAuthGatewayRuntimeProxyClaim(t *testing.T) {
 	if p, err := db.GetProxy(ctx, sharedID); err != nil || p.Exclusive {
 		t.Fatalf("reconciliation promoted an explicitly shared proxy: %v", err)
 	}
-	if count, err := db.CountAll(ctx); err != nil || count != 3 {
+	if count, err := db.CountAll(ctx); err != nil || count != 5 {
 		t.Fatalf("partial or missing accounts: count=%d err=%v", count, err)
 	}
 }

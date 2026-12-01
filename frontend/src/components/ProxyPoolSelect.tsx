@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useTranslation } from "react-i18next";
-import { ChevronDown, MapPin, Check } from "lucide-react";
+import { ChevronDown, MapPin, Check, Users } from "lucide-react";
 
 import { PROXY_POOL_CHANGED, type ProxyRow } from "../api";
 import { formatProxyDisplayURL, formatProxyIdentity, proxyIsSelectable } from "../lib/accountProxyBinding";
@@ -180,6 +180,12 @@ export function ProxyPoolSelect({
       {t("proxies.boundCount", { count })}
     </span>
   );
+  const ExclusiveBoundBadge = ({ count }: { count: number }) => (
+    <span className="inline-flex shrink-0 items-center gap-1 rounded-full border border-border bg-muted px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
+      <Users className="size-3" aria-hidden="true" />
+      {t("oauthRuntimeProxy.boundAccounts", { count })}
+    </span>
+  );
   const LocationTag = ({ loc }: { loc: string }) => (
     <span className="inline-flex shrink-0 items-center gap-0.5 text-[10px] text-muted-foreground">
       <MapPin className="size-2.5" />
@@ -205,7 +211,7 @@ export function ProxyPoolSelect({
         role="option"
         aria-selected={active}
         disabled={Boolean(reason)}
-        title={[name, formatProxyDisplayURL(proxy.url), t("proxies.boundCount", { count }), reason].filter(Boolean).join("\n")}
+        title={[name, formatProxyDisplayURL(proxy.url), t(grouped && proxy.exclusive ? "oauthRuntimeProxy.boundAccounts" : "proxies.boundCount", { count }), reason].filter(Boolean).join("\n")}
         onClick={() => {
           onSelect(proxy.url);
           setOpen(false);
@@ -223,7 +229,7 @@ export function ProxyPoolSelect({
           <span className="flex items-center gap-1.5">
             <span className="break-words text-[13px] font-medium text-foreground">{name}</span>
             {!grouped && <span className="shrink-0 text-[10px] text-muted-foreground">{t(proxy.exclusive ? "proxySubscriptions.exclusive" : "proxySubscriptions.shared")}</span>}
-            {count === 0 ? <IdleBadge /> : <BoundBadge count={count} />}
+            {grouped && proxy.exclusive ? <ExclusiveBoundBadge count={count} /> : count === 0 ? <IdleBadge /> : <BoundBadge count={count} />}
           </span>
           <span className="flex items-center gap-2 text-[11px] text-muted-foreground">
             {loc ? <LocationTag loc={loc} /> : null}
@@ -299,7 +305,8 @@ export function ProxyPoolSelect({
               <span className="truncate text-foreground">{selected.label?.trim() || formatProxyDisplayURL(selected.url)}</span>
               <span className="shrink-0 text-xs text-muted-foreground">{t(selected.exclusive ? "proxySubscriptions.exclusive" : "proxySubscriptions.shared")}</span>
               {selectedLoc ? <LocationTag loc={selectedLoc} /> : null}
-              {selectedUnavailable ? <span className="shrink-0 text-xs text-destructive">{t("proxies.unavailableSelection")}</span> : (selected.bound_count ?? 0) === 0 ? <IdleBadge /> : <BoundBadge count={selected.bound_count ?? 0} />}
+              {grouped && selected.exclusive && <ExclusiveBoundBadge count={selected.bound_count ?? 0} />}
+              {selectedUnavailable ? <span className="shrink-0 text-xs text-destructive">{t("proxies.unavailableSelection")}</span> : !(grouped && selected.exclusive) && ((selected.bound_count ?? 0) === 0 ? <IdleBadge /> : <BoundBadge count={selected.bound_count ?? 0} />)}
             </>
           ) : (
             <span className="truncate text-muted-foreground">{t("proxies.selectFromPool")}</span>

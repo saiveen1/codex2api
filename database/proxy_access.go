@@ -187,18 +187,14 @@ func bindOAuthGatewayProxyTx(ctx context.Context, tx *sql.Tx, sqlite bool, accou
 		_, err := tx.ExecContext(ctx, query, p.ID, accountID)
 		return err
 	}
-	if p.ID != exclusiveID || len(p.AllowedAccountIDs) != 0 {
+	if p.ID != exclusiveID {
 		return ErrOAuthGatewayProxyUnavailable
 	}
-	var occupied int
-	err = tx.QueryRowContext(ctx, `SELECT 1 FROM accounts WHERE id <> $1 AND TRIM(COALESCE(proxy_url,'')) = $2 AND status <> 'deleted' AND COALESCE(error_message,'') <> 'deleted' LIMIT 1`, accountID, url).Scan(&occupied)
-	if err == nil {
-		return ErrOAuthGatewayProxyUnavailable
-	}
-	if !errors.Is(err, sql.ErrNoRows) {
+	if err := checkNotGlobalProxyTx(ctx, tx, url); err != nil {
 		return err
 	}
-	return applyProxyBindingTx(ctx, tx, sqlite, []int64{accountID}, url, true, false, published)
+	// This is an explicit administrator selection, not a fallback from the shared pool.
+	return writeExclusiveProxyBindingTx(ctx, tx, p, append(p.AllowedAccountIDs, accountID), published)
 }
 
 // ValidateProxyAccountAccess is a preflight check; writes must also check within their transaction.
@@ -248,12 +244,8 @@ func applyProxyBindingTx(ctx context.Context, tx *sql.Tx, sqlite bool, accountID
 	if automatic && p.Exclusive {
 		return ErrProxyAccessDenied
 	}
-	var globalProxy string
-	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(proxy_url,'') FROM system_settings WHERE id = 1`).Scan(&globalProxy); err != nil && !errors.Is(err, sql.ErrNoRows) {
+	if err := checkNotGlobalProxyTx(ctx, tx, proxyURL); err != nil {
 		return err
-	}
-	if strings.TrimSpace(globalProxy) == proxyURL {
-		return fmt.Errorf("%w: proxy is configured as the global proxy", ErrProxyAccessConflict)
 	}
 	if p.Exclusive && len(p.AllowedAccountIDs) > 0 {
 		for _, id := range accountIDs {
@@ -284,7 +276,21 @@ func applyProxyBindingTx(ctx context.Context, tx *sql.Tx, sqlite bool, accountID
 	if err != nil {
 		return err
 	}
-	ids = append(ids, accountIDs...)
+	return writeExclusiveProxyBindingTx(ctx, tx, p, append(ids, accountIDs...), promoted)
+}
+
+func checkNotGlobalProxyTx(ctx context.Context, tx *sql.Tx, proxyURL string) error {
+	var globalProxy string
+	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(proxy_url,'') FROM system_settings WHERE id = 1`).Scan(&globalProxy); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	if strings.TrimSpace(globalProxy) == proxyURL {
+		return fmt.Errorf("%w: proxy is configured as the global proxy", ErrProxyAccessConflict)
+	}
+	return nil
+}
+
+func writeExclusiveProxyBindingTx(ctx context.Context, tx *sql.Tx, p *ProxyRow, ids []int64, promoted *ProxyRow) error {
 	slices.Sort(ids)
 	ids = slices.Compact(ids)
 	encoded, err := json.Marshal(ids)

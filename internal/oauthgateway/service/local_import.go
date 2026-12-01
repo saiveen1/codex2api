@@ -40,7 +40,7 @@ var localImportMessages = map[string]string{
 	"invalid_gateway_account":          "网关结果不是完整的 Codex OAuth 账号；未写入账号。",
 	"gateway_identity_mismatch":        "网关结果缺少主体/工作区，或与凭据身份不一致；未写入账号。",
 	"gateway_identity_unverified":      "网关凭据无法确认主体或工作区；未写入账号。",
-	"invalid_import_destination":       "目标分组或运行代理不可用（可能已禁用、占用或权限变更）；未写入账号，也未回退直连。",
+	"invalid_import_destination":       "目标分组或运行代理不可用（代理可能已禁用、被替换或类型已变更）；未写入账号，也未回退直连。",
 	"local_lookup_failed":              "查询本地账号失败，尚未写入；可稍后仅重试入库。",
 	"existing_account_requires_review": "已有相同账号或凭据路由；手动新增不会覆盖原账号。请明确选择原账号修复并核验身份，本次结果可核对后归档。",
 	"import_outcome_unknown":           "账号事务结果未确认，请核对账号库；禁止自动重试写入。",

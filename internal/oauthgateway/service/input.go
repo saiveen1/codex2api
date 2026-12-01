@@ -172,18 +172,18 @@ func (a *App) planRuntimeProxies(ctx context.Context, in Input, groups []Group) 
 	if !ok || in.RecoveryAccountID > 0 {
 		return nil
 	}
-	usage := make(map[string]int)
+	urls := make(map[string]struct{})
 	if in.RuntimeProxy != "" {
-		usage[in.RuntimeProxy] = 0 // Validate the configured default even if every row overrides it.
+		urls[in.RuntimeProxy] = struct{}{} // Validate the configured default even if every row overrides it.
 	}
 	for _, g := range groups {
 		for i := range g.Lines {
 			if url := g.runtimeProxyAt(i, in.RuntimeProxy); url != "" {
-				usage[url]++
+				urls[url] = struct{}{}
 			}
 		}
 	}
-	claims, err := target.ValidateRuntimeDestination(ctx, in.GroupIDs, usage)
+	claims, err := target.ValidateRuntimeDestination(ctx, in.GroupIDs, urls)
 	if err != nil || len(claims) == 0 {
 		return err
 	}

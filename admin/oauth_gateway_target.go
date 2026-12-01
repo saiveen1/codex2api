@@ -47,7 +47,7 @@ func (t oauthGatewayTarget) AccountResult(ctx context.Context, id int64) service
 	return result
 }
 
-func (t oauthGatewayTarget) ValidateRuntimeDestination(ctx context.Context, groupIDs []int64, usage map[string]int) (map[string]int64, error) {
+func (t oauthGatewayTarget) ValidateRuntimeDestination(ctx context.Context, groupIDs []int64, urls map[string]struct{}) (map[string]int64, error) {
 	if t.h.db == nil {
 		return nil, database.ErrOAuthGatewayState
 	}
@@ -66,46 +66,31 @@ func (t oauthGatewayTarget) ValidateRuntimeDestination(ctx context.Context, grou
 			}
 		}
 	}
-	for raw := range usage {
+	for raw := range urls {
 		normalized, err := normalizeManagedProxyURL(raw)
 		if len(raw) > 4096 || err != nil || normalized != raw {
 			return nil, oauthGatewayFault(400, "invalid_runtime_proxy", "账号运行代理地址无效；不会回退直连。")
 		}
 	}
-	if len(usage) == 0 {
+	if len(urls) == 0 {
 		return nil, nil
 	}
 	proxies, err := t.h.db.ListEnabledProxyInventory(ctx)
 	if err != nil {
 		return nil, errors.New("runtime proxy registry unavailable")
 	}
-	var counts map[string]int64
 	claims := make(map[string]int64)
 	matched := 0
 	for _, p := range proxies {
-		count, selected := usage[p.URL]
-		if !selected {
+		if _, selected := urls[p.URL]; !selected {
 			continue
 		}
 		matched++
-		if !p.Exclusive {
-			continue
+		if p.Exclusive {
+			claims[p.URL] = p.ID
 		}
-		if counts == nil {
-			counts, err = t.h.db.CountAccountsByProxyURL(ctx)
-			if err != nil {
-				return nil, errors.New("runtime proxy bindings unavailable")
-			}
-		}
-		if len(p.AllowedAccountIDs) != 0 || counts[p.URL] != 0 {
-			return nil, oauthGatewayFault(400, "runtime_proxy_unavailable", "所选专用代理已授权或绑定给其他账号，请换一条空闲专用代理。")
-		}
-		if count != 1 {
-			return nil, oauthGatewayFault(400, "runtime_proxy_exclusive_requires_one_account", "每条专用代理只能分配给一个账号；请检查批量默认与逐账号设置。")
-		}
-		claims[p.URL] = p.ID
 	}
-	if matched != len(usage) {
+	if matched != len(urls) {
 		return nil, oauthGatewayFault(400, "runtime_proxy_unavailable", "请在代理管理中登记并启用运行代理，且代理测试不能失败；不会回退直连。")
 	}
 	return claims, nil
@@ -177,11 +162,11 @@ func (t oauthGatewayTarget) importAccount(ctx context.Context, raw json.RawMessa
 	if (seed.workspaceID != "" && workspace != "" && seed.workspaceID != workspace) || (seed.userID != "" && user != "" && seed.userID != user) {
 		return oauthGatewayImportFailure("gateway_identity_mismatch")
 	}
-	usage := make(map[string]int)
+	urls := make(map[string]struct{})
 	if runtimeProxy != "" {
-		usage[runtimeProxy] = 1
+		urls[runtimeProxy] = struct{}{}
 	}
-	claims, err := t.ValidateRuntimeDestination(ctx, groupIDs, usage)
+	claims, err := t.ValidateRuntimeDestination(ctx, groupIDs, urls)
 	if err != nil || claims[runtimeProxy] != exclusiveID {
 		return oauthGatewayImportFailure("invalid_import_destination")
 	}
