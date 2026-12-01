@@ -22,7 +22,6 @@ import (
 
 func TestPromptRequestDetailsRequireAuthAndServeOriginalImages(t *testing.T) {
 	handler, db := newTestAdminHandlerFixture(t)
-	handler.ConfigurePromptRequestRecords(true)
 	router := gin.New()
 	handler.RegisterRoutes(router)
 	ctx := context.Background()

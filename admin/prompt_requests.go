@@ -17,18 +17,20 @@ import (
 	"strings"
 
 	"github.com/codex2api/database"
+	"github.com/codex2api/security/promptfilter"
 	"github.com/gin-gonic/gin"
 )
 
-func (h *Handler) ConfigurePromptRequestRecords(enabled bool) {
-	h.promptRequestRecordingDefault = enabled
-}
-
-func (h *Handler) promptRequestRecordingEnabled() bool {
-	if h.store == nil {
-		return h.promptRequestRecordingDefault
+func (h *Handler) writePromptRequestHistory(c *gin.Context, response gin.H) {
+	var cfg promptfilter.Config
+	if h.store != nil {
+		cfg = h.store.GetPromptFilterConfigSnapshot()
 	}
-	return h.store.GetPromptFilterConfigSnapshot().Advanced.RecordsRequests(h.promptRequestRecordingDefault)
+	response["enabled"] = cfg.RecordsRequests()
+	response["inspection_enabled"] = cfg.Enabled
+	response["record_scope"] = cfg.RecordScope()
+	c.Header("Cache-Control", "private, no-store")
+	c.JSON(http.StatusOK, response)
 }
 
 func (h *Handler) ListPromptRequests(c *gin.Context) {
@@ -49,11 +51,7 @@ func (h *Handler) ListPromptRequests(c *gin.Context) {
 		records = records[:pageSize]
 		next = records[pageSize-1].ID
 	}
-	c.Header("Cache-Control", "private, no-store")
-	c.JSON(http.StatusOK, gin.H{
-		"records": records, "next_before": next, "enabled": h.promptRequestRecordingEnabled(),
-		"retention_days": days,
-	})
+	h.writePromptRequestHistory(c, gin.H{"records": records, "next_before": next, "retention_days": days})
 }
 
 func (h *Handler) UpdatePromptRequestRetention(c *gin.Context) {

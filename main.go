@@ -528,7 +528,6 @@ func main() {
 	}
 	defer adminHandler.CloseChatGPTWeb()
 	handler.StartPromptRequestRetention(backgroundCtx)
-	adminHandler.ConfigurePromptRequestRecords(cfg.PromptRequestRecording)
 	adminHandler.StartPromptTraceExport(backgroundCtx, cfg.PromptTraceExport)
 	defer handler.CloseAPIKeyAuthCache()
 	adminHandler.SetAPIKeyAuthCacheHandler(handler)
