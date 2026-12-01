@@ -83,7 +83,7 @@ var modelCatalogID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$`)
 // InspectModelCatalog uses a fresh DB row without syncing it back into the
 // scheduler. It never retrieves the upstream Codex manifest.
 func (h *Handler) InspectModelCatalog(ctx context.Context, row *database.APIKeyRow) ModelCatalogDiagnostic {
-	records, diagnosis := h.buildScopedModelCatalog(ctx, row, true)
+	records, diagnosis := h.buildScopedModelCatalog(ctx, row, true, nil)
 	diagnosis.Time = time.Now().UTC().Format(time.RFC3339Nano)
 	for _, model := range collapseAntigravityModelChoices(scopedRecordsToModels(records)) {
 		if len(diagnosis.Models) == 128 {
@@ -97,10 +97,10 @@ func (h *Handler) InspectModelCatalog(ctx context.Context, row *database.APIKeyR
 }
 
 func (h *Handler) serveScopedModelList(c *gin.Context, ctx context.Context, row *database.APIKeyRow) {
-	records, diagnosis := h.buildScopedModelCatalog(ctx, row, false)
+	records, diagnosis := h.buildScopedModelCatalog(ctx, row, false, nil)
 	models := collapseAntigravityModelChoices(scopedRecordsToModels(records))
 	if len(models) == 0 {
-		h.markEmptyModelCatalog(c, row, diagnosis)
+		h.markEmptyModelCatalog(c, apiKeyRowFromContext(c), diagnosis)
 	}
 	api.SendList(c, "list", models)
 }

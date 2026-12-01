@@ -22,6 +22,7 @@ func (s *Store) SetCodexOAuthKeepalive(enabled bool) { s.codexOAuthKeepalive.Sto
 // (not OAuth) when the database temporarily fails.
 func (s *Store) refreshCodexAccount(ctx context.Context, acc *Account, force bool) error {
 	receipt, _ := ctx.Value(oauthRecoveryRefreshReceiptKey{}).(*oauthRecoveryRefreshReceipt)
+	importID, _ := ctx.Value(codexModelWarmupContextKey{}).(int64)
 	var lease *oauthRefreshLease
 	for retries := 0; ; retries++ {
 		if retries >= 4 {
@@ -213,6 +214,7 @@ func (s *Store) refreshCodexAccount(ctx context.Context, acc *Account, force boo
 			if err := s.publishCodexRefresh(ctx, account); err != nil {
 				return err
 			}
+			s.scheduleModelsAfterCredentialRefresh(account, importID)
 		}
 	}
 	if !containsCodexRefreshID(publishedIDs, dbID) {

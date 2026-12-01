@@ -75,6 +75,7 @@ import type {
   HealthResponse,
   OpenCodeImportResponse,
   OpenCodeMode,
+  OpenCodeModelPreviewRequest,
   OpenCodeProtocolRule,
   OpenCodeUsageSnapshot,
   ImageAssetsResponse,
@@ -1015,6 +1016,8 @@ export const api = {
       method: 'POST',
       timeoutMs: 180_000,
     }),
+  fetchOpenCodeModels: (data: OpenCodeModelPreviewRequest, signal?: AbortSignal) =>
+    request<{ models: string[] }>('/accounts/opencode/models', { method: 'POST', body: JSON.stringify(data), signal }),
   addOpenCodeAccount: (data: {
     name?: string
     email?: string
@@ -1163,12 +1166,12 @@ export const api = {
     request<import('./types').SubscriptionRefreshResponse>(`/accounts/${id}/subscription/refresh`, { method: 'POST', timeoutMs: 30_000 }),
   updateAccountScheduler: (id: number, data: UpdateAccountSchedulerRequest) =>
     request<MessageResponse>(`/accounts/${id}/scheduler`, { method: 'PATCH', body: JSON.stringify(data) }),
-  // 设置 OAuth 账号的支持模型白名单;空数组表示清空(该账号可调度所有模型)。返回归一化后的白名单。
+  // 清空 Codex 账号的显式白名单后使用其套餐默认规则。
   updateAccountModels: (id: number, models: string[]) =>
     request<{ models: string[] }>(`/accounts/${id}/models`, { method: 'PATCH', body: JSON.stringify({ models }) }),
-  // 拉取该账号真实的上游模型清单(slug 列表,不落库),供白名单编辑器合并使用。
+  // 自动同步模式适用且没有手工覆盖时，后端会同步保存并返回 saved=true。
   syncAccountModelsUpstream: (id: number) =>
-    request<{ models: string[] }>(`/accounts/${id}/models/sync-upstream`, { method: 'POST' }),
+    request<{ models: string[]; saved?: boolean }>(`/accounts/${id}/models/sync-upstream`, { method: 'POST' }),
   // 用账号自身凭据并发探测系统文本模型(已排除 image),返回确认可用的模型及每个模型的判定明细。只读不落库。
   probeAccountModels: (id: number) =>
     request<{

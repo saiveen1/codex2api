@@ -110,6 +110,9 @@ export interface ChannelTestSettingsResponse {
 }
 
 export type OpenCodeMode = 'go' | 'zen'
+export type OpenCodeModelPreviewRequest =
+  | { account_id: number }
+  | { api_key: string; mode: OpenCodeMode; base_url?: string; proxy_url?: string; custom_headers?: Record<string, string> }
 export type OpenCodeNativeProtocol = 'chat_completions' | 'anthropic' | 'responses'
 
 export interface OpenCodeProtocolRule {
@@ -598,6 +601,7 @@ export interface AccountRow {
   base_url?: string
   balance_query_url?: string
   models?: string[]
+  models_source?: 'manual' | 'upstream'
   model_mapping?: string
   codex_client_metadata_mode?: CodexClientMetadataMode
   codex_passthrough_mode?: CodexPassthroughMode
@@ -2461,6 +2465,8 @@ export interface SystemSettings {
   fast_scheduler_enabled: boolean
   scheduler_engine: 'legacy' | 'shadow' | 'indexed'
   codex_force_websocket: boolean
+  codex_plan_model_allowlists: Record<string, string[]>
+  codex_model_auto_sync_mode: 'off' | 'free' | 'all'
   codex_telemetry_enabled: boolean
   codex_telemetry_timing_debug: boolean
   codex_request_compression: boolean
@@ -4337,7 +4343,7 @@ export interface PublicAPIKeyWindowUsage {
   cost_exempted?: number
   /** 窗口内最早一笔用量时间(无用量时缺省)。 */
   oldest_at?: ISODateString
-  /** fixed=自然日固定窗口(reset_at 清零);sliding=滑动窗口(decay_at 开始回落)。 */
+  /** fixed=自然日或7天固定周期(reset_at 清零);sliding=滑动窗口(decay_at 开始回落)。 */
   window_kind: 'fixed' | 'sliding'
   reset_at?: ISODateString
   decay_at?: ISODateString

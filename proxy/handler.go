@@ -152,13 +152,13 @@ func selectionOptionsForRequestWithProvider(c *gin.Context, model string, policy
 // selectionOptionsForCandidatePool 组装选号上下文，并由入口声明候选池是否已显式排除
 // Antigravity 账号（antigravityExcluded）。
 //
-// 排除时只保留 Policy、不带 Provider：这类入口（compact 执行器、native remote
+// 排除时保留模型和 Policy，不带 Provider：这类入口（compact 执行器、native remote
 // compaction）的候选只剩 Codex 官方与 relay 账号，而 Antigravity 渠道 Key 打到这些
 // 入口时 requestUpstreamChannel 仍是 antigravity，沿用请求渠道就会让 Store 侧对
 // Codex relay 候选套用 Antigravity 加权打分，并绕过 spread / HRW 一致哈希。
 func selectionOptionsForCandidatePool(c *gin.Context, model string, policy auth.DispatchPolicy, antigravityExcluded bool) auth.SelectionOptions {
 	if antigravityExcluded {
-		return auth.SelectionOptions{Policy: policy}
+		return auth.SelectionOptions{Model: strings.TrimSpace(model), Policy: policy}
 	}
 	return selectionOptionsForRequest(c, model, policy)
 }
@@ -984,12 +984,20 @@ func usageLogErrorMessageImpl(statusCode int, body []byte, trustedText bool) str
 		message = raw
 	}
 
-	parts := make([]string, 0, 3)
+	rpcStatus, rpcDetails := formatGoogleRPCErrorSummary(statusCode, body)
+	if errType == "" && rpcStatus != "" {
+		errType = rpcStatus
+	}
+
+	parts := make([]string, 0, 4)
 	if code != "" {
 		parts = append(parts, code)
 	}
 	if errType != "" && errType != code {
 		parts = append(parts, errType)
+	}
+	if rpcDetails != "" {
+		parts = append(parts, rpcDetails)
 	}
 	parts = append(parts, message)
 	return security.SafeTruncate(security.SanitizeLog(strings.Join(parts, " · ")), 600)
@@ -4889,6 +4897,7 @@ func (h *Handler) Responses(c *gin.Context) {
 					AccountID: account.ID(), AttemptIndex: attempt + 1,
 				}))
 				decision := h.applyCooldownForModel(account, resp.StatusCode, errBody, resp, attemptEffectiveModel)
+				logAntigravityRateLimitDiagnostics("/v1/responses", attempt+1, account, logModel, attemptEffectiveModel, resp.StatusCode, errBody, resp, decision)
 				shouldRetry := shouldRetryHTTPStatus(resp.StatusCode, errBody, &generalRetries, &rateLimitRetries, maxRetries, attemptMaxRateLimitRetries, continuousRetryPolicy)
 				usageTiers := resolveUsageServiceTiers("", serviceTier)
 				h.logUsageForRequest(c, &database.UsageLogInput{
@@ -7942,6 +7951,7 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 				AccountID: account.ID(), AttemptIndex: attempt + 1,
 			}))
 			decision := h.applyCooldownForModel(account, resp.StatusCode, errBody, resp, attemptEffectiveModel)
+			logAntigravityRateLimitDiagnostics("/v1/chat/completions", attempt+1, account, logModel, attemptEffectiveModel, resp.StatusCode, errBody, resp, decision)
 			shouldRetry := shouldRetryHTTPStatus(resp.StatusCode, errBody, &generalRetries, &rateLimitRetries, maxRetries, attemptMaxRateLimitRetries, continuousRetryPolicy)
 			usageTiers := resolveUsageServiceTiers("", serviceTier)
 			h.logUsageForRequest(c, &database.UsageLogInput{
@@ -8371,9 +8381,8 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 					}
 					finishReasonOverride = responsesIncompleteFinishReason(eventType,
 						parsed.Get("response.incomplete_details.reason").String())
-					// 从 response.output 提取 function_call 项。普通 function 的
-					// arguments 若被截断，整次上游响应按协议错误处理，不能把坏调用
-					// 返回并在下一轮继续污染历史。
+					// 已完成的调用必须含有效 JSON。长度截断时保留未写完的参数，
+					// 让客户端结合 finish_reason=length 识别这次截断。
 					var toolErr error
 					toolCalls, toolErr = ExtractToolCallsFromOutputValidated(restoreMissingResponseOutputsInEvent(data, outputCollector.Items()))
 					if toolErr != nil {
@@ -9902,11 +9911,9 @@ func (h *Handler) ListModels(c *gin.Context) {
 	if c != nil && c.Request != nil {
 		ctx = c.Request.Context()
 	}
-	// Authenticated routes always carry the complete APIKeyRow. Keep the
-	// historical global list only for direct/internal calls that bypass the
-	// middleware (including older embedders); a real key always gets an
-	// isolated, read-only account snapshot.
-	if row := apiKeyRowFromContext(c); row != nil {
+	// Real keys and anonymous requests with plan rules use the scoped catalog.
+	// Preserve the historical global list for anonymous callers without rules.
+	if row := h.modelDiscoveryKey(c); row != nil {
 		h.serveScopedModelList(c, ctx, row)
 		return
 	}

@@ -28,7 +28,9 @@ test('both studios constrain known web keys and keep native controls', () => {
   for (const page of ['../pages/ImageStudio.tsx', '../pages/ImageStudioPortal.tsx']) {
     const content = source(page)
     assert.match(content, /isWebKey/)
-    assert.match(content, /'1:1', '3:2', '2:3', '16:9', '9:16'/)
+    assert.match(content, /options=\{WEB_IMAGE_SIZES\.map\(/)
+    assert.match(content, /!WEB_IMAGE_SIZES\.includes\(size\)/)
+    assert.match(content, /<AspectRatioGrid model=\{model\}/)
     assert.match(content, /quality !== 'auto'/)
     assert.match(content, /option\.value === 'auto'/)
     assert.match(content, /upstreamChannelHint\.chatgpt_web/)
@@ -38,7 +40,8 @@ test('both studios constrain known web keys and keep native controls', () => {
 test('studio Web model choice and submission use key-scoped aliases without rewriting', () => {
   for (const page of ['../pages/ImageStudio.tsx', '../pages/ImageStudioPortal.tsx']) {
     const content = source(page)
-    assert.match(content, /options=\{isWebKey \? webModels : IMAGE_MODELS\}/)
+    assert.match(content, /options=\{webModels\} disabled=\{!webModels\.length\}/)
+    assert.match(content, /<ModelTierSelector value=\{model\}/)
     assert.match(content, /webModels\.some\(option => option\.value === model\)/)
     assert.doesNotMatch(content, /setModel\('gpt-image-2'\)\s*\n\s*setSize\(current => webImageParams/)
   }

@@ -160,6 +160,7 @@ func NormalizeTestContent(content string) string {
 // Account 运行时账号状态
 type Account struct {
 	daybreak                  database.DaybreakSnapshot
+	codexPlanModels           *codexPlanModelPolicy
 	codexLiteSupport          map[string]bool
 	codexCapabilityGeneration int64
 	codexCapabilityObservedAt int64
@@ -224,6 +225,8 @@ type Account struct {
 	antigravityPenaltyAt    time.Time
 	BaseURL                 string
 	APIKey                  string
+	codexModelsSource       string
+	codexModelsRevision     int64
 	Models                  []string
 	ModelMapping            string
 	CodexClientMetadataMode string
@@ -684,8 +687,7 @@ func (a *Account) SupportsOpenAIResponsesModel(model string) bool {
 	return false
 }
 
-// SupportsCodexModel 判断 Codex OAuth 账号能否服务指定模型。
-// Models 为空表示未配置白名单，放行全部模型；非空时按大小写不敏感精确匹配。
+// SupportsCodexModel matches the effective text-model allowlist for a Codex account.
 func (a *Account) SupportsCodexModel(model string) bool {
 	if a == nil {
 		return false
@@ -696,10 +698,11 @@ func (a *Account) SupportsCodexModel(model string) bool {
 	}
 	a.mu.RLock()
 	defer a.mu.RUnlock()
-	if len(a.Models) == 0 {
+	models := a.effectiveCodexModelsLocked()
+	if len(models) == 0 {
 		return true
 	}
-	for _, candidate := range a.Models {
+	for _, candidate := range models {
 		if strings.EqualFold(strings.TrimSpace(candidate), model) {
 			return true
 		}
@@ -707,7 +710,7 @@ func (a *Account) SupportsCodexModel(model string) bool {
 	return false
 }
 
-// CodexModels 返回 Codex OAuth 账号配置的支持模型白名单（空表示放行全部）。
+// CodexModels returns only the account override so editing it preserves inheritance.
 func (a *Account) CodexModels() []string {
 	if a == nil {
 		return []string{}
@@ -4106,6 +4109,7 @@ type Store struct {
 	usageProbe                         func(context.Context, *Account) error
 	claudeTokenRefresh                 func(context.Context, string, string) (*ClaudeTokenData, error)
 	usageProbeCompletion               func()
+	codexModelRefreshHook              func(*Account)
 	usageProbeBatch                    atomic.Bool
 	antigravityCatalogBatch            atomic.Bool
 	recoveryProbeBatch                 atomic.Bool
@@ -4228,6 +4232,8 @@ type Store struct {
 	allowRemoteMigration          atomic.Bool  // 是否允许远程迁移拉取账号
 	modelMapping                  atomic.Value // 模型映射 JSON 字符串
 	codexModelMapping             atomic.Value // Codex 模型映射 JSON 字符串
+	codexPlanModels               codexPlanModelPolicy
+	codexModelAutoSyncMode        atomic.Value // string, off/free/all
 	payloadRules                  atomic.Value // Payload 请求体重写规则 JSON 字符串
 	reasoningEffortModels         atomic.Value // 带思考强度的模型别名 JSON 数组
 	schedulerMode                 atomic.Value // string: "round_robin" / "remaining_quota" / "fill_first" / "reset_5h_first"
@@ -5016,6 +5022,8 @@ func NewStore(db *database.DB, tc cache.TokenCache, settings *database.SystemSet
 	if settings.CodexModelMapping != "" {
 		s.codexModelMapping.Store(settings.CodexModelMapping)
 	}
+	s.SetCodexPlanModelAllowlists(settings.CodexPlanModelAllowlists)
+	s.SetCodexModelAutoSyncMode(settings.CodexModelAutoSyncMode)
 	if settings.PayloadRules != "" {
 		s.payloadRules.Store(settings.PayloadRules)
 	}
@@ -6244,6 +6252,16 @@ func (s *Store) Init(ctx context.Context) error {
 		if err != nil {
 			return fmt.Errorf("读取调度 outbox 水位失败: %w", err)
 		}
+		// Other replicas may have changed the rules after NewStore received
+		// its settings and before this watermark. Later updates arrive via outbox.
+		settings, err := s.db.GetSchedulerRuntimeSettings(ctx)
+		if err != nil {
+			return fmt.Errorf("读取 Codex 套餐模型设置失败: %w", err)
+		}
+		if settings != nil {
+			s.SetCodexPlanModelAllowlists(settings.CodexPlanModelAllowlists)
+			s.SetCodexModelAutoSyncMode(settings.CodexModelAutoSyncMode)
+		}
 	}
 	// 1. 从数据库加载账号到内存
 	if err := s.loadFromDB(ctx); err != nil {
@@ -6411,7 +6429,8 @@ func (s *Store) buildAccountFromRow(ctx context.Context, row *database.AccountRo
 	upstreamType := row.GetCredential("upstream_type")
 	baseURL := row.GetCredential("base_url")
 	apiKey := row.GetCredential("api_key")
-	models := normalizeModelList(row.GetCredentialStringSlice("models"))
+	modelState := row.CodexModelState()
+	models := normalizeModelList(modelState.Models)
 	modelMapping := strings.TrimSpace(row.GetCredential("model_mapping"))
 	codexClientMetadataMode := NormalizeCodexClientMetadataMode(row.GetCredential("codex_client_metadata_mode"))
 	codexPassthroughMode := NormalizeCodexPassthroughMode(row.GetCredential("codex_passthrough_mode"))
@@ -6445,6 +6464,7 @@ func (s *Store) buildAccountFromRow(ctx context.Context, row *database.AccountRo
 
 	account := &Account{
 		DBID:                         row.ID,
+		codexPlanModels:              &s.codexPlanModels,
 		CredentialGeneration:         row.CredentialGeneration,
 		CredentialFamilyID:           row.CredentialFamilyID,
 		RefreshToken:                 rt,
@@ -6459,6 +6479,8 @@ func (s *Store) buildAccountFromRow(ctx context.Context, row *database.AccountRo
 		BaseURL:                      strings.TrimRight(strings.TrimSpace(baseURL), "/"),
 		APIKey:                       strings.TrimSpace(apiKey),
 		Models:                       models,
+		codexModelsSource:            modelState.Source,
+		codexModelsRevision:          modelState.Revision,
 		ModelMapping:                 modelMapping,
 		CodexClientMetadataMode:      codexClientMetadataMode,
 		CodexPassthroughMode:         codexPassthroughMode,
@@ -6612,6 +6634,11 @@ func (s *Store) buildAccountFromRow(ctx context.Context, row *database.AccountRo
 		}
 	}
 
+	// A native Codex account may already have a known plan while waiting for its first access token.
+	if !isGrokAccount && (at != "" || row.IsNativeCodexModelRow()) {
+		account.PlanType = row.GetCredential("plan_type")
+	}
+
 	// Agent Identity：填充签名凭据与身份信息（无 AT/RT，健康档直接置为 healthy）
 	if isAgentIdentityAccount {
 		account.CodexAuthMode = CodexAuthModeAgentIdentity
@@ -6620,7 +6647,6 @@ func (s *Store) buildAccountFromRow(ctx context.Context, row *database.AccountRo
 		account.AgentTaskID = strings.TrimSpace(row.GetCredential("task_id"))
 		account.AccountID = row.GetCredential("account_id")
 		account.Email = row.GetCredential("email")
-		account.PlanType = row.GetCredential("plan_type")
 		if account.PlanType == "" {
 			account.PlanType = "free"
 		}
@@ -6634,9 +6660,6 @@ func (s *Store) buildAccountFromRow(ctx context.Context, row *database.AccountRo
 		account.AccessToken = at
 		account.AccountID = row.GetCredential("account_id")
 		account.Email = row.GetCredential("email")
-		if !isGrokAccount {
-			account.PlanType = row.GetCredential("plan_type")
-		}
 		if account.Status != StatusError {
 			account.HealthTier = HealthTierHealthy
 		}
@@ -10207,6 +10230,7 @@ func (s *Store) AddAccounts(accounts []*Account) {
 		acc.grokRuntimeSink = s
 		acc.proxyStore = s
 		acc.concurrencyStore = s
+		acc.codexPlanModels = &s.codexPlanModels
 		acc.recomputeEffectiveIgnoreUsageLimitStatus(ignoreUsageLimit)
 		acc.recomputeEffectiveGroupBaseConcurrency(s)
 		acc.recomputeSchedulerLocked(maxConcurrency)
@@ -11044,7 +11068,7 @@ func NormalizeAccountModels(values []string) []string {
 	return normalizeModelList(values)
 }
 
-// ApplyAccountModels 更新运行时账号的支持模型白名单（空列表 = 清空白名单，放行全部模型）。
+// ApplyAccountModels updates the account override. An empty list restores the Codex plan default.
 func (s *Store) ApplyAccountModels(dbID int64, models []string) bool {
 	acc := s.FindByID(dbID)
 	if acc == nil {
@@ -11053,6 +11077,7 @@ func (s *Store) ApplyAccountModels(dbID int64, models []string) bool {
 	acc.mu.Lock()
 	acc.Models = normalizeModelList(models)
 	acc.mu.Unlock()
+	s.notifySchedulerAvailability()
 	return true
 }
 

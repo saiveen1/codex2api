@@ -94,7 +94,7 @@ Codex2API 的个人维护分支，提供 OpenAI / Anthropic 兼容网关。本�
 
 ## Upstream
 
-基于 **[james-6-23/codex2api](https://github.com/james-6-23/codex2api)**，当前合入至 **`4514623`（包含 v3.1.6 及后续 Kiro 账号管理、协议与客户端兼容更新）**。原有网关及继承的功能、修复归功于上游和贡献者，不计为本 fork 新增；完整记录见[上游更新日志](CHANGELOG.md)。
+基于 **[james-6-23/codex2api](https://github.com/james-6-23/codex2api)**，当前合入至 **`e28a5172`（v3.2.5 及后续 OAuth 凭据版本修复）**。通用网关能力与部署方式见[该版本的上游概览](https://github.com/james-6-23/codex2api/blob/e28a5172/README.zh-CN.md)。原有网关及继承的功能、修复归功于上游和贡献者，不计为本 fork 新增；完整记录见[上游更新日志](CHANGELOG.md)。
 
 - **继承的功能**：独立 Kiro 渠道、完整账号管理页与套餐筛选、凭据导入导出与登录、Messages / Responses / Chat 适配，以及 Key 自助页按授权范围查看账号用量和使用重置卡的权限。Kiro 管理与本 fork 的 OAuth 网关各自独立。
 - **继承的修复与优化**：OpenMausBot / OpenCode 客户端指纹兼容；Kiro 凭据刷新租约、图片输入与结构化输出修复；图片日志记录上游自报模型（仅观测，不改计费）；Antigravity `-xhigh` 定价别名；自助页标题、共享账号卡片及权限保存修复。Kiro 滚动升级需遵守[旧实例与刷新入口隔离要求](docs/KIRO.md)。

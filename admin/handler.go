@@ -31,6 +31,8 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"golang.org/x/net/idna"
+
 	"github.com/codex2api/auth"
 	"github.com/codex2api/cache"
 	"github.com/codex2api/database"
@@ -47,35 +49,36 @@ import (
 
 // Handler 管理后台 API 处理器
 type Handler struct {
-	proxySubscriptions       *proxySubscriptionRuntime
-	oauthGateway             *oauthGatewayRuntime
-	oauthGatewayOnce         sync.Once
-	oauthGatewayWG           sync.WaitGroup
-	oauthGatewayInitErr      error
-	reauth                   scopedReauthStore
-	reauthExchange           scopedCodeExchange
-	accountImportFolders     accountImportFolderStore
-	intelligenceDeviceConfig *proxy.DeviceProfileConfig
-	intelligenceOnce         sync.Once
-	intelligenceWG           sync.WaitGroup
-	imageQueue               *imageJobQueue
-	imageJobCancels          sync.Map // job ID -> context.CancelFunc
-	qualityTestContext       context.Context
-	qualityTestWG            sync.WaitGroup
-	store                    *auth.Store
-	modelRefreshFuncs        map[string]channelModelRefreshFunc // nil = 各渠道默认实现；测试注入用
-	proxyRiskJobsMu          sync.RWMutex
-	proxyRiskJobs            map[string]*proxyRiskScoringJob
-	cache                    cache.TokenCache
-	authCacheProxy           *proxy.Handler
-	db                       *database.DB
-	cacheCfgStore            responseCacheSettingsStore
-	rateLimiter              *proxy.RateLimiter
-	systemUpdate             *systemUpdater
-	systemUpdateOnce         sync.Once
-	refreshAccount           func(context.Context, int64) error
-	trainingOptOutSubmit     trainingOptOutSubmitFunc
-	probeUsage               func(context.Context, *auth.Account) error
+	readCodexAccountModelList func(context.Context, *auth.Account) ([]string, error)
+	proxySubscriptions        *proxySubscriptionRuntime
+	oauthGateway              *oauthGatewayRuntime
+	oauthGatewayOnce          sync.Once
+	oauthGatewayWG            sync.WaitGroup
+	oauthGatewayInitErr       error
+	reauth                    scopedReauthStore
+	reauthExchange            scopedCodeExchange
+	accountImportFolders      accountImportFolderStore
+	intelligenceDeviceConfig  *proxy.DeviceProfileConfig
+	intelligenceOnce          sync.Once
+	intelligenceWG            sync.WaitGroup
+	imageQueue                *imageJobQueue
+	imageJobCancels           sync.Map // job ID -> context.CancelFunc
+	qualityTestContext        context.Context
+	qualityTestWG             sync.WaitGroup
+	store                     *auth.Store
+	modelRefreshFuncs         map[string]channelModelRefreshFunc // nil = 各渠道默认实现；测试注入用
+	proxyRiskJobsMu           sync.RWMutex
+	proxyRiskJobs             map[string]*proxyRiskScoringJob
+	cache                     cache.TokenCache
+	authCacheProxy            *proxy.Handler
+	db                        *database.DB
+	cacheCfgStore             responseCacheSettingsStore
+	rateLimiter               *proxy.RateLimiter
+	systemUpdate              *systemUpdater
+	systemUpdateOnce          sync.Once
+	refreshAccount            func(context.Context, int64) error
+	trainingOptOutSubmit      trainingOptOutSubmitFunc
+	probeUsage                func(context.Context, *auth.Account) error
 
 	promptRequestRecording bool
 	promptTraceExporter    *promptTraceExporter
@@ -157,6 +160,9 @@ type Handler struct {
 	// 余额查询短缓存避免账号列表重新渲染或多管理员同时打开页面时重复探测上游。
 	openAIResponsesBalanceMu    sync.RWMutex
 	openAIResponsesBalanceCache map[int64]openAIResponsesBalanceCacheEntry
+
+	// Serialize the DB-to-runtime reload shared by OpenCode edits and catalog syncs.
+	openCodeRuntimeReloadMu sync.Mutex
 
 	// 账号请求统计缓存,按渠道分键(codex/grok 各自刷新互不牵连;旧全量路径
 	// 用 "all" 键)。分页路径 stale-while-revalidate,TTL 见 requestCountCacheTTL。
@@ -1151,6 +1157,7 @@ func NewHandler(store *auth.Store, db *database.DB, tc cache.TokenCache, rl *pro
 		handler.imageProxy.SetRuntimeCache(tc)
 	}
 	store.SetUsageProbeCompletionFunc(handler.invalidateAccountSnapshotCaches)
+	store.SetCodexModelRefreshHook(handler.queueCodexModelSyncAfterRefresh)
 	handler.refreshAccount = handler.refreshSingleAccount
 	handler.probeUsage = handler.ProbeUsageSnapshot
 	handler.syncAccountPlanOnReset = handler.syncSingleAccountPlanOnReset
@@ -1256,6 +1263,7 @@ func (h *Handler) RegisterRoutes(r *gin.Engine) {
 	api.GET("/accounts/:id", h.GetAccount)
 	api.POST("/accounts", h.AddAccount)
 	api.POST("/accounts/at", h.AddATAccount)
+	api.POST("/accounts/codex/batch-models", h.BatchCodexModels)
 	api.POST("/accounts/codex/agent-identity", h.ImportCodexAgentIdentity)
 	api.POST("/accounts/codex/agent-identity/import", h.BatchImportCodexAgentIdentity)
 	api.POST("/accounts/openai-responses", h.AddOpenAIResponsesAccount)
@@ -1933,6 +1941,7 @@ type accountResponse struct {
 	BaseURL                       string                      `json:"base_url,omitempty"`
 	BalanceQueryURL               string                      `json:"balance_query_url,omitempty"`
 	Models                        []string                    `json:"models,omitempty"`
+	ModelsSource                  string                      `json:"models_source,omitempty"`
 	ModelMapping                  string                      `json:"model_mapping,omitempty"`
 	CodexClientMetadataMode       string                      `json:"codex_client_metadata_mode,omitempty"`
 	CodexPassthroughMode          string                      `json:"codex_passthrough_mode,omitempty"`
@@ -4960,8 +4969,8 @@ type updateAccountModelsRequest struct {
 }
 
 // UpdateAccountModels 设置 OAuth 账号的支持模型白名单。
-// Claude 账号仅接受 claude-* 原生模型；空数组 = 清空白名单，放行全部模型；
-// 非空时调度器只会把白名单内模型的请求派给该账号。
+// 非空时只派发白名单内的模型，Claude 账号仅接受 claude-* 原生模型。
+// 空数组清除单号白名单，Codex 账号随即继承已配置的套餐规则。
 func (h *Handler) UpdateAccountModels(c *gin.Context) {
 	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
 	if err != nil {
@@ -5001,11 +5010,18 @@ func (h *Handler) UpdateAccountModels(c *gin.Context) {
 
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
 	defer cancel()
-	if err := h.db.UpdateCredentials(ctx, id, map[string]interface{}{"models": models}); err != nil {
+	if isCodexOAuthAccount(account) {
+		err = h.saveManualCodexModels(ctx, account, models)
+	} else {
+		err = h.db.UpdateCredentials(ctx, id, map[string]interface{}{"models": models})
+		if err == nil {
+			h.store.ApplyAccountModels(id, models)
+		}
+	}
+	if err != nil {
 		writeInternalError(c, err)
 		return
 	}
-	h.store.ApplyAccountModels(id, models)
 	h.db.InsertAccountEventAsync(id, "updated", "account_models")
 	c.JSON(http.StatusOK, gin.H{"models": models})
 }
@@ -5029,7 +5045,7 @@ func validateAccountModelsForAccount(account *auth.Account, models []string) err
 }
 
 // SyncAccountUpstreamModels 用账号自身凭据实时拉取上游模型清单，
-// 返回该账号真实可用的模型 slug 列表。账号白名单本身只读不落库，由管理端确认后再保存；
+// 返回本次清单的模型 slug。命中自动同步的 Codex 账号可直接保存，手工白名单保留；
 // 但清单里注册表尚不认识的模型会顺手学习进注册表（只增不改不删，与客户端刷新
 // 选单时的学习同一实现）：否则 Trusted Access for Cyber 这类只有个别账号才有的模型
 // 探测看得见、保存进白名单后 /v1/models 却不列、调用直接报模型不存在（issue #624）。
@@ -5080,35 +5096,16 @@ func (h *Handler) SyncAccountUpstreamModels(c *gin.Context) {
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(c.Request.Context(), 20*time.Second)
-	defer cancel()
-	daybreakSnapshot := account.BeginDaybreakObservation()
-	manifest, err := proxy.FetchCodexModelsManifest(ctx, account, h.store.ResolveProxyForAccount(account), "", "", nil)
+	models, saved, err := h.syncCodexModels(c.Request.Context(), account, false)
 	if err != nil {
-		writeError(c, http.StatusBadGateway, fmt.Sprintf("拉取上游模型清单失败: %s", err.Error()))
+		if errors.Is(err, database.ErrCodexModelsChanged) {
+			writeError(c, http.StatusConflict, err.Error())
+		} else {
+			writeError(c, http.StatusBadGateway, err.Error())
+		}
 		return
 	}
-	proxy.RecordResponsesLiteSupportFromManifest(manifest.Body)
-	if err := manifest.SaveCapabilities(ctx, h.db); err != nil {
-		writeError(c, http.StatusBadGateway, "保存 Codex 能力快照失败: "+err.Error())
-		return
-	}
-	if err := (proxy.DaybreakObservation{Account: account, Snapshot: daybreakSnapshot, Body: manifest.Body}).Save(ctx, h.db); err != nil {
-		writeError(c, http.StatusBadGateway, "保存 Daybreak 能力失败: "+err.Error())
-		return
-	}
-	models := auth.NormalizeAccountModels(proxy.ExtractManifestModelSlugs(manifest.Body))
-	if len(models) == 0 {
-		writeError(c, http.StatusBadGateway, "上游模型清单未返回可用模型")
-		return
-	}
-	// 学习失败只记日志，不影响本次探测结果的返回。
-	if added, learnErr := proxy.LearnModelsFromManifest(ctx, h.db, manifest.Body, time.Now().UTC()); learnErr != nil {
-		log.Printf("[账号 %d] 模型清单学习失败（不影响探测结果）: %v", id, learnErr)
-	} else if len(added) > 0 {
-		log.Printf("[账号 %d] 已从上游模型清单学习 %d 个新模型进注册表: %s", id, len(added), strings.Join(added, ", "))
-	}
-	c.JSON(http.StatusOK, gin.H{"models": models})
+	c.JSON(http.StatusOK, gin.H{"models": models, "saved": saved})
 }
 
 // importToken 导入时的统一 token 载体
@@ -7503,7 +7500,7 @@ func (h *Handler) refreshAccountByID(ctx context.Context, id int64) error {
 }
 
 func (h *Handler) refreshAccountByIDWithProbe(ctx context.Context, id int64, probeAfterRefresh bool) error {
-	refreshCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	refreshCtx, cancel := context.WithTimeout(auth.WithScheduledCodexModelWarmup(ctx, id), 30*time.Second)
 	defer cancel()
 
 	refreshFn := h.refreshAccount
@@ -7518,17 +7515,17 @@ func (h *Handler) refreshAccountByIDWithProbe(ctx context.Context, id int64, pro
 	// 续费后 access/id token 里的 chatgpt_subscription_active_until 不一定立即更新（会滞后），
 	// 仅靠 token 刷新会让"有效期"长期停留在旧值；wham/usage 返回的是服务端当前订阅到期时间。
 	// （issue #300）
-	if probeAfterRefresh {
-		probe := h.usageProbeFunc()
-		if probe == nil || h.store == nil {
-			return nil
-		}
+	if probeAfterRefresh && h.store != nil {
 		if acc := h.store.FindByID(id); acc != nil {
-			probeCtx, probeCancel := context.WithTimeout(ctx, 15*time.Second)
-			if err := probe(probeCtx, acc); err != nil {
-				log.Printf("[账号 %d] 刷新后用量/订阅到期探针失败（忽略）: %v", id, err)
+			if probe := h.usageProbeFunc(); probe != nil {
+				probeCtx, probeCancel := context.WithTimeout(ctx, 15*time.Second)
+				if err := probe(probeCtx, acc); err != nil {
+					log.Printf("[账号 %d] 刷新后用量/订阅到期探针失败（忽略）: %v", id, err)
+				}
+				probeCancel()
 			}
-			probeCancel()
+			// The usage probe may have resolved an unknown plan to free.
+			h.queueCodexModelSyncAfterRefresh(acc)
 		}
 	}
 	return nil
@@ -9958,6 +9955,8 @@ type settingsResponse struct {
 	OAuthModelCooldownSeconds          int                              `json:"oauth_model_cooldown_seconds"`
 	OAuthModelCooldownBackoffEnabled   bool                             `json:"oauth_model_cooldown_backoff_enabled"`
 	OAuthUnsupportedCooldownSeconds    int                              `json:"oauth_unsupported_model_cooldown_seconds"`
+	CodexPlanModelAllowlists           map[string][]string              `json:"codex_plan_model_allowlists"`
+	CodexModelAutoSyncMode             string                           `json:"codex_model_auto_sync_mode"`
 	OutputGuardEnabled                 bool                             `json:"output_guard_enabled"`
 	OutputGuardMaxToolArgumentBytes    int64                            `json:"output_guard_max_tool_argument_bytes"`
 	OutputGuardMaxToolArgumentDeltas   int                              `json:"output_guard_max_tool_argument_deltas"`
@@ -10073,6 +10072,8 @@ type updateSettingsReq struct {
 	AllowRemoteMigration                *bool                            `json:"allow_remote_migration"`
 	ModelMapping                        *string                          `json:"model_mapping"`
 	CodexModelMapping                   *string                          `json:"codex_model_mapping"`
+	CodexPlanModelAllowlists            json.RawMessage                  `json:"codex_plan_model_allowlists"`
+	CodexModelAutoSyncMode              *string                          `json:"codex_model_auto_sync_mode"`
 	PayloadRules                        *string                          `json:"payload_rules"`
 	ReasoningEffortModels               *string                          `json:"reasoning_effort_models"`
 	ResinURL                            *string                          `json:"resin_url"`
@@ -10950,6 +10951,8 @@ func (h *Handler) GetSettings(c *gin.Context) {
 		CacheLabel:                          h.cacheLabel,
 		ModelMapping:                        h.store.GetModelMapping(),
 		CodexModelMapping:                   h.store.GetCodexModelMapping(),
+		CodexPlanModelAllowlists:            h.store.GetCodexPlanModelAllowlists(),
+		CodexModelAutoSyncMode:              h.store.GetCodexModelAutoSyncMode(),
 		PayloadRules:                        h.store.GetPayloadRules(),
 		ReasoningEffortModels:               h.store.GetReasoningEffortModels(),
 		ResinURL:                            resinURL,
@@ -11119,6 +11122,44 @@ func (h *Handler) updatePromptFilterCustomPatterns(c *gin.Context, patterns []pr
 	h.GetSettings(c)
 }
 
+// parseCodexPlanModelAllowlists decodes a complete replacement. Plan keys mirror
+// the raw account plan filter, including distinct pro, prolite and promax tiers.
+func parseCodexPlanModelAllowlists(raw json.RawMessage) (map[string][]string, error) {
+	var rules map[string][]string
+	if err := json.Unmarshal(raw, &rules); err != nil || rules == nil {
+		return nil, fmt.Errorf("codex_plan_model_allowlists 必须是套餐到模型列表的 JSON 对象")
+	}
+	normalized := make(map[string][]string, len(rules))
+	seen := make(map[string]bool, len(rules))
+	for name, models := range rules {
+		plan := strings.ToLower(strings.TrimSpace(name))
+		if plan == "" || security.ValidateModelName(plan) != nil {
+			return nil, fmt.Errorf("套餐标识无效: %q", name)
+		}
+		if seen[plan] {
+			return nil, fmt.Errorf("套餐标识重复: %s", plan)
+		}
+		seen[plan] = true
+		if models == nil {
+			return nil, fmt.Errorf("套餐 %s 的模型列表必须是数组", plan)
+		}
+		for _, model := range models {
+			model = strings.TrimSpace(model)
+			if model == "" || security.ValidateModelName(model) != nil {
+				return nil, fmt.Errorf("套餐 %s 的模型名称无效: %q", plan, model)
+			}
+		}
+		models = auth.NormalizeAccountModels(models)
+		if len(models) > 200 {
+			return nil, fmt.Errorf("每个套餐的模型数量不能超过 200")
+		}
+		if len(models) > 0 {
+			normalized[plan] = models
+		}
+	}
+	return normalized, nil
+}
+
 // UpdateSettings 更新系统设置（实时生效）
 func (h *Handler) UpdateSettings(c *gin.Context) {
 	var req updateSettingsReq
@@ -11159,6 +11200,23 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 			return
 		}
 		req.CodexImagesMainModel = &normalized
+	}
+	var codexPlanModelAllowlists map[string][]string
+	var codexModelAutoSyncMode string
+	if req.CodexModelAutoSyncMode != nil {
+		codexModelAutoSyncMode = strings.ToLower(strings.TrimSpace(*req.CodexModelAutoSyncMode))
+		if !auth.ValidCodexModelAutoSyncMode(codexModelAutoSyncMode) {
+			writeError(c, http.StatusBadRequest, "codex_model_auto_sync_mode 必须是 off、free 或 all")
+			return
+		}
+	}
+	if req.CodexPlanModelAllowlists != nil {
+		rules, err := parseCodexPlanModelAllowlists(req.CodexPlanModelAllowlists)
+		if err != nil {
+			writeError(c, http.StatusBadRequest, err.Error())
+			return
+		}
+		codexPlanModelAllowlists = rules
 	}
 	modelCooldownUpdateRequested := req.RelayModelCooldownMode != nil ||
 		req.RelayModelCooldownSeconds != nil ||
@@ -12558,6 +12616,8 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 		AllowRemoteMigration:                h.store.GetAllowRemoteMigration() && hasAdminSecret,
 		ModelMapping:                        h.store.GetModelMapping(),
 		CodexModelMapping:                   h.store.GetCodexModelMapping(),
+		CodexPlanModelAllowlists:            codexPlanModelAllowlists,
+		CodexModelAutoSyncMode:              codexModelAutoSyncMode,
 		PayloadRules:                        h.store.GetPayloadRules(),
 		ReasoningEffortModels:               h.store.GetReasoningEffortModels(),
 		ResinURL:                            resinURL,
@@ -12684,6 +12744,12 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 		// settings 事务提交成功后立即热应用基础运行时上限与全局限流，
 		// 确保后续 UpdateContinuousRetryPolicy 等独立步骤即使失败，
 		// 已提交到数据库的并发/重试/RPM 配置在本实例内存中也保持一致。
+		if req.CodexModelAutoSyncMode != nil {
+			h.store.SetCodexModelAutoSyncMode(codexModelAutoSyncMode)
+		}
+		if codexPlanModelAllowlists != nil {
+			h.store.SetCodexPlanModelAllowlists(codexPlanModelAllowlists)
+		}
 		if maxConcurrencyChanged {
 			h.store.SetMaxConcurrency(maxConcurrencyToApply)
 			log.Printf("设置已更新: max_concurrency = %d", maxConcurrencyToApply)
@@ -12991,6 +13057,8 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 		ExpiredCleaned:                      expiredCleaned,
 		ModelMapping:                        h.store.GetModelMapping(),
 		CodexModelMapping:                   h.store.GetCodexModelMapping(),
+		CodexPlanModelAllowlists:            h.store.GetCodexPlanModelAllowlists(),
+		CodexModelAutoSyncMode:              h.store.GetCodexModelAutoSyncMode(),
 		PayloadRules:                        h.store.GetPayloadRules(),
 		ReasoningEffortModels:               h.store.GetReasoningEffortModels(),
 		ResinURL:                            resinURL,
@@ -13422,6 +13490,138 @@ type migrateReq struct {
 	AdminKey string `json:"admin_key"`
 }
 
+func parseMigrateRemoteURL(raw string) (*url.URL, error) {
+	parsed, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || parsed == nil || parsed.Host == "" {
+		return nil, fmt.Errorf("url 必须是完整的 https 地址")
+	}
+	switch strings.ToLower(parsed.Scheme) {
+	case "https":
+		return parsed, nil
+	case "http":
+		if isMigrateLoopbackHost(parsed.Hostname()) {
+			return parsed, nil
+		}
+		return nil, fmt.Errorf("明文 http 仅允许用于本机回环地址")
+	default:
+		return nil, fmt.Errorf("url 必须是完整的 https 地址")
+	}
+}
+
+func isMigrateLoopbackHost(host string) bool {
+	host = strings.TrimSpace(host)
+	if host == "" {
+		return false
+	}
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+func migrateURLPort(u *url.URL) string {
+	if u == nil {
+		return ""
+	}
+	if port := u.Port(); port != "" {
+		return port
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http":
+		return "80"
+	case "https":
+		return "443"
+	default:
+		return ""
+	}
+}
+
+func isPureASCIIHost(host string) bool {
+	for i := 0; i < len(host); i++ {
+		if host[i] >= utf8.RuneSelf {
+			return false
+		}
+	}
+	return true
+}
+
+func migrateHostASCII(host string) (string, bool) {
+	host = strings.TrimSpace(host)
+	if host == "" {
+		return "", false
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return ip.String(), true
+	}
+	if isPureASCIIHost(host) {
+		return host, true
+	}
+	ascii, err := idna.Lookup.ToASCII(host)
+	if err != nil || ascii == "" {
+		return "", false
+	}
+	return ascii, true
+}
+
+func sameMigrateHost(a, b string) bool {
+	left, okLeft := migrateHostASCII(a)
+	right, okRight := migrateHostASCII(b)
+	if !okLeft || !okRight {
+		return false
+	}
+	return strings.EqualFold(left, right)
+}
+
+func sameMigrateOrigin(a, b *url.URL) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	return strings.EqualFold(a.Scheme, b.Scheme) &&
+		sameMigrateHost(a.Hostname(), b.Hostname()) &&
+		migrateURLPort(a) == migrateURLPort(b)
+}
+
+func validateMigrateRedirectURL(next, original *url.URL) error {
+	if next == nil || original == nil {
+		return fmt.Errorf("拒绝无效重定向")
+	}
+	if strings.EqualFold(original.Scheme, "https") && strings.EqualFold(next.Scheme, "http") {
+		return fmt.Errorf("拒绝将 https 重定向到 http")
+	}
+	if !sameMigrateOrigin(original, next) {
+		return fmt.Errorf("拒绝跨源重定向")
+	}
+	if strings.EqualFold(next.Scheme, "http") && !isMigrateLoopbackHost(next.Hostname()) {
+		return fmt.Errorf("明文 http 仅允许用于本机回环地址")
+	}
+	scheme := strings.ToLower(next.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return fmt.Errorf("拒绝无效重定向")
+	}
+	return nil
+}
+
+func migrateAccountsCheckRedirect(req *http.Request, via []*http.Request) error {
+	if req == nil || req.URL == nil {
+		return fmt.Errorf("拒绝无效重定向")
+	}
+	if len(via) == 0 || via[0] == nil || via[0].URL == nil {
+		return fmt.Errorf("拒绝无效重定向")
+	}
+	if len(via) >= 10 {
+		return errors.New("stopped after 10 redirects")
+	}
+	return validateMigrateRedirectURL(req.URL, via[0].URL)
+}
+
+func newMigrateAccountsClient() *http.Client {
+	return &http.Client{
+		Timeout:       60 * time.Second,
+		CheckRedirect: migrateAccountsCheckRedirect,
+	}
+}
+
 // MigrateAccounts 从远程 codex2api 实例迁移健康账号（SSE 流式进度）
 func (h *Handler) MigrateAccounts(c *gin.Context) {
 	if !h.hasConfiguredAdminSecret(c.Request.Context()) {
@@ -13438,9 +13638,9 @@ func (h *Handler) MigrateAccounts(c *gin.Context) {
 		writeError(c, http.StatusBadRequest, "url 和 admin_key 是必填字段")
 		return
 	}
-	parsedURL, err := url.Parse(strings.TrimSpace(req.URL))
-	if err != nil || parsedURL.Host == "" || (parsedURL.Scheme != "http" && parsedURL.Scheme != "https") {
-		writeError(c, http.StatusBadRequest, "url 必须是完整的 http/https 地址")
+	parsedURL, err := parseMigrateRemoteURL(req.URL)
+	if err != nil {
+		writeError(c, http.StatusBadRequest, err.Error())
 		return
 	}
 
@@ -13457,7 +13657,7 @@ func (h *Handler) MigrateAccounts(c *gin.Context) {
 	}
 	httpReq.Header.Set("X-Admin-Key", req.AdminKey)
 
-	resp, err := (&http.Client{Timeout: 60 * time.Second}).Do(httpReq)
+	resp, err := newMigrateAccountsClient().Do(httpReq)
 	if err != nil {
 		writeError(c, http.StatusBadGateway, "连接远程实例失败: "+err.Error())
 		return

@@ -1,5 +1,53 @@
 # Changelog
 
+## v3.2.5 - 2026-11-30
+
+### Features
+
+- **Select the models each OpenCode Go or Zen account can serve (#921, requested by @Todd-Liang).** The account editor can fetch the upstream catalog before saving, search it and select individual models. Existing accounts can use their stored connection without re-entering the key. The selection controls model discovery, routing and connection tests and survives catalog refreshes. Choosing the full catalog restores automatic discovery.
+
+- **Set Codex model defaults by plan and sync account-specific lists (#940, requested by @zjm54321).** Accounts without their own list inherit their plan's text models. Optional automatic sync can target Free accounts or all eligible accounts and preserves manual lists. Administrators can also set or sync lists for selected accounts or all accounts matching a filter. Failed or empty upstream responses preserve the previous selection.
+
+- **Image Studio adds a result filmstrip, reference-image controls and searchable collections.** The admin workspace and user portal share a generation canvas, drag-and-drop or pasted references, gallery and history filters, reusable history parameters and prompt template controls.
+
+- **Public Images API supports edge-to-edge 2K and 4K output (#942, #947, @ShaoWenbinSaleh).** Set `upscale_fit` to `cover` for a centered crop to a specified canvas in generation and edit requests. The default `pad` keeps the full composition.
+
+- **Antigravity OAuth supports an optional first-user-turn system prompt (#880, reported by @ExoticSkywing, #937 by @Blueman3112).** The default placement remains the system instruction. The optional mode preserves fenced examples and derives session identity before moving the prompt.
+
+### Fixes
+
+- **Remote account migration confines the admin key to the configured origin (#943, reported by @ShaoWenbinSaleh, #944 and #945 by @koeria).** Non-loopback migrations require HTTPS. Redirect checks compare the scheme, hostname and effective port, including internationalized hostnames, and reject redirects that would send the key to another origin.
+
+- **API keys use fixed weekly periods for cost and token quotas (#938, @ghchdll).** Each 168-hour period starts from key creation or the last ordinary reset. A gifted reset clears eligible usage without postponing the next full reset. The usage portal shows that reset time, and cached totals expire at the same boundary.
+
+- **Claude OAuth forwards the Claude Code auto-mode classifier beta (#811, reported by @ilovebamboo).** The Messages path accepts the client-supplied `dangerous-tool-use-2026-09-03` beta and preserves `safeguards` and `safeguard_results` in JSON and streaming exchanges.
+
+- **Antigravity handles Codex identity openers and reports structured 429 reasons (#939, reported by @AceCandy).** The OAuth request converter recognizes Codex identity lines while preserving instructions and fenced examples. Sanitized diagnostics distinguish upstream quota signals and retry delays from a 429 without structured details.
+
+## v3.2.4 - 2026-11-29
+
+### Fixes
+
+- **System update modal shows the up-to-date status on Docker deployments instead of a warning badge.** In container environments, the backend attaches an informational Docker upgrade notice to `warning`, which previously took precedence over the up-to-date check and displayed a yellow warning pill even when the running version matched the latest release. The modal now reserves the warning badge for actual update-source failures (when release metadata is unavailable), displays the green up-to-date status when the latest release matches, and keeps the Docker upgrade notice in the left-rail callout.
+
+- **API Keys window cost pills keep standard two-decimal USD formatting and browser regression tests cover the redesigned drawer.** Window cost pills now format amounts of $1 and above with two decimal places (matching the main quota display), and the standalone API Keys browser test harness wraps `APIKeys` with `VisibleChannelsProvider` and verifies in-flight permission saves across the new Portal Access tab.
+
+## v3.2.3 - 2026-11-29
+
+### Features
+
+- **System update modal displays release notes and version metadata.** Selecting the version indicator in the sidebar opens a dedicated modal showing the latest release notes, published timestamp, release link, current and target version details, and one-click update controls.
+
+- **Dashboard, Usage analytics, Operations overview, Settings, and API Keys pages adopt the redesigned Studio UI.** Dashboard and Usage add enriched chart telemetry (`first_token_ms`, `user_billed`, `account_billed`, and per-model token/error breakdowns on PostgreSQL and SQLite), an insights deck, a custom calendar date-range picker, and refined log metrics and timing badges. Operations surfaces health sparklines, runtime guards telemetry, and infrastructure status decks. Settings introduces a sticky top command dock, quick search, and Studio cards. API Keys introduces top-level Keys, Token Usage, and Auth & Portals tabs, visible-channel filtering, de-noised policy and window-cost badges, a right-hand edit drawer, and a Token Usage summary strip with share bars.
+
+### Fixes
+
+- **Antigravity quota-exhausted 429 responses now fail over immediately to another eligible account.** When Cloud Code returns HTTP 429 with `ErrorInfo.reason=QUOTA_EXHAUSTED`, the gateway passes the response straight to account selection instead of retrying other endpoints on the same credential, allowing the scheduler to apply the original reset hint and switch accounts within the configured retry budget.
+
+- **Cross-protocol streaming preserves parallel tool calls, truncated arguments, and cumulative token usage.** Grok and OpenCode serving `/v1/responses` over Chat upstreams reconstruct parallel tool calls by index or ID, emit `response.incomplete` with `reason: max_output_tokens` when upstream stops with `finish_reason=length`, and retain truncated tool arguments across Responses, Chat Completions, and Anthropic Messages streams. Messages and Antigravity Gemini streams translated to Responses keep previously reported cumulative usage fields when later frames omit them or carry empty usage objects, preserving reasoning tokens as output details.
+
+- **Sidebar, topbar, channel switcher, and mode menu alignment fixed (#936, reported by @MagnetOscar).** Centered the collapsed sidebar logo and search button on the navigation icon axis, restored compact width for the Accounts page channel switcher, balanced padding and checkmark spacing inside the Pool/Personal mode menu, and vertically centered narrow-screen topbar controls.
+
 ## v3.2.2 - 2026-11-28
 
 ### Features

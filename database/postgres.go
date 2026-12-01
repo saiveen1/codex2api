@@ -1508,6 +1508,8 @@ func (db *DB) migrate(ctx context.Context) error {
 	ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS claude_oauth_keepalive_enabled BOOLEAN DEFAULT FALSE;
 	ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS model_mapping TEXT DEFAULT '{}';
 	ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS codex_model_mapping TEXT DEFAULT '{}';
+	ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS codex_plan_model_allowlists TEXT NOT NULL DEFAULT '{}';
+	ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS codex_model_auto_sync_mode TEXT NOT NULL DEFAULT 'off';
 	ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS payload_rules TEXT DEFAULT '{}';
 	ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS reasoning_effort_models TEXT DEFAULT '[]';
 	ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS background_refresh_interval_minutes INT DEFAULT 2;
@@ -1911,8 +1913,8 @@ type APIKeyRow struct {
 //   - RPM: 每分钟请求数 (滑动 60s 窗口)。
 //   - RPD: 每天请求数 (滑动 24h 窗口)。
 //   - MaxConcurrency: 同一 API Key 在当前实例内允许的最大并发请求数。
-//   - CostLimit5h / CostLimit7d: 美元成本上限,滑动 5h / 7d 窗口,与账号侧窗口语义一致。
-//   - TokenLimit5h / TokenLimit7d: token 上限,滑动 5h / 7d 窗口。
+//   - CostLimit5h / TokenLimit5h: 美元成本/token 上限,滑动 5h 窗口。
+//   - CostLimit7d / TokenLimit7d: 美元成本/token 上限,创建或普通重置时锚定的固定 7d 周期。
 //   - CostLimitDaily / TokenLimitDaily: 自然日(服务器本地时区,零点清零)上限。与滑动窗口
 //     不同,到点全额恢复;与 scope 维度的 1d(滚动 24h)也刻意区分(issue #460)。
 //   - PlanAllow: 账号套餐白名单(plus/pro/team/...)。非空时该 Key 仅调度命中其一的账号,
@@ -2400,8 +2402,8 @@ type APIKeyQuotaResetTarget struct {
 	Key string
 }
 
-// ResetAPIKeyQuota clears cumulative usage and records a cutoff that restarts
-// the API key's 5h/7d windows without deleting historical usage logs.
+// ResetAPIKeyQuota clears cumulative usage, restarts the 5h cutoff and anchors
+// a new fixed 7d period, without deleting historical usage logs.
 func (db *DB) ResetAPIKeyQuota(ctx context.Context, id int64) (*APIKeyQuotaResetTarget, error) {
 	db.FlushUsageLogs()
 	target := &APIKeyQuotaResetTarget{}
@@ -2523,10 +2525,12 @@ type SystemSettings struct {
 	MaxRateLimitRetries                int
 	ContinuousRetryPolicy              string // JSON: database.ContinuousRetryPolicy
 	AllowRemoteMigration               bool
-	ModelMapping                       string // JSON: {"anthropic_model": "codex_model", ...}
-	CodexModelMapping                  string // JSON: {"requested_codex_model": "upstream_codex_model", ...}
-	PayloadRules                       string // JSON: 请求体重写规则（default/override/append/filter 等规则组）
-	ReasoningEffortModels              string // JSON: [{"model":"gpt-5.5","effort":"xhigh"}, ...]
+	ModelMapping                       string              // JSON: {"anthropic_model": "codex_model", ...}
+	CodexModelMapping                  string              // JSON: {"requested_codex_model": "upstream_codex_model", ...}
+	CodexPlanModelAllowlists           map[string][]string // nil preserves the current rules on update; an empty map clears them.
+	CodexModelAutoSyncMode             string              // Empty preserves the current mode on update.
+	PayloadRules                       string              // JSON: 请求体重写规则（default/override/append/filter 等规则组）
+	ReasoningEffortModels              string              // JSON: [{"model":"gpt-5.5","effort":"xhigh"}, ...]
 	BackgroundQuietHours               string
 	BackgroundRefreshIntervalMinutes   int
 	UsageProbeMaxAgeMinutes            int
@@ -2767,6 +2771,7 @@ func (db *DB) GetSystemSettings(ctx context.Context) (*SystemSettings, error) {
 	// 模板缓存列仍留在表里，读取后丢弃，避免改动既有 SELECT 列序。
 	var ignoredTurnStateTemplateCache bool
 	var ignoredTurnStateAccountMode string
+	var codexPlanModelAllowlists string
 	err := db.conn.QueryRowContext(ctx, `
 		SELECT COALESCE(site_name, 'CodexProxy'), COALESCE(site_logo, ''),
 		       max_concurrency, global_rpm, test_model, COALESCE(test_content, 'hi'), test_concurrency, proxy_url, pg_max_conns, redis_pool_size,
@@ -2890,7 +2895,7 @@ func (db *DB) GetSystemSettings(ctx context.Context) (*SystemSettings, error) {
 		       COALESCE(codex_ws_downstream_keepalive_slots, 8),
 		       COALESCE(background_quiet_hours, '[]'),
 		       COALESCE(claude_oauth_keepalive_enabled, false),
-		       import_training_opt_out_enabled
+		       import_training_opt_out_enabled, codex_plan_model_allowlists, codex_model_auto_sync_mode
 			FROM system_settings WHERE id = 1
 		`).Scan(
 		&s.SiteName, &s.SiteLogo,
@@ -2980,13 +2985,16 @@ func (db *DB) GetSystemSettings(ctx context.Context) (*SystemSettings, error) {
 		&s.CodexTelemetryTimingDebug,
 		&s.AutoResetCreditsOnExhaustionEnabled,
 		&s.CodexWSDownstreamKeepaliveSlots, &s.BackgroundQuietHours, &s.ClaudeOAuthKeepaliveEnabled,
-		&s.ImportTrainingOptOutEnabled,
+		&s.ImportTrainingOptOutEnabled, &codexPlanModelAllowlists, &s.CodexModelAutoSyncMode,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
+	}
+	if err := json.Unmarshal([]byte(codexPlanModelAllowlists), &s.CodexPlanModelAllowlists); err != nil {
+		return nil, fmt.Errorf("read Codex plan model allowlists: %w", err)
 	}
 	if err := db.conn.QueryRowContext(ctx, `SELECT COALESCE(codex_synced_desktop_mac_build, ''),
 		COALESCE(codex_synced_desktop_windows_build, ''), COALESCE(codex_synced_vscode_build, '')
@@ -3153,6 +3161,15 @@ func (db *DB) UpdateSystemSettings(ctx context.Context, s *SystemSettings) error
 // updateSystemSettingsWithExecer 执行全局设置 upsert。它不关心调用方是
 // *sql.DB 还是 *sql.Tx，由调用方决定是否与其他写入共享事务。
 func updateSystemSettingsWithExecer(ctx context.Context, execer systemSettingsExecer, s *SystemSettings) error {
+	var codexPlanModelAllowlists *string
+	if s.CodexPlanModelAllowlists != nil {
+		encoded, err := json.Marshal(s.CodexPlanModelAllowlists)
+		if err != nil {
+			return err
+		}
+		rules := string(encoded)
+		codexPlanModelAllowlists = &rules
+	}
 	quietHours, quietErr := NormalizeBackgroundQuietHours(s.BackgroundQuietHours)
 	if quietErr != nil {
 		return quietErr
@@ -3265,9 +3282,11 @@ func updateSystemSettingsWithExecer(ctx context.Context, execer systemSettingsEx
 					codex_ws_downstream_keepalive_slots,
 					import_usage_probe_enabled,
 					background_quiet_hours,
-					claude_oauth_keepalive_enabled
+					claude_oauth_keepalive_enabled,
+					codex_plan_model_allowlists,
+					codex_model_auto_sync_mode
 				)
-				VALUES (1, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, $39, $40, $41, $42, $43, $44, $45, $46, $47, $48, $49, $50, $51, $52, $53, $54, $55, $56, $57, $58, $59, $60, $61, $62, $63, $64, $65, $66, $67, $68, $69, $70, $71, $72, $73, $74, $75, $76, $77, $78, $79, $80, $81, $82, $83, $84, $85, $86, $87, $88, $89, $90, $91, $92, $93, $94, $95, $96, $97, $98, $99, $100, $101, $102, $103, $104, $105, $106, $107, $108, $109, $110, $111, $112, $113, $114, $115, $116, $117, $118, $119, $120, $121, $122, $123, $124, $125, $126, $127, $130, $131, $132, $133)
+				VALUES (1, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, $39, $40, $41, $42, $43, $44, $45, $46, $47, $48, $49, $50, $51, $52, $53, $54, $55, $56, $57, $58, $59, $60, $61, $62, $63, $64, $65, $66, $67, $68, $69, $70, $71, $72, $73, $74, $75, $76, $77, $78, $79, $80, $81, $82, $83, $84, $85, $86, $87, $88, $89, $90, $91, $92, $93, $94, $95, $96, $97, $98, $99, $100, $101, $102, $103, $104, $105, $106, $107, $108, $109, $110, $111, $112, $113, $114, $115, $116, $117, $118, $119, $120, $121, $122, $123, $124, $125, $126, $127, $130, $131, $132, $133, COALESCE($134, '{}'), COALESCE(NULLIF($135, ''), 'off'))
 				ON CONFLICT (id) DO UPDATE SET
 				site_name               = EXCLUDED.site_name,
 				site_logo               = EXCLUDED.site_logo,
@@ -3396,7 +3415,9 @@ func updateSystemSettingsWithExecer(ctx context.Context, execer systemSettingsEx
 					auto_reset_credits_on_exhaustion_enabled = EXCLUDED.auto_reset_credits_on_exhaustion_enabled,
 					codex_ws_downstream_keepalive_slots = EXCLUDED.codex_ws_downstream_keepalive_slots,
 					background_quiet_hours = EXCLUDED.background_quiet_hours,
-					claude_oauth_keepalive_enabled = EXCLUDED.claude_oauth_keepalive_enabled
+					claude_oauth_keepalive_enabled = EXCLUDED.claude_oauth_keepalive_enabled,
+					codex_plan_model_allowlists = COALESCE($134, system_settings.codex_plan_model_allowlists),
+					codex_model_auto_sync_mode = COALESCE(NULLIF($135, ''), system_settings.codex_model_auto_sync_mode)
 			`, NormalizeSiteName(s.SiteName), strings.TrimSpace(s.SiteLogo),
 		s.MaxConcurrency, s.GlobalRPM, s.TestModel, testContent, s.TestConcurrency, s.ProxyURL, s.PgMaxConns, s.RedisPoolSize,
 		s.AutoCleanUnauthorized, s.AutoCleanRateLimited, s.AdminSecret, s.AutoCleanFullUsage, s.ProxyPoolEnabled,
@@ -3455,7 +3476,8 @@ func updateSystemSettingsWithExecer(ctx context.Context, execer systemSettingsEx
 		s.AutoResetCreditsOnExhaustionEnabled,
 		s.PreservePromptFilterCustomPatterns,
 		s.PreservePromptFilterReviewAPIKey, NormalizeCodexWSDownstreamKeepaliveSlots(s.CodexWSDownstreamKeepaliveSlots),
-		s.ImportUsageProbeEnabled == nil || *s.ImportUsageProbeEnabled, quietHours, s.ClaudeOAuthKeepaliveEnabled)
+		s.ImportUsageProbeEnabled == nil || *s.ImportUsageProbeEnabled, quietHours, s.ClaudeOAuthKeepaliveEnabled,
+		codexPlanModelAllowlists, s.CodexModelAutoSyncMode)
 	return err
 }
 
@@ -8628,8 +8650,19 @@ func (db *DB) UpdateOpenAIResponsesAccount(ctx context.Context, id int64, name s
 	return tx.Commit()
 }
 
+func oauthAccountCredentialChanged(before, after map[string]interface{}) bool {
+	for _, key := range []string{"refresh_token", "access_token", "session_token", "id_token", "upstream_type", "account_id"} {
+		if strings.TrimSpace(credentialStringFromMap(before, key)) != strings.TrimSpace(credentialStringFromMap(after, key)) {
+			return true
+		}
+	}
+	return false
+}
+
 func (db *DB) UpdateOAuthAccountCredentials(ctx context.Context, id int64, credentials map[string]interface{}, proxyURL string) error {
-	return db.updateOAuthAccountCredentials(ctx, id, credentials, proxyURL, nil)
+	return db.withSQLiteWriteLock(ctx, func() error {
+		return db.updateOAuthAccountCredentials(ctx, id, credentials, proxyURL, nil)
+	})
 }
 
 // UpdateScopedOAuthCredentials refuses to overwrite a changed authorization snapshot.
@@ -8682,7 +8715,8 @@ func (db *DB) updateOAuthAccountCredentials(ctx context.Context, id int64, crede
 			}
 		}
 	}
-	merged := mergeCredentialMaps(current, credentials)
+	merged := mergeCredentialMaps(cloneCredentialUpdates(current), credentials)
+	identityChanged := expected != nil || oauthAccountCredentialChanged(current, merged)
 	credJSON, err := json.Marshal(encryptSensitiveCredentials(merged))
 	if err != nil {
 		return fmt.Errorf("序列化 credentials 失败: %w", err)
@@ -8693,7 +8727,7 @@ func (db *DB) updateOAuthAccountCredentials(ctx context.Context, id int64, crede
 		credParam += "::jsonb"
 	}
 	generationUpdate := ""
-	if expected != nil {
+	if identityChanged {
 		generationUpdate = ", credential_generation = credential_generation + 1"
 	}
 	updateQuery := `UPDATE accounts SET credentials = ` + credParam + generationUpdate + `, proxy_url = $2, platform = 'openai', type = 'oauth', updated_at = CURRENT_TIMESTAMP WHERE id = $3`

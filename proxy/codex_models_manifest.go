@@ -30,24 +30,36 @@ import (
 // 目录改写成 Codex 期望的 {"models":[{"slug":...}]}，避免客户端 503 后静默
 // 冻结在本地缓存（选单不全、模型信息联不通）。
 func (h *Handler) CodexModelsManifestHandler(c *gin.Context) {
-	row := apiKeyRowFromContext(c)
+	row := h.modelDiscoveryKey(c)
 	if h.preferScopedCodexManifest(c) {
 		if !h.serveScopedCodexManifest(c, row, true) {
 			api.SendError(c, api.ErrServiceUnavailable)
 		}
 		return
 	}
-	account := h.scopedCodexManifestAccount(row)
-	if account == nil {
+	planRules := h.store.HasCodexPlanModelRules()
+	accounts := h.scopedCodexManifestAccounts(row, planRules)
+	if len(accounts) == 0 {
 		if !h.serveScopedCodexManifest(c, row, true) {
 			api.SendError(c, api.ErrServiceUnavailable)
 		}
 		return
 	}
-	restrictManifest := codexManifestNeedsFiltering(row, account)
-	records, diagnosis := h.buildScopedModelCatalog(c.Request.Context(), row, false)
-	extraModels := relayManifestModelsFromRecords(records)
-	diagnosis.Reason = "no_account_models"
+	account := accounts[0]
+	var policy *codexManifestPolicy
+	if planRules {
+		policy = &codexManifestPolicy{
+			sourceRestricted: account.HasCodexModelAllowlist(),
+			registered:       make(map[string]bool),
+			additions:        make(map[string]bool),
+		}
+	}
+	restrictManifest := policy != nil || codexManifestNeedsFiltering(row, account)
+	records, diagnosis := h.buildScopedModelCatalog(c.Request.Context(), row, false, policy)
+	extraModels := extraManifestModels(records, policy)
+	if diagnosis.Reason != "models_filtered" {
+		diagnosis.Reason = "no_account_models"
+	}
 	// Capability intersections can change when account scope or credentials
 	// change, even if the source descriptor is unchanged. Always fetch a body
 	// and compare the client's validator against the final gateway descriptor.
@@ -77,15 +89,31 @@ func (h *Handler) CodexModelsManifestHandler(c *gin.Context) {
 				http.StatusBadGateway)
 			return
 		}
-		body, _, filterErr := filterCodexManifest(manifest.Body, manifest.ETag, func(slug string) bool {
-			if !codexManifestAccountModelAllowed(account, slug) {
-				return false
-			}
+		keyAllows := func(slug string) bool {
 			if row != nil && checkAPIKeyModel(slug, row.Limits) != "" {
 				diagnosis.Reason = "models_filtered"
 				return false
 			}
 			return true
+		}
+		body, _, filterErr := filterCodexManifest(manifest.Body, manifest.ETag, func(slug string) bool {
+			if policy == nil {
+				return codexManifestAccountModelAllowed(account, slug) && keyAllows(slug)
+			}
+			id := strings.ToLower(strings.TrimSpace(slug))
+			_, program := auth.ParseDaybreakAlias(id)
+			if policy.registered[id] || program != "" {
+				record := records[id]
+				return record != nil && record.backing&modelBackingCodex != 0
+			}
+			// A new upstream slug can precede the local registry. Only admit it
+			// when a visible Codex account's current policy allows it.
+			for _, candidate := range accounts {
+				if candidate.ModelCatalogEligible() && codexManifestAccountModelAllowed(candidate, slug) {
+					return keyAllows(slug)
+				}
+			}
+			return false
 		})
 		if filterErr != nil {
 			api.SendErrorWithStatus(c,
@@ -118,11 +146,11 @@ func (h *Handler) serveScopedCodexManifest(c *gin.Context, row *database.APIKeyR
 	if h == nil || c == nil || row == nil {
 		return false
 	}
-	records, diagnosis := h.buildScopedModelCatalog(c.Request.Context(), row, false)
+	records, diagnosis := h.buildScopedModelCatalog(c.Request.Context(), row, false, nil)
 	models := scopedRecordsToModels(records)
 	if len(models) == 0 {
 		if recordEmpty {
-			h.markEmptyModelCatalog(c, row, diagnosis)
+			h.markEmptyModelCatalog(c, apiKeyRowFromContext(c), diagnosis)
 		}
 		return false
 	}
@@ -146,7 +174,7 @@ func (h *Handler) writeMergedCodexManifest(c *gin.Context, body []byte, upstream
 			merged = next
 		}
 	}
-	merged = h.applyUpstreamModelCapabilities(c.Request.Context(), apiKeyRowFromContext(c), merged)
+	merged = h.applyUpstreamModelCapabilities(c.Request.Context(), h.modelDiscoveryKey(c), merged)
 	etag := upstreamETag
 	if etag == "" || string(merged) != string(body) {
 		etag = ""
@@ -163,18 +191,26 @@ func codexManifestIsEmpty(body []byte) bool {
 		strings.TrimSpace(models.Raw[1:len(models.Raw)-1]) == "" && gjson.ValidBytes(body)
 }
 
-func (h *Handler) extraRelayManifestModels(ctx context.Context, row *database.APIKeyRow) []api.Model {
-	return relayManifestModelsFromRecords(h.scopedModelRecords(ctx, row))
+// While collecting the key's scoped catalog, retain the known slugs (including
+// disabled entries) and text models to add to the source account's descriptor.
+type codexManifestPolicy struct {
+	sourceRestricted bool
+	registered       map[string]bool
+	additions        map[string]bool
 }
 
-func relayManifestModelsFromRecords(records map[string]*scopedModelRecord) []api.Model {
+func extraManifestModels(records map[string]*scopedModelRecord, policy *codexManifestPolicy) []api.Model {
 	extras := make([]api.Model, 0, len(records))
-	for _, record := range records {
+	for key, record := range records {
 		if record == nil {
 			continue
 		}
 		_, daybreak := auth.ParseDaybreakAlias(record.id)
-		if record.backing&(modelBackingRelay|modelBackingGrok|modelBackingAntigravity|modelBackingKiro) == 0 && daybreak == "" {
+		include := record.backing&(modelBackingRelay|modelBackingGrok|modelBackingAntigravity|modelBackingKiro) != 0 || daybreak != ""
+		if policy != nil && !include {
+			include = policy.additions[key] || (record.alias && record.backing == 0)
+		}
+		if !include {
 			continue
 		}
 		extras = append(extras, api.Model{ID: record.id, Object: "model", OwnedBy: scopedModelOwner(record), ImageInput: record.imageInput})
