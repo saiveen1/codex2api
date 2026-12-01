@@ -2,8 +2,8 @@
 //
 // Spec §9.3 场景 24~28 的端到端性能与资源门禁验收测试。
 //
-// 场景 24：同一真实 HTTP 流式管线 guard on/off 各 5 组，客户端真实接收有效
-// Delta；首有效 TTFT P95 增量 <= 10ms、进程 CPU 增量 <= 20%，且 baseline
+// 场景 24：同一真实 HTTP 流式管线 guard on/off 各 6 组，客户端真实接收 1 MiB
+// 有效 Delta；首有效 TTFT P95 增量 <= 10ms、进程 CPU 增量 <= 20%，两侧
 // CPU 必须为正（<= 0 视作无效实验直接 FAIL）。
 // 场景 25：1/2/4 MiB 的 envelope/scan/snapshot 三个分项 CPU 中位数，每翻倍
 // 比值 <= 2.5，且真实 guard 不得被非周期 PRNG 数据误触发。
@@ -72,10 +72,9 @@ func acceptanceBenchmarkResetGuardState(t *testing.T) {
 	t.Cleanup(ResetOutputGuardStateForTest)
 }
 
-// newAcceptanceBenchmarkUpstream 构造真实 Responses SSE 上游。
-// 每个 delta 都通过 encoding/json 转义，保证 PRNG 生成的任意 ASCII（包含
-// 引号与反斜杠）不会破坏 SSE JSON 帧。
-func newAcceptanceBenchmarkUpstream(t *testing.T, chunks []string) *httptest.Server {
+// newAcceptanceBenchmarkUpstream 逐帧发送已编码的 SSE，避免模拟端 JSON 编码
+// 与临时分配进入进程 CPU 计时（HTTP 写入和 Flush 保持不变）。
+func newAcceptanceBenchmarkUpstream(t *testing.T, frames [][]byte) *httptest.Server {
 	t.Helper()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
@@ -87,17 +86,10 @@ func newAcceptanceBenchmarkUpstream(t *testing.T, chunks []string) *httptest.Ser
 		}
 		_, _ = io.WriteString(w, "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_bench\"}}\n\n")
 		flusher.Flush()
-		for _, chunk := range chunks {
-			payload, err := json.Marshal(map[string]any{
-				"type":          "response.output_text.delta",
-				"item_id":       "item_bench",
-				"content_index": 0,
-				"delta":         chunk,
-			})
-			if err != nil {
+		for _, frame := range frames {
+			if _, err := w.Write(frame); err != nil {
 				return
 			}
-			_, _ = io.WriteString(w, "data: "+string(payload)+"\n\n")
 			flusher.Flush()
 		}
 		_, _ = io.WriteString(w, "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_bench\",\"status\":\"completed\"}}\n\n")
@@ -109,9 +101,7 @@ func newAcceptanceBenchmarkUpstream(t *testing.T, chunks []string) *httptest.Ser
 
 // newAcceptanceBenchmarkStore 构造只包含本次用例账号的真实 auth.Store。
 // 账号使用 Codex OAuth 身份，并通过 Resin 配置把出站平台 URL 指向 httptest，
-// 从而走生产原生 Responses 流式管线（含 OutputGuard 接线）。直连
-// UpstreamOpenAIResponses relay 会进入 relay-style 分支，该分支的流式回调
-// 不经过 ObserveEvent，无法用于验证 guard 性能与脱敏契约。
+// 从而走生产原生 Responses 流式管线（区别于独立的 relay-style 分支）。
 func newAcceptanceBenchmarkStore(t *testing.T, upstreamURL string) *auth.Store {
 	t.Helper()
 	store := auth.NewStore(nil, nil, &database.SystemSettings{
@@ -135,149 +125,216 @@ func newAcceptanceBenchmarkStore(t *testing.T, upstreamURL string) *auth.Store {
 	return store
 }
 
-// 场景 24: 同一真实 HTTP 流式管线 on/off 各 5 组，真实客户端接收首个有效
-// delta；TTFT P95 增量 <= 10ms、进程 CPU 增量 <= 20%，baseline CPU 必须 > 0。
+const (
+	acceptanceScenario24Rounds           = 6 // 偶数轮保证 OFF→ON 和 ON→OFF 数量相同。
+	acceptanceScenario24RequestsPerRound = 5
+)
+
+type acceptanceScenario24Samples struct {
+	ttft []time.Duration
+	cpu  []time.Duration
+}
+
+func acceptanceScenario24Result(baseline, guard acceptanceScenario24Samples) perfstat.TTFTAndCPUBenchmarkResult {
+	nanoseconds := func(samples []time.Duration) []float64 {
+		values := make([]float64, len(samples))
+		for i, sample := range samples {
+			values[i] = float64(sample)
+		}
+		return values
+	}
+	// 仅在各侧的全体请求上做一次 P95，CPU 仍按每轮中位数比较。
+	baseP95 := perfstat.CalculatePercentile(nanoseconds(baseline.ttft), 0.95)
+	guardP95 := perfstat.CalculatePercentile(nanoseconds(guard.ttft), 0.95)
+	baseCPU := perfstat.CalculateMedian(nanoseconds(baseline.cpu))
+	guardCPU := perfstat.CalculateMedian(nanoseconds(guard.cpu))
+	const ms = float64(time.Millisecond)
+	return perfstat.TTFTAndCPUBenchmarkResult{
+		BaselineP95TTFTMs: baseP95 / ms,
+		GuardP95TTFTMs:    guardP95 / ms,
+		TTFTDeltaMs:       max(0, guardP95-baseP95) / ms,
+		BaselineCPUMs:     baseCPU / ms,
+		GuardCPUMs:        guardCPU / ms,
+		CPUIncreaseRatio:  (guardCPU - baseCPU) / baseCPU, // 调用方已验证每轮 CPU > 0。
+	}
+}
+
+// 场景 24: 真实 HTTP 流式管线；首个有效 delta P95 增量 <= 10ms，
+// 进程 CPU 增量 <= 20%，两侧 CPU 必须 > 0。
 func TestAcceptanceScenario24_RealPipelineTTFTAndCPUGates(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	acceptanceBenchmarkResetGuardState(t)
+	previousRuntime := CurrentRuntimeSettings()
+	t.Cleanup(func() { ApplyRuntimeSettings(previousRuntime) })
+	ApplyRuntimeSettings(DefaultRuntimeSettings())
 
-	// 256 帧 × 4 KiB = 1 MiB 正常文本，模拟真实 Responses 流式管线下多批次下发。
-	// 经 outputguard KMP 前缀遗传性早退与零分配缓冲优化后，1MiB 负载下
-	// guard CPU 增量稳定 <= 16%（留 CI 余量并满足 Spec §9.3 的 20% 门禁）。
+	// 256 帧 × 4 KiB = 1 MiB 正常文本；在计时区外编码 JSON/SSE。
 	prng := perfstat.NewNonRepeatingPRNG(42)
 	const totalChunks = 256
 	const chunkSize = 4096
-	chunks := make([]string, totalChunks)
-	for i := 0; i < totalChunks; i++ {
-		chunks[i] = string(prng.GenerateASCII(chunkSize))
+	frames := make([][]byte, totalChunks)
+	for i := range frames {
+		payload, err := json.Marshal(map[string]any{
+			"type":          "response.output_text.delta",
+			"item_id":       "item_bench",
+			"content_index": 0,
+			"delta":         string(prng.GenerateASCII(chunkSize)),
+		})
+		if err != nil {
+			t.Fatalf("encode delta %d: %v", i, err)
+		}
+		frames[i] = append(append([]byte("data: "), payload...), '\n', '\n')
 	}
 
-	upstream := newAcceptanceBenchmarkUpstream(t, chunks)
+	upstream := newAcceptanceBenchmarkUpstream(t, frames)
 	store := newAcceptanceBenchmarkStore(t, upstream.URL)
-	handler := NewHandler(store, nil, &config.Config{AllowAnonymousV1: true}, nil)
+	handler := NewHandler(store, nil, &config.Config{AllowAnonymousV1: true, CodexUpstreamTransport: "http"}, nil)
 	engine := gin.New()
 	engine.POST("/v1/responses", handler.Responses)
 	server := httptest.NewServer(engine)
 	t.Cleanup(server.Close)
 
 	client := server.Client()
-
-	runClientRequest := func() (firstTokenMs float64, bodyBytes int, err error) {
+	runClientRequest := func() (time.Duration, error) {
 		reqBody := `{"model":"gpt-5.5","input":"hello","stream":true}`
 		start := time.Now()
-		resp, postErr := client.Post(server.URL+"/v1/responses", "application/json", strings.NewReader(reqBody))
-		if postErr != nil {
-			return 0, 0, postErr
+		resp, err := client.Post(server.URL+"/v1/responses", "application/json", strings.NewReader(reqBody))
+		if err != nil {
+			return 0, err
 		}
 		defer resp.Body.Close()
 		if resp.StatusCode != http.StatusOK {
 			body, _ := io.ReadAll(resp.Body)
-			return 0, 0, fmt.Errorf("unexpected status %d: %s", resp.StatusCode, outputGuardTestBodySummary(string(body)))
+			return 0, fmt.Errorf("unexpected status %d: %s", resp.StatusCode, outputGuardTestBodySummary(string(body)))
 		}
 
-		firstFound := false
+		var ttft time.Duration
+		var received int
+		var completed bool
 		scanner := bufio.NewScanner(resp.Body)
 		buf := make([]byte, 64*1024)
 		scanner.Buffer(buf, 1024*1024)
 		for scanner.Scan() {
-			line := scanner.Text()
-			bodyBytes += len(line)
-			if !firstFound && strings.Contains(line, "response.output_text.delta") {
-				firstTokenMs = float64(time.Since(start).Milliseconds())
-				firstFound = true
+			line := scanner.Bytes()
+			if received < len(frames) {
+				frame := frames[received]
+				if !bytes.Equal(line, frame[:len(frame)-2]) {
+					continue
+				}
+				if !scanner.Scan() || len(scanner.Bytes()) != 0 {
+					return 0, fmt.Errorf("delta %d was not terminated by an SSE blank line", received)
+				}
+				if received == 0 {
+					ttft = time.Since(start)
+				}
+				received++
+			} else if bytes.HasPrefix(line, []byte(`data: {"type":"response.completed",`)) {
+				completed = true
 			}
 		}
 		if err := scanner.Err(); err != nil {
-			return 0, bodyBytes, err
+			return 0, err
 		}
-		if !firstFound {
-			return 0, bodyBytes, fmt.Errorf("no output_text.delta received")
+		if received != len(frames) || !completed {
+			return 0, fmt.Errorf("received %d/%d expected deltas, response.completed=%t", received, len(frames), completed)
 		}
-		return firstTokenMs, bodyBytes, nil
+		return ttft, nil
 	}
-
-	const rounds = 5
-	const batchesPerRound = 5
-	var baselineTTFTs, guardTTFTs []float64
-	var baselineCPUs, guardCPUs []float64
 
 	generation := int64(0)
-	// Guard OFF 基准轮
-	for r := 0; r < rounds; r++ {
+	applyGuard := func(enabled bool) {
 		generation++
-		if !acceptanceBenchmarkApplyGuardConfig(false, generation) {
-			t.Fatalf("round %d: failed to apply guard OFF config (generation=%d)", r, generation)
+		if !acceptanceBenchmarkApplyGuardConfig(enabled, generation) {
+			t.Fatalf("failed to apply guard=%t (generation=%d)", enabled, generation)
 		}
+	}
+	// 两侧各预热两次，顺序对称；均不计入样本。
+	for _, enabled := range []bool{false, true, true, false} {
+		applyGuard(enabled)
+		if _, err := runClientRequest(); err != nil {
+			t.Fatalf("guard=%t warmup failed: %v", enabled, err)
+		}
+	}
 
-		timer := perfstat.StartProcessCPUTimer()
-		if timer.GetrusageFailed() {
-			t.Fatalf("round %d: process CPU timer unavailable", r)
-		}
-		rTTFTs := make([]float64, 0, batchesPerRound)
-		for b := 0; b < batchesPerRound; b++ {
-			ttft, bytesReceived, err := runClientRequest()
-			if err != nil || bytesReceived == 0 {
-				t.Fatalf("off round %d batch %d failed: %v", r, b, err)
+	var baseline, guard acceptanceScenario24Samples
+	for _, samples := range []*acceptanceScenario24Samples{&baseline, &guard} {
+		samples.ttft = make([]time.Duration, 0, acceptanceScenario24Rounds*acceptanceScenario24RequestsPerRound)
+		samples.cpu = make([]time.Duration, 0, acceptanceScenario24Rounds)
+	}
+	for r := 0; r < acceptanceScenario24Rounds; r++ {
+		for _, enabled := range []bool{r%2 != 0, r%2 == 0} {
+			applyGuard(enabled)
+			samples := &baseline
+			if enabled {
+				samples = &guard
 			}
-			rTTFTs = append(rTTFTs, ttft)
-		}
-		baselineCPUs = append(baselineCPUs, float64(timer.ElapsedProcessCPU().Milliseconds()))
-		baselineTTFTs = append(baselineTTFTs, perfstat.CalculatePercentile(rTTFTs, 0.95))
-	}
-
-	// Guard ON 防护轮
-	for r := 0; r < rounds; r++ {
-		generation++
-		if !acceptanceBenchmarkApplyGuardConfig(true, generation) {
-			t.Fatalf("round %d: failed to apply guard ON config (generation=%d)", r, generation)
-		}
-
-		timer := perfstat.StartProcessCPUTimer()
-		if timer.GetrusageFailed() {
-			t.Fatalf("round %d: process CPU timer unavailable", r)
-		}
-		rTTFTs := make([]float64, 0, batchesPerRound)
-		for b := 0; b < batchesPerRound; b++ {
-			ttft, bytesReceived, err := runClientRequest()
-			if err != nil || bytesReceived == 0 {
-				t.Fatalf("on round %d batch %d failed: %v", r, b, err)
+			timer := perfstat.StartProcessCPUTimer()
+			if timer.GetrusageFailed() {
+				t.Fatalf("guard=%t round %d: process CPU timer unavailable", enabled, r)
 			}
-			rTTFTs = append(rTTFTs, ttft)
+			for b := 0; b < acceptanceScenario24RequestsPerRound; b++ {
+				ttft, err := runClientRequest()
+				if err != nil {
+					t.Fatalf("guard=%t round %d request %d failed: %v", enabled, r, b, err)
+				}
+				samples.ttft = append(samples.ttft, ttft)
+			}
+			cpu := timer.ElapsedProcessCPU()
+			if cpu <= 0 {
+				t.Fatalf("INVALID EXPERIMENT: guard=%t round %d process CPU must be > 0, got %s", enabled, r, cpu)
+			}
+			samples.cpu = append(samples.cpu, cpu)
 		}
-		guardCPUs = append(guardCPUs, float64(timer.ElapsedProcessCPU().Milliseconds()))
-		guardTTFTs = append(guardTTFTs, perfstat.CalculatePercentile(rTTFTs, 0.95))
 	}
 
-	baseP95TTFT := perfstat.CalculatePercentile(baselineTTFTs, 0.95)
-	guardP95TTFT := perfstat.CalculatePercentile(guardTTFTs, 0.95)
-	ttftDelta := guardP95TTFT - baseP95TTFT
-	if ttftDelta < 0 {
-		ttftDelta = 0
-	}
-
-	baseMedianCPU := perfstat.CalculateMedian(baselineCPUs)
-	guardMedianCPU := perfstat.CalculateMedian(guardCPUs)
-
-	// baseline CPU <= 0 表示采样不足或实验无效，直接 FAIL，严禁把 ratio 设为 0。
-	if baseMedianCPU <= 0 {
-		t.Fatalf("INVALID EXPERIMENT: baseline process CPU was <= 0 (%.2f ms); workload insufficient to measure rusage", baseMedianCPU)
-	}
-	cpuIncreaseRatio := (guardMedianCPU - baseMedianCPU) / baseMedianCPU
-
-	res := perfstat.TTFTAndCPUBenchmarkResult{
-		BaselineP95TTFTMs: baseP95TTFT,
-		GuardP95TTFTMs:    guardP95TTFT,
-		TTFTDeltaMs:       ttftDelta,
-		BaselineCPUMs:     baseMedianCPU,
-		GuardCPUMs:        guardMedianCPU,
-		CPUIncreaseRatio:  cpuIncreaseRatio,
-	}
+	res := acceptanceScenario24Result(baseline, guard)
 
 	t.Logf("Scenario 24 Results: TTFT P95 Delta = %.2f ms (base=%.2f, guard=%.2f), CPU Ratio = %.2f%% (base=%.2fms, guard=%.2fms)",
 		res.TTFTDeltaMs, res.BaselineP95TTFTMs, res.GuardP95TTFTMs, res.CPUIncreaseRatio*100, res.BaselineCPUMs, res.GuardCPUMs)
 
 	if err := perfstat.ValidateTTFTAndCPUGates(res); err != nil {
+		t.Logf("TTFT samples: off=%v on=%v; round CPU: off=%v on=%v", baseline.ttft, guard.ttft, baseline.cpu, guard.cpu)
 		t.Fatalf("Scenario 24 failed performance gates: %v", err)
+	}
+}
+
+func TestAcceptanceScenario24_PooledTTFTTailGate(t *testing.T) {
+	const requests = acceptanceScenario24Rounds * acceptanceScenario24RequestsPerRound
+	const fast = 2750 * time.Microsecond
+	baseline := acceptanceScenario24Samples{ttft: make([]time.Duration, requests), cpu: []time.Duration{time.Millisecond}}
+	for i := range baseline.ttft {
+		baseline.ttft[i] = fast
+	}
+	for _, tc := range []struct {
+		name     string
+		slow     []int
+		extra    time.Duration
+		want     float64
+		wantFail bool
+	}{
+		{name: "isolated max is not P95", slow: []int{4}, extra: 40 * time.Millisecond},
+		{name: "interpolated tail", slow: []int{4, 9}, extra: 20 * time.Millisecond, want: 11, wantFail: true},
+		{name: "exact limit passes", slow: []int{4, 9, 14}, extra: 10 * time.Millisecond, want: 10},
+		{name: "fractional tail above limit fails", slow: []int{4, 9, 14}, extra: 10125 * time.Microsecond, want: 10.125, wantFail: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			guard := acceptanceScenario24Samples{ttft: append([]time.Duration(nil), baseline.ttft...), cpu: []time.Duration{1200 * time.Microsecond}}
+			for _, i := range tc.slow {
+				guard.ttft[i] += tc.extra
+			}
+			res := acceptanceScenario24Result(baseline, guard)
+			if math.Abs(res.BaselineP95TTFTMs-2.75) > 1e-9 || math.Abs(res.TTFTDeltaMs-tc.want) > 1e-9 || res.CPUIncreaseRatio != 0.20 {
+				t.Fatalf("unexpected measurement: %+v (want TTFT delta %.3fms and CPU increase 20%%)", res, tc.want)
+			}
+			err := perfstat.ValidateTTFTAndCPUGates(res)
+			if tc.wantFail {
+				if err == nil || !strings.Contains(err.Error(), "TTFT p95 delta gate failed") {
+					t.Fatalf("expected TTFT gate failure, got %v", err)
+				}
+			} else if err != nil {
+				t.Fatal(err)
+			}
+		})
 	}
 }
 
