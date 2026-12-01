@@ -4398,6 +4398,7 @@ export interface PublicAPIKeyUsageBreakdown {
   cached_tokens: number
   error_count: number
   user_billed: number
+  cache_hit_rate?: number
 }
 
 export interface PublicAPIKeyUsageLog {

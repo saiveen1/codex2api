@@ -6944,6 +6944,7 @@
     "models": "模型排行",
     "model": "模型",
     "endpoints": "端点排行",
+    "endpointCacheHitRate": "请求缓存命中率",
     "endpoint": "端点",
     "channel": "渠道",
     "recent": "最近请求",

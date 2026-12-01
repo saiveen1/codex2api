@@ -3177,6 +3177,8 @@ X-Admin-Key: YOUR_ADMIN_SECRET
 
 公开自助接口 `GET /api/key-usage/summary` 与别名 `GET /api/key-usage/me` 在原有 `key`、`range`、`usage` 之外增加相同结构的顶层 `model_request_usage`。传入 `Authorization: Bearer YOUR_API_KEY`，只返回此 Key 的预算，不能通过查询参数读取其他 Key；公开用量页关闭时继续返回 `404`。没有配置时该字段为 `[]`。此字段始终反映当前固定周，与报表的 `range` 参数独立。
 
+端点排行 `usage.endpoints` 的每一项可包含 `cache_hit_rate`（0–100）。它与请求特征中的缓存命中率口径一致：用当前区间内该端点 `cached_tokens > 0` 的非内部请求数除以非内部请求总数。没有命中时为 `0`，没有非内部请求时省略。
+
 该接口的请求日志（`usage.recent_logs`）支持以下可选筛选参数，只影响日志列表与 `recent_logs_total`，不影响 `summary`、`windows` 和模型/端点排行：
 
 - `model`：同时匹配请求模型与实际生效模型；

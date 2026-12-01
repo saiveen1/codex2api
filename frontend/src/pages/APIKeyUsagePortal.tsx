@@ -1190,6 +1190,8 @@ function DistributionPanel({ accent, icon, title, rows, emptyText }: { accent: A
                       <span className="tabular-nums">{t('usage.modelStatsRequests')} {formatNumber(item.requests)}</span>
                       <span className="text-border">·</span>
                       <span className="tabular-nums">{t('usage.modelStatsTokens')} {formatCompact(item.tokens)}</span>
+                      <span className="text-border" aria-hidden="true">·</span>
+                      <span className="whitespace-nowrap tabular-nums">{t('keyUsage.endpointCacheHitRate')} {item.cache_hit_rate == null ? '—' : formatPercent(item.cache_hit_rate)}</span>
                     </div>
                   </div>
                 </div>

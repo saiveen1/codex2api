@@ -229,6 +229,55 @@ func setUsageHourlyReady(t *testing.T, db *DB, ready bool) {
 	}
 }
 
+func TestAPIKeySelfEndpointCacheHitRateSQLite(t *testing.T) {
+	db, err := New("sqlite", filepath.Join(t.TempDir(), "endpoint-cache.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	ctx := context.Background()
+	keyID, err := db.InsertAPIKey(ctx, "cache-test", "sk-endpoint-cache-test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Truncate(time.Hour).Add(-30 * time.Minute)
+	start := now.Add(-3 * time.Hour)
+	hourly := now.Add(-2 * time.Hour)
+	tail := now.Add(-10 * time.Minute)
+	insertHourlyTestLogs(t, db, []hourlyTestLog{
+		{apiKeyID: keyID, at: hourly, inbound: "/v1/messages", endpoint: "/v1/responses", status: 200, cached: 25, stream: true},
+		{apiKeyID: keyID, at: tail, inbound: "/v1/messages", endpoint: "/v1/responses", status: 200},
+		{apiKeyID: keyID, at: hourly, inbound: "/v1/messages", status: 200, internal: "probe", cached: 10},
+		{apiKeyID: keyID, at: hourly, endpoint: "/v1/responses", status: 200},
+		{apiKeyID: keyID, at: tail, endpoint: "/v1/chat/completions", status: 200, internal: "probe", cached: 10},
+		{apiKeyID: keyID, at: start.Add(-time.Minute), inbound: "/v1/messages", status: 200, cached: 10},
+	})
+	if err := db.RebuildUsageHourlyRollup(ctx); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]any{"/v1/messages": 50, "/v1/responses": 0, "/v1/chat/completions": nil}
+	for _, mode := range []struct {
+		name   string
+		rollup bool
+	}{{"raw", false}, {"rollup", true}} {
+		t.Run(mode.name, func(t *testing.T) {
+			setUsageHourlyReady(t, db, mode.rollup)
+			if plan := db.planUsageHourlyQuery(ctx, start, now, now); plan.useRollup != mode.rollup {
+				t.Fatalf("plan.useRollup = %v, want %v", plan.useRollup, mode.rollup)
+			}
+			report := &APIKeySelfUsageReport{}
+			if err := db.fillAPIKeySelfAggregates(ctx, report, keyID, start, now, now); err != nil {
+				t.Fatal(err)
+			}
+			got := make(map[string]*float64, len(report.Endpoints))
+			for _, row := range report.Endpoints {
+				got[row.Name] = row.CacheHitRate
+			}
+			approxEqualJSON(t, "endpoint cache hit rates", want, got)
+		})
+	}
+}
+
 func TestUsageHourlyRollupMatchesRawLogsSQLite(t *testing.T) {
 	db, err := New("sqlite", filepath.Join(t.TempDir(), "hourly.db"))
 	if err != nil {

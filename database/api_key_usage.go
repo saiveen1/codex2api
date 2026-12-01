@@ -835,14 +835,17 @@ type APIKeySelfUsageWindows struct {
 }
 
 type APIKeySelfUsageBreakdown struct {
-	Name         string  `json:"name"`
-	Requests     int64   `json:"requests"`
-	Tokens       int64   `json:"tokens"`
-	InputTokens  int64   `json:"input_tokens"`
-	OutputTokens int64   `json:"output_tokens"`
-	CachedTokens int64   `json:"cached_tokens"`
-	ErrorCount   int64   `json:"error_count"`
-	UserBilled   float64 `json:"user_billed"`
+	Name         string   `json:"name"`
+	Requests     int64    `json:"requests"`
+	Tokens       int64    `json:"tokens"`
+	InputTokens  int64    `json:"input_tokens"`
+	OutputTokens int64    `json:"output_tokens"`
+	CachedTokens int64    `json:"cached_tokens"`
+	ErrorCount   int64    `json:"error_count"`
+	UserBilled   float64  `json:"user_billed"`
+	CacheHitRate *float64 `json:"cache_hit_rate,omitempty"` // 0–100; omitted without external requests
+
+	cacheHitRequests, externalRequests int64
 }
 
 type APIKeySelfUsageLog struct {
@@ -1230,6 +1233,8 @@ func (db *DB) fillAPIKeySelfAggregates(ctx context.Context, report *APIKeySelfUs
 				item.ErrorCount += g.ErrorCount
 				item.UserBilled += g.UserBilled
 			}
+			endpoints[endpoint].cacheHitRequests += features.CacheHitRequests
+			endpoints[endpoint].externalRequests += features.StreamRequests + features.SyncRequests
 			if requestModel != "" {
 				requestModels[requestModel] += g.Requests
 			}
@@ -1333,6 +1338,13 @@ func (db *DB) fillAPIKeySelfAggregates(ctx context.Context, report *APIKeySelfUs
 	report.Summary = summary
 	report.Models = topAPIKeySelfBreakdowns(models, 8)
 	report.Endpoints = topAPIKeySelfBreakdowns(endpoints, 8)
+	for i := range report.Endpoints {
+		item := &report.Endpoints[i]
+		if item.externalRequests > 0 {
+			rate := 100 * float64(item.cacheHitRequests) / float64(item.externalRequests)
+			item.CacheHitRate = &rate
+		}
+	}
 	report.LogModels = apiKeySelfOptionsByCount(requestModels)
 	endpointCounts := make(map[string]int64, len(endpoints))
 	for name, item := range endpoints {

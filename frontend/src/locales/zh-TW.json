@@ -40,6 +40,7 @@
     "unavailable": "暫不可用"
   },
   "keyUsage": {
+    "endpointCacheHitRate": "請求快取命中率",
     "windowCostExemption": "實際費用 {{actual}}，其中 {{exempted}} 經管理員重置後不計入此視窗費用限額。歷史帳單保留。",
     "views": {
       "accounts": "帳號用量"
