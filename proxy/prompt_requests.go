@@ -42,7 +42,13 @@ func (h *Handler) RecordModelRequest(c *gin.Context) {
 }
 
 func (h *Handler) promptRequestRecordingEnabled() bool {
-	return h != nil && h.db != nil && h.cfg != nil && h.cfg.PromptRequestRecording
+	if h == nil || h.db == nil || h.cfg == nil {
+		return false
+	}
+	if h.store == nil {
+		return h.cfg.PromptRequestRecording
+	}
+	return h.store.GetPromptFilterConfigSnapshot().Advanced.RecordsRequests(h.cfg.PromptRequestRecording)
 }
 
 func (h *Handler) beginPromptRequest(c *gin.Context, body []byte, contentType, transport string) func(int) {

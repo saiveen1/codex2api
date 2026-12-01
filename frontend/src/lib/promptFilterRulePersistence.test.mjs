@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
+import { stripTypeScriptTypes } from 'node:module'
 import test from 'node:test'
 import { extractBalancedBody } from './sourceBoundary.mjs'
+import { patchAdvancedConfigDocument } from '../types.ts'
 
 const promptFilterSource = readFileSync(new URL('../pages/PromptFilter.tsx', import.meta.url), 'utf8')
 const settingsSource = readFileSync(new URL('../pages/Settings.tsx', import.meta.url), 'utf8')
@@ -22,7 +24,16 @@ test('ordinary settings saves never submit a stale custom rule snapshot', () => 
   assert.ok(settingsSaveEnd > settingsSaveStart, 'missing Settings save handler boundary')
   const settingsSave = settingsSource.slice(settingsSaveStart, settingsSaveEnd)
   assert.equal(settingsSave.includes('delete payload.prompt_filter_custom_patterns'), true)
+  assert.equal(settingsSave.includes('delete payload.prompt_filter_advanced_config'), true)
   assert.equal(settingsSave.includes('api.updateSettings(payload)'), true)
+})
+
+test('Prompt Filter submits recording only when explicitly changed', () => {
+  const builder = extractBalancedBody(promptFilterSource, 'function promptFilterSavePayload', 'Prompt Filter save payload builder')
+  const payload = new Function('patchAdvancedConfigDocument', `${stripTypeScriptTypes(builder)}\nreturn promptFilterSavePayload`)(patchAdvancedConfigDocument)
+  const form = { prompt_filter_advanced_config: '{"request_recording_enabled":false,"future_setting":7}' }
+  assert.deepEqual(JSON.parse(payload(form).prompt_filter_advanced_config), { future_setting: 7 })
+  assert.deepEqual(JSON.parse(payload(form, true).prompt_filter_advanced_config), { request_recording_enabled: true, future_setting: 7 })
 })
 
 test('explicit custom rule saves carry the raw expected snapshot', () => {

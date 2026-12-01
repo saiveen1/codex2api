@@ -2583,6 +2583,7 @@ export interface SystemSettings {
   prompt_filter_strict_threshold: number
   prompt_filter_strict_terminal_enabled: boolean
   prompt_filter_advanced_config: string
+  prompt_request_recording_enabled?: boolean
   prompt_filter_log_matches: boolean
   prompt_filter_max_text_length: number
   prompt_filter_sensitive_words: string

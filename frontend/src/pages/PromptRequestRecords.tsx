@@ -1,5 +1,5 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
-import { useSearchParams } from 'react-router-dom'
+import { Link, useSearchParams } from 'react-router-dom'
 import { useTranslation } from 'react-i18next'
 import { ChevronDown, ChevronRight, Download, ExternalLink, ListChecks, MessageSquareText, Send } from 'lucide-react'
 import Markdown from 'react-markdown'
@@ -101,11 +101,16 @@ export default function PromptRequestRecords({ refresh }: { refresh: number }) {
         <CardContent className="space-y-4 pt-5">
           {page && (
             <div className="flex flex-wrap items-center justify-between gap-3">
-              <p className="text-sm text-muted-foreground">
-                {page.enabled
-                  ? t('promptFilter.requests.retention', { days: page.retention_days })
-                  : t('promptFilter.requests.disabled')}
-              </p>
+              {page.enabled ? (
+                <p className="text-sm text-muted-foreground">{t('promptFilter.requests.retention', { days: page.retention_days })}</p>
+              ) : (
+                <div className="flex flex-wrap items-center gap-2">
+                  <p className="text-sm text-muted-foreground">{t('promptFilter.requests.disabled')}</p>
+                  <Button variant="outline" size="sm" asChild>
+                    <Link to="/prompt-filter/overview?advanced=1">{t('promptFilter.requests.openRecordingSettings')}</Link>
+                  </Button>
+                </div>
+              )}
               <div className="flex flex-wrap items-center gap-2">
                 <label htmlFor="prompt-request-retention" className="text-sm font-medium">
                   {t('promptFilter.requests.retentionLabel')}

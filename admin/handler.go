@@ -80,8 +80,8 @@ type Handler struct {
 	trainingOptOutSubmit      trainingOptOutSubmitFunc
 	probeUsage                func(context.Context, *auth.Account) error
 
-	promptRequestRecording bool
-	promptTraceExporter    *promptTraceExporter
+	promptRequestRecordingDefault bool
+	promptTraceExporter           *promptTraceExporter
 
 	codexUsageRefreshRunning atomic.Bool
 
@@ -9895,6 +9895,7 @@ type settingsResponse struct {
 	PromptFilterStrictThreshold        int                              `json:"prompt_filter_strict_threshold"`
 	PromptFilterStrictTerminalEnabled  bool                             `json:"prompt_filter_strict_terminal_enabled"`
 	PromptFilterAdvancedConfig         string                           `json:"prompt_filter_advanced_config"`
+	PromptRequestRecordingEnabled      bool                             `json:"prompt_request_recording_enabled"`
 	PromptFilterLogMatches             bool                             `json:"prompt_filter_log_matches"`
 	PromptFilterMaxTextLength          int                              `json:"prompt_filter_max_text_length"`
 	PromptFilterSensitiveWords         string                           `json:"prompt_filter_sensitive_words"`
@@ -10964,6 +10965,7 @@ func (h *Handler) GetSettings(c *gin.Context) {
 		PromptFilterStrictThreshold:         promptFilterCfg.StrictThreshold,
 		PromptFilterStrictTerminalEnabled:   promptFilterCfg.StrictTerminalEnabled,
 		PromptFilterAdvancedConfig:          promptFilterAdvancedRaw,
+		PromptRequestRecordingEnabled:       h.promptRequestRecordingEnabled(),
 		PromptFilterLogMatches:              promptFilterCfg.LogMatches,
 		PromptFilterMaxTextLength:           promptFilterCfg.MaxTextLength,
 		PromptFilterSensitiveWords:          promptFilterCfg.SensitiveWords,
@@ -13070,6 +13072,7 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 		PromptFilterStrictThreshold:         promptFilterCfg.StrictThreshold,
 		PromptFilterStrictTerminalEnabled:   promptFilterCfg.StrictTerminalEnabled,
 		PromptFilterAdvancedConfig:          promptFilterAdvancedRaw,
+		PromptRequestRecordingEnabled:       h.promptRequestRecordingEnabled(),
 		PromptFilterLogMatches:              promptFilterCfg.LogMatches,
 		PromptFilterMaxTextLength:           promptFilterCfg.MaxTextLength,
 		PromptFilterSensitiveWords:          promptFilterCfg.SensitiveWords,

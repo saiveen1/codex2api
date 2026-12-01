@@ -37,6 +37,15 @@ type AdvancedConfig struct {
 	Guard           GuardConfig           `json:"guard"`
 	ReviewAdapter   ReviewAdapterConfig   `json:"review_adapter"`
 	AdaptiveReview  AdaptiveReviewConfig  `json:"adaptive_review"`
+	// Nil uses the deployment default; false is an explicit opt-out.
+	RequestRecordingEnabled *bool `json:"request_recording_enabled,omitempty"`
+}
+
+func (cfg AdvancedConfig) RecordsRequests(deploymentDefault bool) bool {
+	if cfg.RequestRecordingEnabled != nil {
+		return *cfg.RequestRecordingEnabled
+	}
+	return deploymentDefault
 }
 
 const (
@@ -776,6 +785,10 @@ func normalizeEnforcementModels(models []string, defaults []string) []string {
 
 func NormalizeAdvancedConfig(cfg AdvancedConfig) AdvancedConfig {
 	d := DefaultAdvancedConfig()
+	if cfg.RequestRecordingEnabled != nil {
+		enabled := *cfg.RequestRecordingEnabled
+		cfg.RequestRecordingEnabled = &enabled
+	}
 	cfg.Guard = NormalizeGuardConfig(cfg.Guard)
 	seenCategories := map[string]bool{}
 	categories := make([]string, 0, len(cfg.Enforcement.TerminalCategories))

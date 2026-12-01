@@ -567,10 +567,14 @@ function parseJSONList<T>(raw: string, fallback: T[] = []): T[] {
   }
 }
 
-function promptFilterSavePayload(form: PromptFilterForm): Partial<SystemSettings> {
+function promptFilterSavePayload(form: PromptFilterForm, recordingEnabled?: boolean): Partial<SystemSettings> {
   const payload: Partial<SystemSettings> = { ...form }
   // 自定义规则使用独立的并发保护写入流程；普通设置保存不得回写旧快照。
   delete payload.prompt_filter_custom_patterns
+  // Only an explicit recording change should overwrite the saved choice.
+  payload.prompt_filter_advanced_config = patchAdvancedConfigDocument(form.prompt_filter_advanced_config, [
+    { path: ['request_recording_enabled'], value: recordingEnabled, remove: recordingEnabled === undefined },
+  ]).serialized
   // 展示用字段，不参与写入。
   delete payload.prompt_filter_review_api_key_configured
   delete payload.prompt_filter_review_api_key_count
@@ -653,7 +657,7 @@ export default function PromptFilter() {
   const saveSettings = async (partial?: Partial<SystemSettings>) => {
     if (advancedConfigError) {
       showToast(t('promptFilter.advancedConfigInvalidSave'), 'error')
-      return
+      return false
     }
     setSaving(true)
     let updated: SystemSettings
@@ -663,13 +667,12 @@ export default function PromptFilter() {
     } catch (err) {
       showToast(`${t('promptFilter.saveFailed')}: ${getErrorMessage(err)}`, 'error')
       setSaving(false)
-      return
+      return false
     }
 
     setForm(normalizePromptFilterForm(updated))
     setData((current) => ({ ...current, settings: updated }))
     setSettingsSaveRevision((revision) => revision + 1)
-    setSaving(false)
     const quarantines = updated.prompt_filter_pattern_quarantines ?? []
     if (quarantines.length > 0) {
       showToast(t('promptFilter.saveQuarantined', { count: quarantines.length }), 'warning')
@@ -692,6 +695,8 @@ export default function PromptFilter() {
     if (rulesResult.status === 'rejected' || logsResult.status === 'rejected') {
       showToast(t('promptFilter.saveRefreshFailed'), 'warning')
     }
+    setSaving(false)
+    return true
   }
 
   const runTest = async () => {
@@ -800,7 +805,8 @@ export default function PromptFilter() {
               setForm(normalizePromptFilterForm(settings))
               setData((current) => ({ ...current, settings }))
             }}
-            onSave={() => void saveSettings()}
+            savedRecordingEnabled={Boolean(data.settings?.prompt_request_recording_enabled)}
+            onSave={saveSettings}
           />
         ) : null}
 
@@ -2894,6 +2900,7 @@ function OverviewView({
   advancedConfigError,
   settingsSaveRevision,
   onSettingsChanged,
+  savedRecordingEnabled,
   onSave,
 }: {
   form: PromptFilterForm
@@ -2916,7 +2923,8 @@ function OverviewView({
   advancedConfigError: string | null
   settingsSaveRevision: number
   onSettingsChanged: (settings: SystemSettings) => void
-  onSave: () => void
+  savedRecordingEnabled: boolean
+  onSave: (partial?: Partial<SystemSettings>) => Promise<boolean>
 }) {
   const { t } = useTranslation()
   const { showToast } = useToast()
@@ -2949,7 +2957,25 @@ function OverviewView({
   const [reviewProfilesLoading, setReviewProfilesLoading] = useState(false)
   const [reviewProfileActionID, setReviewProfileActionID] = useState<string | null>(null)
   const { confirm, confirmDialog } = useConfirmDialog()
-  const [advancedOpen, setAdvancedOpen] = useState(false)
+  const [params, setParams] = useSearchParams()
+  const advancedOpen = params.get('advanced') === '1'
+  const [recordingDraft, setRecordingDraft] = useState<boolean>()
+  const recordingEnabled = recordingDraft ?? savedRecordingEnabled
+  const setAdvancedOpen = (open: boolean) => {
+    if (!open) setRecordingDraft(undefined)
+    setParams((current) => {
+      const next = new URLSearchParams(current)
+      if (open) next.set('advanced', '1')
+      else next.delete('advanced')
+      return next
+    }, { replace: true })
+  }
+  const saveAdvancedSettings = async () => {
+    const payload = recordingDraft === false
+      ? { prompt_filter_advanced_config: JSON.stringify({ request_recording_enabled: false }) }
+      : promptFilterSavePayload(form, recordingDraft)
+    if (await onSave(payload)) setAdvancedOpen(false)
+  }
   const [reviewSettingsOpen, setReviewSettingsOpen] = useState(false)
   const [newAPISettingsOpen, setNewAPISettingsOpen] = useState(false)
   const [expertSettingsOpen, setExpertSettingsOpen] = useState(false)
@@ -3362,10 +3388,28 @@ function OverviewView({
         </Card>
       </div>
 
-      <Dialog open={advancedOpen} onOpenChange={setAdvancedOpen}>
+      <Dialog open={advancedOpen} onOpenChange={(open) => { if (!saving) setAdvancedOpen(open) }}>
         <DialogContent className="flex max-h-[92vh] w-[calc(100vw-2rem)] max-w-none flex-col gap-0 overflow-hidden p-0 sm:max-w-6xl sm:p-0">
           <DialogHeader className="border-b px-5 pb-4 pt-5 pr-12 sm:px-6 sm:pt-6 sm:pr-12"><DialogTitle>{t('promptFilter.advancedTitle')}</DialogTitle><DialogDescription>{t('promptFilter.advancedDescription')}</DialogDescription></DialogHeader>
-          <div className="thin-scrollbar min-h-0 flex-1 space-y-4 overflow-y-auto px-5 py-4 sm:px-6">
+          <div className="shrink-0 px-5 pt-4 sm:px-6">
+            <div className="rounded-xl border border-primary/20 bg-primary/[0.04] p-4">
+              <div className="flex items-start justify-between gap-4">
+                <div className="min-w-0">
+                  <label htmlFor="prompt-request-recording" className="text-sm font-semibold">{t('promptFilter.requestRecordingTitle')}</label>
+                  <p id="prompt-request-recording-description" className="mt-1 text-xs leading-5 text-muted-foreground">{t('promptFilter.requestRecordingDescription')}</p>
+                </div>
+                <Switch
+                  id="prompt-request-recording"
+                  aria-describedby="prompt-request-recording-description"
+                  checked={recordingEnabled}
+                  disabled={saving}
+                  onCheckedChange={(next) => setRecordingDraft(next === savedRecordingEnabled ? undefined : next)}
+                />
+              </div>
+              {!recordingEnabled ? <p className="mt-2 text-xs font-medium text-foreground" role="status">{t('promptFilter.requestRecordingLocked')}</p> : null}
+            </div>
+          </div>
+          <div inert={!recordingEnabled || saving} className={cn('thin-scrollbar min-h-0 flex-1 space-y-4 overflow-y-auto px-5 py-4 sm:px-6', !recordingEnabled && 'opacity-50')}>
             <div className="rounded-xl border bg-muted/20 p-4">
               <div className="mb-4">
                 <h3 className="text-sm font-semibold">{t('promptFilter.dailyPolicyTitle')}</h3>
@@ -3719,7 +3763,7 @@ function OverviewView({
             </div>
           </div>
           <DialogFooter className="flex-wrap border-t px-5 py-4 sm:justify-between sm:px-6">
-            <div className="flex flex-wrap items-end gap-2">
+            <div inert={!recordingEnabled || saving} className={cn('flex flex-wrap items-end gap-2', !recordingEnabled && 'opacity-50')}>
               <div className="min-w-[210px] space-y-1.5">
                 <div className="text-xs font-semibold text-muted-foreground">{t('promptFilter.recommendedStrengthTitle')}</div>
                 <Select
@@ -3734,8 +3778,8 @@ function OverviewView({
               <Button variant="ghost" onClick={applyRecommendedProtection}><Shield className="size-4" />{t('promptFilter.applyRecommended')}</Button>
             </div>
             <div className="flex gap-2">
-              <Button variant="outline" onClick={() => setAdvancedOpen(false)}>{t('common.close')}</Button>
-              <Button onClick={() => { onSave(); setAdvancedOpen(false) }} disabled={saving || Boolean(advancedConfigError)}><Save className="size-4" />{saving ? t('common.saving') : t('common.save')}</Button>
+              <Button variant="outline" onClick={() => setAdvancedOpen(false)} disabled={saving}>{t('common.close')}</Button>
+              <Button onClick={() => void saveAdvancedSettings()} disabled={saving || Boolean(advancedConfigError) || (!recordingEnabled && recordingDraft === undefined)}><Save className="size-4" />{saving ? t('common.saving') : t('common.save')}</Button>
             </div>
           </DialogFooter>
         </DialogContent>

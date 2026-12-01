@@ -21,7 +21,14 @@ import (
 )
 
 func (h *Handler) ConfigurePromptRequestRecords(enabled bool) {
-	h.promptRequestRecording = enabled
+	h.promptRequestRecordingDefault = enabled
+}
+
+func (h *Handler) promptRequestRecordingEnabled() bool {
+	if h.store == nil {
+		return h.promptRequestRecordingDefault
+	}
+	return h.store.GetPromptFilterConfigSnapshot().Advanced.RecordsRequests(h.promptRequestRecordingDefault)
 }
 
 func (h *Handler) ListPromptRequests(c *gin.Context) {
@@ -44,7 +51,7 @@ func (h *Handler) ListPromptRequests(c *gin.Context) {
 	}
 	c.Header("Cache-Control", "private, no-store")
 	c.JSON(http.StatusOK, gin.H{
-		"records": records, "next_before": next, "enabled": h.promptRequestRecording,
+		"records": records, "next_before": next, "enabled": h.promptRequestRecordingEnabled(),
 		"retention_days": days,
 	})
 }

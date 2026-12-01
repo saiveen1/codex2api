@@ -30,7 +30,7 @@ func (h *Handler) ListPromptRequestConversations(c *gin.Context) {
 	}
 	c.Header("Cache-Control", "private, no-store")
 	c.JSON(http.StatusOK, gin.H{
-		"groups": groups, "next_before": next, "enabled": h.promptRequestRecording, "retention_days": days,
+		"groups": groups, "next_before": next, "enabled": h.promptRequestRecordingEnabled(), "retention_days": days,
 	})
 }
 
