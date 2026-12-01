@@ -304,7 +304,7 @@ func TestRestartAfterImportOutcomeCommitFailure(t *testing.T) {
 func TestConstructorStateVersionsAndLegacyRetention(t *testing.T) {
 	f := newPair(t)
 	for _, state := range []State{
-		{Version: 0}, {Version: 7},
+		{Version: 0}, {Version: 8},
 		{Version: 5, Jobs: []Job{{PauseAutoDetection: true}}},
 		{Version: 3, Jobs: []Job{{Groups: []Group{{RuntimeProxies: []string{"http://runtime.example.invalid:8080"}}}}}},
 		{Version: 4, Jobs: []Job{{RetryOf: &RetryReference{JobID: "source", Line: 1}}}},

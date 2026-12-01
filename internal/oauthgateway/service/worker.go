@@ -411,16 +411,21 @@ func (a *App) importOne(ctx context.Context, c Target, job Job, index, d int) er
 		})
 	}
 	delivery := job.Groups[index].Deliveries[d]
-	runtimeProxy := job.RuntimeProxy
-	if proxies := job.Groups[index].RuntimeProxies; len(proxies) > 0 {
-		if len(proxies) != len(job.Groups[index].Lines) || delivery.Line < 1 || delivery.Line > len(proxies) {
-			return a.mutateGroup(job.ID, index, func(g *Group) {
-				g.Deliveries[d].State = "import_rejected"
-				g.Deliveries[d].Account = nil
-				g.Deliveries[d].Error = &Problem{Code: "runtime_proxy_mapping_invalid", Message: "账号与运行代理映射不完整，请核对原任务；未执行导入。", Source: "codex", Action: "manual_review"}
-			})
-		}
-		runtimeProxy = proxies[delivery.Line-1]
+	g := job.Groups[index]
+	line := delivery.Line - 1
+	if line < 0 || line >= len(g.Lines) ||
+		(len(g.RuntimeProxies) > 0 && len(g.RuntimeProxies) != len(g.Lines)) ||
+		(len(g.ExclusiveProxyIDs) > 0 && len(g.ExclusiveProxyIDs) != len(g.Lines)) {
+		return a.mutateGroup(job.ID, index, func(g *Group) {
+			g.Deliveries[d].State = "import_rejected"
+			g.Deliveries[d].Account = nil
+			g.Deliveries[d].Error = &Problem{Code: "runtime_proxy_mapping_invalid", Message: "账号与运行代理映射不完整，请核对原任务；未执行导入。", Source: "codex", Action: "manual_review"}
+		})
+	}
+	runtimeProxy := g.runtimeProxyAt(line, job.RuntimeProxy)
+	var exclusiveID int64
+	if len(g.ExclusiveProxyIDs) > 0 {
+		exclusiveID = g.ExclusiveProxyIDs[line]
 	}
 	// Old pending deliveries may contain a remote-supplied field. Rebind from the saved batch only.
 	if !delivery.EnvironmentChecked {
@@ -447,6 +452,13 @@ func (a *App) importOne(ctx context.Context, c Target, job Job, index, d int) er
 	var importErr error
 	if job.Recovery != nil {
 		result, importErr = a.target.(RecoveryTarget).Recover(ctx, *job.Recovery, delivery.Account, job.ID, job.PauseAutoDetection)
+	} else if exclusiveID != 0 {
+		if target, ok := c.(RuntimeDestinationTarget); ok && exclusiveID > 0 && runtimeProxy != "" {
+			result, importErr = target.ImportExclusive(ctx, delivery.Account, job.GroupIDs, runtimeProxy, exclusiveID, job.PauseAutoDetection)
+		} else {
+			result = upstream.ImportResult{Total: 1, Failed: 1}
+			importErr = LocalImportError("invalid_import_destination")
+		}
 	} else {
 		result, importErr = c.Import(ctx, delivery.Account, job.GroupIDs, runtimeProxy, job.PauseAutoDetection)
 	}

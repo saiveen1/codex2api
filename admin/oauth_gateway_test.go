@@ -128,6 +128,11 @@ func TestOAuthGatewayAdminBoundary(t *testing.T) {
 }
 
 func TestOAuthGatewayNativeImportEndToEnd(t *testing.T) {
+	t.Run("TXT batch default", func(t *testing.T) { testOAuthGatewayNativeImport(t, false) })
+	t.Run("JSON account override", func(t *testing.T) { testOAuthGatewayNativeImport(t, true) })
+}
+
+func testOAuthGatewayNativeImport(t *testing.T, accountOverride bool) {
 	h, r, state := newOAuthGatewayAdminFixture(t)
 	ctx := t.Context()
 	group, err := h.db.CreateAccountGroup(ctx, "gateway test", "", "", 0, 0, sql.NullInt64{})
@@ -142,9 +147,13 @@ func TestOAuthGatewayNativeImportEndToEnd(t *testing.T) {
 	if _, err := h.db.SaveIntelligenceCheckSettings(ctx, detection); err != nil {
 		t.Fatal(err)
 	}
-	runtimeProxy := "http://runtime.example.invalid:8080"
+	// Optional post-import probes must not reach a real upstream in this fixture.
+	runtimeProxy := "http://127.0.0.1:1"
 	proxyID, err := h.db.InsertProxy(ctx, runtimeProxy, "gateway runtime")
 	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.store.UpdateProxyAccess(ctx, proxyID, true, nil); err != nil {
 		t.Fatal(err)
 	}
 	var submissions atomic.Int32
@@ -183,10 +192,14 @@ func TestOAuthGatewayNativeImportEndToEnd(t *testing.T) {
 		case "/api/v1/oauth/batches":
 			submissions.Add(1)
 			var input upstream.SubmitRequest
-			if json.NewDecoder(req.Body).Decode(&input) != nil || len(input.Accounts) != 1 {
+			var requestBody json.RawMessage
+			if json.NewDecoder(req.Body).Decode(&requestBody) != nil || json.Unmarshal(requestBody, &input) != nil || len(input.Accounts) != 1 {
 				t.Error("bad submit")
 				w.WriteHeader(422)
 				return
+			}
+			if bytes.Contains(requestBody, []byte(runtimeProxy)) || bytes.Contains(requestBody, []byte("exclusive_proxy_ids")) {
+				t.Error("local proxy intent leaked to the external authorization service")
 			}
 			if input.Accounts[0].Password != "  synthetic-password  " {
 				t.Error("password whitespace changed")
@@ -212,7 +225,12 @@ func TestOAuthGatewayNativeImportEndToEnd(t *testing.T) {
 		t.Fatalf("save settings failed/leaked: %d", w.Code)
 	}
 	input := service.Input{RequestID: "native-test-1", SourceText: "fixture@example.invalid----  synthetic-password  ----JBSWY3DPEHPK3PXP", Options: upstream.Options{ProxyMode: "system"}, GroupIDs: []int64{group}}
-	input.RuntimeProxy = runtimeProxy
+	if accountOverride {
+		input.SourceText = ""
+		input.Accounts = []service.InputAccount{{Identifier: "fixture@example.invalid", Password: "  synthetic-password  ", TOTPSecret: "JBSWY3DPEHPK3PXP", RuntimeProxy: runtimeProxy}}
+	} else {
+		input.RuntimeProxy = runtimeProxy
+	}
 	input.PauseAutoDetection = true
 	payload, _ := json.Marshal(input)
 	w = oauthGatewayRequest(r, "POST", "preview", string(payload))
@@ -222,6 +240,10 @@ func TestOAuthGatewayNativeImportEndToEnd(t *testing.T) {
 	w = oauthGatewayRequest(r, "POST", "jobs", string(payload))
 	if w.Code != 202 {
 		t.Fatalf("create: %d %s", w.Code, w.Body.String())
+	}
+	queued, err := state.View()
+	if err != nil || len(queued.Jobs) != 1 || queued.Version != 7 || len(queued.Jobs[0].Groups[0].ExclusiveProxyIDs) != 1 || queued.Jobs[0].Groups[0].ExclusiveProxyIDs[0] != proxyID {
+		t.Fatal("validated exclusive intent was not persisted")
 	}
 	w = oauthGatewayRequest(r, "POST", "jobs", string(payload))
 	if w.Code != 200 {
@@ -267,6 +289,14 @@ func TestOAuthGatewayNativeImportEndToEnd(t *testing.T) {
 	}
 	if row.ProxyURL != runtimeProxy || row.GetCredential("workspace_id") != "workspace-fixture" || row.GetCredential("user_id") != "user-fixture" || row.GetCredential("access_token") != "synthetic-AT" {
 		t.Fatal("account mapping or proxy isolation failed")
+	}
+	policy, err := h.db.GetProxy(ctx, proxyID)
+	if err != nil || !policy.Exclusive || len(policy.AllowedAccountIDs) != 1 || policy.AllowedAccountIDs[0] != row.ID ||
+		!h.store.ProxyAllowedForAccount(row.ID, runtimeProxy) || h.store.ProxyAllowedForAccount(0, runtimeProxy) {
+		t.Fatalf("exclusive policy was not committed and published for the imported account: %v", err)
+	}
+	if w := oauthGatewayRequest(r, "POST", "jobs", string(payload)); w.Code != 200 {
+		t.Fatalf("idempotent replay revalidated the claimed proxy: %d", w.Code)
 	}
 	if row.Name != "fixture" || row.GetCredential("workspace_name") != "研发团队" {
 		t.Fatal("gateway workspace name was discarded or replaced the account name")
@@ -325,16 +355,18 @@ func TestOAuthGatewayNativeImportEndToEnd(t *testing.T) {
 }
 func TestOAuthGatewayDestinationAndGateway401(t *testing.T) {
 	h, r, _ := newOAuthGatewayAdminFixture(t)
-	if err := h.validateOAuthGatewayDestination(t.Context(), nil, "http://proxy.example.invalid:8080"); err == nil {
+	target := oauthGatewayTarget{h}
+	usage := map[string]int{"http://proxy.example.invalid:8080": 1}
+	if _, err := target.ValidateRuntimeDestination(t.Context(), nil, usage); err == nil {
 		t.Fatal("unregistered runtime proxy accepted")
 	}
-	if err := h.validateOAuthGatewayDestination(t.Context(), []int64{999999}, ""); err == nil {
+	if _, err := target.ValidateRuntimeDestination(t.Context(), []int64{999999}, nil); err == nil {
 		t.Fatal("missing group accepted")
 	}
 	if _, err := h.db.InsertProxy(t.Context(), "http://proxy.example.invalid:8080", "fixture"); err != nil {
 		t.Fatal(err)
 	}
-	if err := h.validateOAuthGatewayDestination(t.Context(), nil, "http://proxy.example.invalid:8080"); err != nil {
+	if _, err := target.ValidateRuntimeDestination(t.Context(), nil, usage); err != nil {
 		t.Fatalf("registered runtime proxy rejected: %v", err)
 	}
 	gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

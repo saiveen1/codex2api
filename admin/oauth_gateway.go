@@ -10,6 +10,7 @@ import (
 	"mime"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -228,18 +229,8 @@ func (h *Handler) handleOAuthGateway(c *gin.Context) {
 		if !decodeOAuthGatewayJSON(c, &input) {
 			return
 		}
-		var accountProxies []string
-		for _, account := range input.Accounts {
-			if account.RuntimeProxy != "" {
-				accountProxies = append(accountProxies, account.RuntimeProxy)
-			}
-		}
-		if input.RecoveryAccountID > 0 {
-			if len(input.GroupIDs) > 0 || input.RuntimeProxy != "" || len(accountProxies) > 0 {
-				err = oauthGatewayFault(400, "invalid_recovery_destination", "修复原账号不能更改分组或运行代理。")
-				break
-			}
-		} else if err = h.validateOAuthGatewayDestination(ctx, input.GroupIDs, input.RuntimeProxy, accountProxies...); err != nil {
+		if input.RecoveryAccountID > 0 && (len(input.GroupIDs) > 0 || input.RuntimeProxy != "" || slices.ContainsFunc(input.Accounts, func(account service.InputAccount) bool { return account.RuntimeProxy != "" })) {
+			err = oauthGatewayFault(400, "invalid_recovery_destination", "修复原账号不能更改分组或运行代理。")
 			break
 		}
 		if path == "preview" {

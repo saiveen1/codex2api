@@ -8,7 +8,7 @@ import { Input } from '../components/ui/input'
 import { Select } from '../components/ui/select'
 import { api, PROXY_POOL_CHANGED, type ProxyRow, type ProxyTestResult } from '../api'
 import { ProxyPoolSelect } from '../components/ProxyPoolSelect'
-import { formatProxyDisplayURL, formatProxyIdentity, proxyIsSelectable } from '../lib/accountProxyBinding'
+import { formatProxyDisplayURL, formatProxyIdentity, getOAuthRuntimeProxyUsage, oauthExclusiveProxyUnavailableReason, proxyIsSelectable } from '../lib/accountProxyBinding'
 import { createSubmission, parseMaterial, withAccountRuntimeProxies, previewMatches, readPendingRequest, rememberPendingRequest, forgetPendingRequest, type Account, type GatewayInput, type Problem } from '../lib/oauthGateway'
 import { OAuthJobs, type Job } from '../components/OAuthJobs'
 import { gatewayRequest, GatewayError } from '../lib/oauthGatewayApi'
@@ -62,7 +62,7 @@ function RuntimeProxyTest({ url, disabled, zh, name }: { url: string; disabled: 
 
 export default function OAuthGateway({ embedded = false, active = true }: { embedded?: boolean; active?: boolean }) {
   const { hash } = useLocation()
-  const { i18n } = useTranslation()
+  const { i18n, t } = useTranslation()
   const zh = i18n.resolvedLanguage?.startsWith('zh') ?? false
   const timezoneListId = useId()
   const timezones = useMemo(() => {
@@ -122,9 +122,31 @@ export default function OAuthGateway({ embedded = false, active = true }: { embe
     catch (e) { return { accounts: [] as Account[], error: errorText(e) } }
   }, [source, format])
   const runtimeAccounts = withAccountRuntimeProxies(material.accounts, accountRuntimeProxies)
+  const runtimeProxyByURL = useMemo(() => new Map((runtimeProxies || []).map(proxy => [proxy.url, proxy])), [runtimeProxies])
+  const usage = getOAuthRuntimeProxyUsage(runtimeProxy, runtimeAccounts.map(account => account.runtime_proxy))
+  const batchExclusiveDisabledReason = (proxy: ProxyRow) => {
+    const count = usage.countForDefault(proxy.url)
+    const reason = oauthExclusiveProxyUnavailableReason(proxy) || (!runtimeAccounts.length ? 'enterMaterial' : count > 1 ? 'batchMultiple' : count === 0 ? 'batchUnused' : undefined)
+    return reason ? t(`oauthRuntimeProxy.${reason}`) : undefined
+  }
+  const rowExclusiveDisabledReason = (proxy: ProxyRow, index: number) => {
+    const otherUses = (usage.effectiveCounts.get(proxy.url) ?? 0) - (usage.effectiveURLs[index] === proxy.url ? 1 : 0)
+    const reason = oauthExclusiveProxyUnavailableReason(proxy) || (otherUses > 0 ? 'usedByAnotherRow' : undefined)
+    return reason ? t(`oauthRuntimeProxy.${reason}`) : undefined
+  }
+  const batchProxy = runtimeProxyByURL.get(usage.batchURL)
+  const batchExclusiveProblem = !repairing && batchProxy?.exclusive ? batchExclusiveDisabledReason(batchProxy) : undefined
+  const exclusiveRowProblems = usage.effectiveURLs.map((url, index) => {
+    const proxy = runtimeProxyByURL.get(url)
+    return !repairing && proxy?.exclusive ? rowExclusiveDisabledReason(proxy, index) : undefined
+  })
+  const runtimeProxyBlocker = batchExclusiveProblem || exclusiveRowProblems.find(Boolean)
   const runtimeProxyLabel = (value: string) => {
     if (!value) return tr('Inherit the server proxy policy', '沿用服务正常代理策略')
-    const selected = runtimeProxies?.find(p => p.url === value)
+    // A partially typed URI may contain credentials that cannot yet be masked by the URL parser.
+    try { if (!new URL(value).host) return t('oauthRuntimeProxy.incompleteUri') }
+    catch { return t('oauthRuntimeProxy.incompleteUri') }
+    const selected = runtimeProxyByURL.get(value)
     return selected ? `${formatProxyIdentity(selected)} (${formatProxyDisplayURL(value)})` : formatProxyDisplayURL(value)
   }
   const runtimeProxyTest = (value: string, name: string) => {
@@ -258,6 +280,7 @@ export default function OAuthGateway({ embedded = false, active = true }: { embe
       if (opts[key] && values && !values.includes(opts[key])) return tr(`The selected ${key} is no longer supported. Choose another value.`, `已选 ${key} 不再受网关支持，请重新选择。`)
     }
     if (!repairing && invalidGroups.length) return tr('Remove unavailable destination groups below.', '所选目标分组已失效，请在分组区域清除失效选择。')
+    if (runtimeProxyBlocker) return runtimeProxyBlocker
     if (quota?.disabled) return tr('The gateway CDK is disabled. Check the connection credentials.', '网关 CDK 已停用，请检查连接凭证。')
     if (quota?.remaining === 0) return tr('No authorization quota remains. Refill and refresh quota.', '授权配额已用完，请补充配额后刷新。')
     return ''
@@ -270,9 +293,12 @@ export default function OAuthGateway({ embedded = false, active = true }: { embe
   const makeInput = (): GatewayInput => {
     const problem = inputProblem()
     if (problem) throw new Error(problem)
-    const accounts = withAccountRuntimeProxies(material.accounts, accountRuntimeProxies, repairing)
+    const accounts = repairing ? withAccountRuntimeProxies(material.accounts, accountRuntimeProxies, true) : runtimeAccounts.map(({ runtime_proxy: _, ...account }, index) => {
+      const url = usage.overrides[index]
+      return { ...account, ...(url ? { runtime_proxy: url } : {}) }
+    })
     const options = Object.fromEntries(Object.entries(opts).filter(([key, value]) => value && (key !== 'proxy' || opts.proxy_mode === 'custom')))
-    return { ...(format === 'json' || accounts.some(a => a.runtime_proxy) ? { accounts } : { source_text: source.replace(/^\uFEFF/, '') }), options, group_ids: repairing ? [] : selectedGroups, save_credentials: saveCredentials, pause_auto_detection: pauseAutoDetection, ...(repairing ? { recovery_account_id: Number(recoveryAccountID) } : runtimeProxy ? { runtime_proxy: runtimeProxy } : {}), ...(retry ? { retry_of: { job_id: retry.job_id, line: retry.line } } : {}) }
+    return { ...(format === 'json' || accounts.some(a => a.runtime_proxy) ? { accounts } : { source_text: source.replace(/^\uFEFF/, '') }), options, group_ids: repairing ? [] : selectedGroups, save_credentials: saveCredentials, pause_auto_detection: pauseAutoDetection, ...(repairing ? { recovery_account_id: Number(recoveryAccountID) } : usage.batchURL ? { runtime_proxy: usage.batchURL } : {}), ...(retry ? { retry_of: { job_id: retry.job_id, line: retry.line } } : {}) }
   }
   const saveSettings = () => run('save', async signal => {
     invalidate(); setConnection('')
@@ -488,21 +514,29 @@ export default function OAuthGateway({ embedded = false, active = true }: { embe
           <div className="flex flex-wrap items-center justify-between gap-2"><h3 id="runtime-proxy-heading" className="text-sm font-semibold">{tr('Runtime proxy for imported accounts', '导入后的运行代理')}</h3><Button variant="outline" size="sm" disabled={!!pending['runtime-proxies']} onClick={loadRuntimeProxies}>{pending['runtime-proxies'] ? tr('Loading proxies…', '正在读取代理…') : tr('Refresh proxy list', '刷新代理列表')}</Button></div>
           <div className="grid gap-2 md:grid-cols-2">
             {label(tr('Batch runtime proxy (optional)', '本次批量运行代理（可选）'), <Input aria-label={tr('Batch runtime proxy URI', '本次批量运行代理 URI')} type="password" value={runtimeProxy} disabled={repairing} autoComplete="new-password" onChange={e => { setRuntimeProxy(e.target.value); invalidate() }} />, repairing ? tr('Keep the original account proxy and groups.', '修复已有账号时保留原代理和分组。') : tr('Default for every account in this import, unless explicitly overridden below. Used for model requests only. Blank uses server policy.', '适用于本次导入的所有账号，除非下方单独覆盖。只用于导入后的模型请求；留空沿用服务器策略。'))}
-            <div className="space-y-2"><span className="text-sm font-medium">{tr('Choose a batch proxy from the pool', '从代理池选择批量代理')}</span><ProxyPoolSelect proxies={runtimeProxies || []} value={runtimeProxy} disabled={formLocked || repairing} onSelect={value => { if (!formLocked && !repairing) { setRuntimeProxy(value); invalidate() } }} />{runtimeProxyTest(runtimeProxy, tr('Test batch proxy connectivity', '测试批量代理连通性'))}</div>
+            <div className="space-y-2"><span className="text-sm font-medium">{tr('Choose a batch proxy from the pool', '从代理池选择批量代理')}</span><ProxyPoolSelect proxies={runtimeProxies || []} value={runtimeProxy} groupedAccess={{ exclusiveDisabledReason: batchExclusiveDisabledReason }} disabled={formLocked || repairing} onSelect={value => { if (!formLocked && !repairing) { setRuntimeProxy(value); invalidate() } }} />{runtimeProxyTest(runtimeProxy, tr('Test batch proxy connectivity', '测试批量代理连通性'))}</div>
           </div>
-          <p className="break-words text-xs text-muted-foreground">{tr('Batch default', '本次默认')}: {repairing ? tr('Keep the original account proxy', '保留原账号代理') : runtimeProxyLabel(runtimeProxy)}</p>
+          <p className="break-words text-xs text-muted-foreground">{tr('Batch default', '本次默认')}: {repairing ? tr('Keep the original account proxy', '保留原账号代理') : runtimeProxyLabel(usage.batchURL)}</p>
+          {!repairing && batchProxy?.exclusive && <p className="text-xs text-muted-foreground">{t('oauthRuntimeProxy.usedByCount', { count: usage.countForDefault(batchProxy.url) })}</p>}
+          {batchExclusiveProblem && <p className="text-xs text-destructive">{batchExclusiveProblem}</p>}
           <Link className="inline-block text-xs text-primary underline underline-offset-4" to="/proxies" target="_blank" rel="noopener noreferrer">{tr('Add or manage proxies in a new tab', '在新标签页添加或管理代理')}</Link>
           {showError('runtime-proxies')}{errors['runtime-proxies'] && <p className="text-xs text-muted-foreground">{tr('You can still enter a registered URI; preview will verify it on the server.', '仍可填写已登记的代理 URI，预检时由服务端校验。')}</p>}
           {runtimeProxies?.length === 0 && !errors['runtime-proxies'] && <p className="text-xs text-muted-foreground">{tr('No proxies are registered yet. Add one in proxy management to assign it here.', '尚未登记代理，请先到代理管理添加，再回这里选择。')}</p>}
           <details className="space-y-3 rounded-md border border-border p-3">
-            <summary className="cursor-pointer text-sm font-medium focus-visible:outline-2 focus-visible:outline-ring">{tr('Per-account override', '单账号覆盖')}{!repairing && ` (${runtimeAccounts.filter(account => account.runtime_proxy).length})`}</summary>
+            <summary className="cursor-pointer text-sm font-medium focus-visible:outline-2 focus-visible:outline-ring">{tr('Per-account override', '单账号覆盖')}{!repairing && ` (${usage.overrides.filter(Boolean).length})`}</summary>
             <p className="text-xs text-muted-foreground">{repairing ? tr('Repair skips both these settings and runtime_proxy in the material.', '修复不会应用这里的设置或材料里的 runtime_proxy。') : tr('Set only exceptions. Blank inherits the batch default; only registered, available proxies may be used.', '只设置例外；空白继承本次批量代理。代理须已登记且允许该账号使用。')}</p>
-          {!runtimeAccounts.length ? <p className="text-sm text-muted-foreground">{tr('Enter valid TXT or JSON material to configure each account here.', '填写有效的 TXT 或 JSON 材料后，即可在这里逐个设置。')}</p> : <div className="divide-y divide-border">{runtimeAccounts.map((account, index) => <div key={`${account.identifier.trim().toLowerCase()}:${index}`} role="group" aria-label={tr(`Runtime proxy for ${account.identifier}`, `账号 ${account.identifier} 的运行代理`)} className="grid gap-3 py-3 md:grid-cols-[minmax(0,1fr)_minmax(0,2fr)]">
-            <p className="min-w-0 break-all text-sm">{index + 1}. {account.identifier}</p>
-            <div className="min-w-0 space-y-2"><div className="grid gap-2 sm:grid-cols-2"><Input aria-label={tr(`Runtime proxy URI for ${account.identifier}`, `账号 ${account.identifier} 的运行代理 URI`)} type="password" autoComplete="new-password" value={account.runtime_proxy || ''} disabled={repairing} placeholder={tr('Blank inherits the default above', '留空沿用上方统一设置')} onChange={e => setAccountRuntimeProxy(account, e.target.value)} /><ProxyPoolSelect proxies={runtimeProxies || []} value={account.runtime_proxy || ''} disabled={formLocked || repairing} onSelect={value => setAccountRuntimeProxy(account, value)} /></div><div className="flex flex-wrap items-center gap-2"><p className="min-w-0 flex-1 break-all text-xs text-muted-foreground">{tr('Effective setting', '生效设置')}: {repairing ? tr('Keep the original account proxy', '保留原账号代理') : runtimeProxyLabel(account.runtime_proxy || runtimeProxy)}</p><Button size="sm" variant="outline" disabled={repairing || !account.runtime_proxy} onClick={() => setAccountRuntimeProxy(account, '')}>{tr('Inherit default', '沿用统一设置')}</Button></div>
-              {runtimeProxyTest(account.runtime_proxy || runtimeProxy, tr(`Test proxy connectivity for ${account.identifier}`, `测试账号 ${account.identifier} 的代理连通性`))}
-              {!repairing && runtimeProxies && !errors['runtime-proxies'] && (account.runtime_proxy || runtimeProxy) && !runtimeProxies.some(p => p.url === (account.runtime_proxy || runtimeProxy) && proxyIsSelectable(p)) && <p className="text-xs text-destructive">{tr('This proxy is unavailable to new accounts; correct it before preview.', '该代理当前不可用于新账号，请修正后再预检。')}</p>}</div>
-          </div>)}</div>}
+          {!runtimeAccounts.length ? <p className="text-sm text-muted-foreground">{tr('Enter valid TXT or JSON material to configure each account here.', '填写有效的 TXT 或 JSON 材料后，即可在这里逐个设置。')}</p> : <div className="divide-y divide-border">{runtimeAccounts.map((account, index) => {
+            const effectiveURL = usage.effectiveURLs[index]
+            const effectiveProxy = runtimeProxyByURL.get(effectiveURL)
+            const proxyProblem = exclusiveRowProblems[index] || (!repairing && !effectiveProxy?.exclusive && runtimeProxies && !errors['runtime-proxies'] && effectiveURL && (!effectiveProxy || !proxyIsSelectable(effectiveProxy)) ? tr('This proxy is unavailable to new accounts; correct it before preview.', '该代理当前不可用于新账号，请修正后再预检。') : '')
+            return <div key={`${account.identifier.trim().toLowerCase()}:${index}`} role="group" aria-label={tr(`Runtime proxy for ${account.identifier}`, `账号 ${account.identifier} 的运行代理`)} className="grid gap-3 py-3 md:grid-cols-[minmax(0,1fr)_minmax(0,2fr)]">
+              <p className="min-w-0 break-all text-sm">{index + 1}. {account.identifier}</p>
+              <div className="min-w-0 space-y-2"><div className="grid gap-2 sm:grid-cols-2"><Input aria-label={tr(`Runtime proxy URI for ${account.identifier}`, `账号 ${account.identifier} 的运行代理 URI`)} type="password" autoComplete="new-password" value={account.runtime_proxy || ''} disabled={repairing} placeholder={tr('Blank inherits the default above', '留空沿用上方统一设置')} onChange={e => setAccountRuntimeProxy(account, e.target.value)} /><ProxyPoolSelect proxies={runtimeProxies || []} value={account.runtime_proxy || ''} groupedAccess={{ exclusiveDisabledReason: proxy => rowExclusiveDisabledReason(proxy, index) }} disabled={formLocked || repairing} onSelect={value => setAccountRuntimeProxy(account, value)} /></div><div className="flex flex-wrap items-center gap-2"><p className="min-w-0 flex-1 break-all text-xs text-muted-foreground">{tr('Effective setting', '生效设置')}: {repairing ? tr('Keep the original account proxy', '保留原账号代理') : runtimeProxyLabel(effectiveURL)}</p><Button size="sm" variant="outline" disabled={repairing || !account.runtime_proxy} onClick={() => setAccountRuntimeProxy(account, '')}>{tr('Inherit default', '沿用统一设置')}</Button></div>
+                {runtimeProxyTest(effectiveURL, tr(`Test proxy connectivity for ${account.identifier}`, `测试账号 ${account.identifier} 的代理连通性`))}
+                {proxyProblem && <p className="text-xs text-destructive">{proxyProblem}</p>}
+              </div>
+            </div>
+          })}</div>}
           </details>
         </section>
         <fieldset disabled={repairing} className="space-y-2"><legend className="mb-2 text-sm font-medium">{tr('Destination groups (optional)', '目标分组（可选）')}</legend>

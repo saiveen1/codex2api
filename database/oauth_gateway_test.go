@@ -215,3 +215,89 @@ func TestOAuthGatewayAccountSummaryLookups(t *testing.T) {
 		t.Fatalf("invented proxy result: %v", id)
 	}
 }
+
+func TestOAuthGatewayRuntimeProxyClaim(t *testing.T) {
+	db, err := New("sqlite", filepath.Join(t.TempDir(), "claims.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	ctx := t.Context()
+	const exclusive = "http://exclusive.example.invalid:8080"
+	const shared = "http://shared.example.invalid:8080"
+	exclusiveID, err := db.InsertProxy(ctx, exclusive, "exclusive")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sharedID, err := db.InsertProxy(ctx, shared, "shared")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.UpdateProxyAccess(ctx, exclusiveID, true, nil); err != nil {
+		t.Fatal(err)
+	}
+	creds := map[string]any{"email": "synthetic@example.invalid"}
+	for _, intent := range []int64{0, sharedID} {
+		if _, err := db.ImportOAuthGatewayAccount(ctx, "wrong intent", creds, exclusive, nil, false, intent); !errors.Is(err, ErrOAuthGatewayProxyUnavailable) {
+			t.Fatalf("accepted stale intent %d: %v", intent, err)
+		}
+	}
+	group, err := db.CreateAccountGroup(ctx, "fixture", "", "", 0, 0, sql.NullInt64{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.conn.Exec(`CREATE TRIGGER fail_gateway_claim_group BEFORE INSERT ON account_group_members BEGIN SELECT RAISE(ABORT,'synthetic failure'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ImportOAuthGatewayAccount(ctx, "rolled back", creds, exclusive, []int64{group}, false, exclusiveID); err == nil {
+		t.Fatal("transaction failure accepted")
+	}
+	if _, err := db.conn.Exec(`DROP TRIGGER fail_gateway_claim_group`); err != nil {
+		t.Fatal(err)
+	}
+	type outcome struct {
+		id  int64
+		err error
+	}
+	results := make(chan outcome, 2)
+	start := make(chan struct{})
+	for _, name := range []string{"one", "two"} {
+		go func() {
+			<-start
+			id, err := db.ImportOAuthGatewayAccount(ctx, name, creds, exclusive, nil, false, exclusiveID)
+			results <- outcome{id, err}
+		}()
+	}
+	close(start)
+	var winner int64
+	for range 2 {
+		result := <-results
+		if result.err == nil && winner == 0 {
+			winner = result.id
+		} else if !errors.Is(result.err, ErrOAuthGatewayProxyUnavailable) {
+			t.Fatalf("unexpected competing claim result: %+v", result)
+		}
+	}
+	p, err := db.GetProxy(ctx, exclusiveID)
+	if err != nil || winner == 0 || len(p.AllowedAccountIDs) != 1 || p.AllowedAccountIDs[0] != winner {
+		t.Fatalf("exclusive claim was not atomic: %v", err)
+	}
+	row, err := db.GetAccountByID(ctx, winner)
+	if err != nil || row.ProxyURL != exclusive {
+		t.Fatalf("winner lost its pin: %v", err)
+	}
+	for range 2 {
+		if _, err := db.ImportOAuthGatewayAccount(ctx, "shared", creds, shared, nil, false, 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.ReconcileBoundProxyAccess(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if p, err := db.GetProxy(ctx, sharedID); err != nil || p.Exclusive {
+		t.Fatalf("reconciliation promoted an explicitly shared proxy: %v", err)
+	}
+	if count, err := db.CountAll(ctx); err != nil || count != 3 {
+		t.Fatalf("partial or missing accounts: count=%d err=%v", count, err)
+	}
+}

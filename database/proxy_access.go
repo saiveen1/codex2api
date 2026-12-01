@@ -11,9 +11,10 @@ import (
 )
 
 var (
-	ErrProxyAccessInvalid  = errors.New("invalid proxy access policy")
-	ErrProxyAccessConflict = errors.New("proxy is bound to unauthorized accounts")
-	ErrProxyAccessDenied   = errors.New("proxy is exclusive to other accounts")
+	ErrProxyAccessInvalid           = errors.New("invalid proxy access policy")
+	ErrProxyAccessConflict          = errors.New("proxy is bound to unauthorized accounts")
+	ErrProxyAccessDenied            = errors.New("proxy is exclusive to other accounts")
+	ErrOAuthGatewayProxyUnavailable = errors.New("OAuth gateway runtime proxy is no longer available")
 )
 
 const proxySelectColumns = `id, url, label, enabled, created_at, COALESCE(test_ip,''), COALESCE(test_location,''), COALESCE(test_timezone,''), COALESCE(test_latency_ms,0), COALESCE(test_status,'untested'), exclusive, allowed_account_ids`
@@ -157,6 +158,49 @@ func checkProxyAccountAccessTx(ctx context.Context, tx *sql.Tx, sqlite bool, acc
 	return nil
 }
 
+// The account INSERT already holds SQLite's writer lock. On PostgreSQL take the
+// same proxy row lock used by policy edits and manual bindings before rechecking.
+func bindOAuthGatewayProxyTx(ctx context.Context, tx *sql.Tx, sqlite bool, accountID int64, url string, exclusiveID int64, published *ProxyRow) error {
+	if url == "" && exclusiveID == 0 {
+		return nil
+	}
+	query := `SELECT ` + proxySelectColumns + ` FROM proxies WHERE url = $1`
+	if !sqlite {
+		query += ` FOR UPDATE`
+	}
+	p, err := scanProxyAccessRow(tx.QueryRowContext(ctx, query, url))
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrOAuthGatewayProxyUnavailable
+	}
+	if err != nil {
+		return err
+	}
+	if !p.Enabled || p.TestStatus == "error" || p.Exclusive != (exclusiveID > 0) {
+		return ErrOAuthGatewayProxyUnavailable
+	}
+	if !p.Exclusive {
+		// Keep explicit sharing across startup reconciliation without duplicating the proxy URL.
+		query := `UPDATE accounts SET credentials = jsonb_set(credentials, '{oauth_gateway_shared_proxy_id}', to_jsonb(CAST($1 AS BIGINT))) WHERE id = $2`
+		if sqlite {
+			query = `UPDATE accounts SET credentials = json_set(credentials, '$.oauth_gateway_shared_proxy_id', CAST($1 AS INTEGER)) WHERE id = $2`
+		}
+		_, err := tx.ExecContext(ctx, query, p.ID, accountID)
+		return err
+	}
+	if p.ID != exclusiveID || len(p.AllowedAccountIDs) != 0 {
+		return ErrOAuthGatewayProxyUnavailable
+	}
+	var occupied int
+	err = tx.QueryRowContext(ctx, `SELECT 1 FROM accounts WHERE id <> $1 AND TRIM(COALESCE(proxy_url,'')) = $2 AND status <> 'deleted' AND COALESCE(error_message,'') <> 'deleted' LIMIT 1`, accountID, url).Scan(&occupied)
+	if err == nil {
+		return ErrOAuthGatewayProxyUnavailable
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	return applyProxyBindingTx(ctx, tx, sqlite, []int64{accountID}, url, true, false, published)
+}
+
 // ValidateProxyAccountAccess is a preflight check; writes must also check within their transaction.
 // accountID=0 rejects exclusive nodes for new accounts and accountless/global routes.
 func (db *DB) ValidateProxyAccountAccess(ctx context.Context, accountID int64, proxyURL string) error {
@@ -265,7 +309,7 @@ func (db *DB) ValidateManualProxyBinding(ctx context.Context, accountIDs []int64
 	return manualProxyBindingTx(ctx, tx, db.isSQLite(), accountIDs, proxyURL, false, false)
 }
 
-// ReconcileBoundProxyAccess reserves shared managed proxies with existing active pins.
+// ReconcileBoundProxyAccess reserves legacy shared managed proxies with existing active pins.
 // Global proxies are deliberately left untouched; callers publish runtime changes.
 func (db *DB) ReconcileBoundProxyAccess(ctx context.Context) error {
 	tx, err := db.conn.BeginTx(ctx, nil)
@@ -274,8 +318,10 @@ func (db *DB) ReconcileBoundProxyAccess(ctx context.Context) error {
 	}
 	defer tx.Rollback()
 	aggregate := "json_agg(id)"
+	sharedProxyID := `a.credentials->>'oauth_gateway_shared_proxy_id'`
 	if db.isSQLite() {
 		aggregate = "json_group_array(id)"
+		sharedProxyID = `CAST(json_extract(a.credentials, '$.oauth_gateway_shared_proxy_id') AS TEXT)`
 		if _, err := tx.ExecContext(ctx, `UPDATE proxies SET exclusive = exclusive WHERE 1 = 0`); err != nil {
 			return err
 		}
@@ -286,6 +332,8 @@ func (db *DB) ReconcileBoundProxyAccess(ctx context.Context) error {
 		GROUP BY TRIM(proxy_url)
 	) SELECT p.id, p.allowed_account_ids, pins.ids FROM proxies p JOIN pins ON pins.url = TRIM(p.url)
 	WHERE NOT p.exclusive AND pins.url <> COALESCE((SELECT TRIM(proxy_url) FROM system_settings WHERE id = 1), '')
+	AND NOT EXISTS (SELECT 1 FROM accounts a WHERE TRIM(COALESCE(a.proxy_url,'')) = pins.url
+		AND a.status <> 'deleted' AND COALESCE(a.error_message,'') <> 'deleted' AND ` + sharedProxyID + ` = CAST(p.id AS TEXT))
 	ORDER BY p.id`
 	if !db.isSQLite() {
 		query += ` FOR UPDATE OF p`

@@ -34,7 +34,7 @@ func New(store Store, target Target, allowHTTP bool) (*App, error) {
 	}
 	a := &App{store: store, target: target, allowHTTP: allowHTTP, wake: make(chan struct{}, 1)}
 	err := store.Update(func(s *State) error {
-		if (s.Version < 1 || s.Version > 6) || (s.Version == 1 && len(s.Archived) > 0) || (s.Version < 3 && len(s.Recoveries) > 0) {
+		if (s.Version < 1 || s.Version > 7) || (s.Version == 1 && len(s.Archived) > 0) || (s.Version < 3 && len(s.Recoveries) > 0) {
 			return errors.New("unsupported encrypted state version")
 		}
 		if s.Version < 5 && len(retryReferences(*s)) != 0 {
@@ -59,6 +59,9 @@ func New(store Store, target Target, allowHTTP bool) (*App, error) {
 				group := &s.Jobs[j].Groups[g]
 				if s.Version < 4 && len(group.RuntimeProxies) > 0 {
 					return errors.New("per-account runtime proxies require encrypted state version 4")
+				}
+				if s.Version < 7 && len(group.ExclusiveProxyIDs) > 0 {
+					return errors.New("exclusive runtime proxies require encrypted state version 7")
 				}
 				if group.Stage == "checking" {
 					group.Stage = "queued"
@@ -254,6 +257,9 @@ func (a *App) Preview(ctx context.Context, in Input) (Preview, error) {
 	if e != nil || !p.Valid {
 		return p, e
 	}
+	if e = a.planRuntimeProxies(ctx, in, groups); e != nil {
+		return p, e
+	}
 	s, e := a.store.View()
 	if e != nil {
 		return p, e
@@ -345,6 +351,9 @@ func (a *App) Create(in Input) (JobView, bool, error) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
+	if e = a.planRuntimeProxies(ctx, in, groups); e != nil {
+		return JobView{}, false, e
+	}
 	recovery, e := a.bindRecovery(ctx, in, groups)
 	if e != nil {
 		return JobView{}, false, e
@@ -425,7 +434,7 @@ func (a *App) Create(in Input) (JobView, bool, error) {
 		job.PauseAutoDetection = in.PauseAutoDetection
 		if job.PauseAutoDetection {
 			// Older workers must not import a paused account as eligible for detection.
-			s.Version = 6
+			s.Version = max(s.Version, 6)
 		}
 		job.SaveCredentials, job.Recovery = in.SaveCredentials, recovery
 		if in.RetryOf != nil {
@@ -442,10 +451,12 @@ func (a *App) Create(in Input) (JobView, bool, error) {
 			}
 		}
 		for _, group := range groups {
-			if s.Version < 4 && len(group.RuntimeProxies) > 0 {
+			if len(group.RuntimeProxies) > 0 {
 				// Older workers must refuse this state rather than ignore account pins.
-				s.Version = 4
-				break
+				s.Version = max(s.Version, 4)
+			}
+			if len(group.ExclusiveProxyIDs) > 0 {
+				s.Version = max(s.Version, 7)
 			}
 		}
 		s.Jobs = append(s.Jobs, job)

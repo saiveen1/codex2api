@@ -6101,6 +6101,21 @@
     "claudeMaxToolSchemaBytes": "工具 Schema 上限",
     "claudeMaxToolSchemaBytesDesc": "0 表示不设网关 Schema 上限；请求体仍受系统大小和上游限制。"
   },
+  "oauthRuntimeProxy": {
+    "exclusive": "专用代理",
+    "shared": "共享代理",
+    "enterMaterial": "请先填写账号材料，再选择专用代理。",
+    "batchMultiple": "专用代理只能分配给一个账号，请在下方单独选择。",
+    "batchUnused": "没有账号会使用此专用代理，请清空批量默认或在下方单独选择。",
+    "usedByAnotherRow": "本批次已有其他账号使用此专用代理。",
+    "disabled": "此专用代理已停用。",
+    "failed": "此专用代理的连通性测试失败。",
+    "authorized": "此专用代理已授权给其他账号。",
+    "bound": "此专用代理已绑定其他账号。",
+    "unknownAccess": "无法确认此专用代理的授权或绑定状态，请刷新代理列表。",
+    "usedByCount": "此专用代理将用于 {{count}} 个账号。",
+    "incompleteUri": "代理 URI 无效或尚未填写完整"
+  },
   "proxies": {
     "filterAll": "全部代理",
     "filterEnabled": "已启用",

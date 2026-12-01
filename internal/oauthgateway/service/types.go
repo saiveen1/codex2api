@@ -24,6 +24,12 @@ type Target interface {
 	Import(context.Context, json.RawMessage, []int64, string, bool) (upstream.ImportResult, error)
 }
 
+// RuntimeDestinationTarget validates local pins and imports explicitly claimed exclusive proxies.
+type RuntimeDestinationTarget interface {
+	ValidateRuntimeDestination(context.Context, []int64, map[string]int) (map[string]int64, error)
+	ImportExclusive(context.Context, json.RawMessage, []int64, string, int64, bool) (upstream.ImportResult, error)
+}
+
 // AccountResultTarget reads safe fields from the committed local account.
 type AccountResultTarget interface {
 	AccountResult(context.Context, int64) AccountResult
@@ -99,18 +105,19 @@ type Delivery struct {
 	Result             *AccountResult  `json:"result,omitempty"`
 }
 type Group struct {
-	Request        upstream.SubmitRequest `json:"request"`
-	Lines          []int                  `json:"lines"`
-	Masks          []string               `json:"masks"`
-	RuntimeProxies []string               `json:"runtime_proxies,omitempty"`
-	Stage          string                 `json:"stage"`
-	Batch          upstream.Batch         `json:"batch"`
-	Deliveries     []Delivery             `json:"deliveries"`
-	Error          *Problem               `json:"error,omitempty"`
-	NextCheck      time.Time              `json:"next_check"`
-	CancelSent     bool                   `json:"cancel_sent"`
-	ReadOperation  string                 `json:"read_operation,omitempty"`
-	ReadFailures   int                    `json:"read_failures,omitempty"`
+	Request           upstream.SubmitRequest `json:"request"`
+	Lines             []int                  `json:"lines"`
+	Masks             []string               `json:"masks"`
+	RuntimeProxies    []string               `json:"runtime_proxies,omitempty"`
+	ExclusiveProxyIDs []int64                `json:"exclusive_proxy_ids,omitempty"`
+	Stage             string                 `json:"stage"`
+	Batch             upstream.Batch         `json:"batch"`
+	Deliveries        []Delivery             `json:"deliveries"`
+	Error             *Problem               `json:"error,omitempty"`
+	NextCheck         time.Time              `json:"next_check"`
+	CancelSent        bool                   `json:"cancel_sent"`
+	ReadOperation     string                 `json:"read_operation,omitempty"`
+	ReadFailures      int                    `json:"read_failures,omitempty"`
 }
 type Job struct {
 	ID                 string            `json:"id"`

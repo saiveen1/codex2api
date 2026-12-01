@@ -263,6 +263,16 @@ var _ service.Store = (*OAuthGatewayStore)(nil)
 // InsertOAuthGatewayAccount commits the new account and chosen groups together,
 // before the caller publishes it into the runtime scheduler.
 func (db *DB) InsertOAuthGatewayAccount(ctx context.Context, name string, credentials map[string]interface{}, proxyURL string, groupIDs []int64, pauseAutoDetection bool) (int64, error) {
+	return db.insertOAuthGatewayAccount(ctx, name, credentials, proxyURL, groupIDs, pauseAutoDetection, nil)
+}
+
+// ImportOAuthGatewayAccount rechecks the selected managed route in the account transaction.
+// A positive exclusiveID permits claiming only that proxy; zero requires a shared route or no pin.
+func (db *DB) ImportOAuthGatewayAccount(ctx context.Context, name string, credentials map[string]interface{}, proxyURL string, groupIDs []int64, pauseAutoDetection bool, exclusiveID int64) (int64, error) {
+	return db.insertOAuthGatewayAccount(ctx, name, credentials, proxyURL, groupIDs, pauseAutoDetection, &exclusiveID)
+}
+
+func (db *DB) insertOAuthGatewayAccount(ctx context.Context, name string, credentials map[string]interface{}, proxyURL string, groupIDs []int64, pauseAutoDetection bool, proxyIntent *int64) (int64, error) {
 	credJSON, err := json.Marshal(encryptSensitiveCredentials(credentials))
 	if err != nil {
 		return 0, err
@@ -270,7 +280,7 @@ func (db *DB) InsertOAuthGatewayAccount(ctx context.Context, name string, creden
 	return db.insertAccountRowWithFamilyGroups(ctx,
 		`INSERT INTO accounts (name, credentials, proxy_url) VALUES ($1, $2, $3) RETURNING id`,
 		`INSERT INTO accounts (name, credentials, proxy_url) VALUES ($1, $2, $3)`,
-		credentials, proxyURL, normalizeIDSlice(groupIDs), pauseAutoDetection, name, credJSON, proxyURL,
+		credentials, proxyURL, normalizeIDSlice(groupIDs), pauseAutoDetection, proxyIntent, name, credJSON, proxyURL,
 	)
 }
 

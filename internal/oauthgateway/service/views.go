@@ -183,6 +183,7 @@ func purgeMaterials(j *Job) {
 		j.RuntimeProxy = ""
 		for i := range j.Groups {
 			j.Groups[i].RuntimeProxies = nil
+			j.Groups[i].ExclusiveProxyIDs = nil
 		}
 	}
 }

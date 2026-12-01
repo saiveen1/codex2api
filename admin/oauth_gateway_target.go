@@ -47,54 +47,68 @@ func (t oauthGatewayTarget) AccountResult(ctx context.Context, id int64) service
 	return result
 }
 
-func (h *Handler) validateOAuthGatewayDestination(ctx context.Context, groupIDs []int64, runtimeProxy string, accountProxies ...string) error {
-	if h.db == nil {
-		return database.ErrOAuthGatewayState
+func (t oauthGatewayTarget) ValidateRuntimeDestination(ctx context.Context, groupIDs []int64, usage map[string]int) (map[string]int64, error) {
+	if t.h.db == nil {
+		return nil, database.ErrOAuthGatewayState
 	}
-	if len(groupIDs) > 100 {
-		return oauthGatewayFault(400, "invalid_groups", "目标分组过多。")
-	}
-	groups, err := (oauthGatewayTarget{h}).Groups(ctx)
-	if err != nil {
-		return err
-	}
-	available := make(map[int64]bool, len(groups))
-	for _, group := range groups {
-		available[group.ID] = true
-	}
-	for _, id := range groupIDs {
-		if !available[id] {
-			return oauthGatewayFault(400, "invalid_groups", "请选择存在的 Codex 分组。")
+	if len(groupIDs) > 0 {
+		groups, err := t.Groups(ctx)
+		if err != nil {
+			return nil, err
+		}
+		available := make(map[int64]bool, len(groups))
+		for _, group := range groups {
+			available[group.ID] = true
+		}
+		for _, id := range groupIDs {
+			if !available[id] {
+				return nil, oauthGatewayFault(400, "invalid_groups", "请选择存在的 Codex 分组。")
+			}
 		}
 	}
-	if len(accountProxies) > 100 {
-		return oauthGatewayFault(400, "invalid_accounts", "每次任务最多 100 个账号。")
-	}
-	requested := make(map[string]bool)
-	for _, raw := range append([]string{runtimeProxy}, accountProxies...) {
-		if raw == "" {
-			continue
-		}
+	for raw := range usage {
 		normalized, err := normalizeManagedProxyURL(raw)
 		if len(raw) > 4096 || err != nil || normalized != raw {
-			return oauthGatewayFault(400, "invalid_runtime_proxy", "账号运行代理地址无效；不会回退直连。")
+			return nil, oauthGatewayFault(400, "invalid_runtime_proxy", "账号运行代理地址无效；不会回退直连。")
 		}
-		requested[raw] = true
 	}
-	if len(requested) == 0 {
-		return nil
+	if len(usage) == 0 {
+		return nil, nil
 	}
-	proxies, err := h.db.ListEnabledProxies(ctx)
+	proxies, err := t.h.db.ListEnabledProxyInventory(ctx)
 	if err != nil {
-		return errors.New("runtime proxy registry unavailable")
+		return nil, errors.New("runtime proxy registry unavailable")
 	}
+	var counts map[string]int64
+	claims := make(map[string]int64)
+	matched := 0
 	for _, p := range proxies {
-		delete(requested, p.URL)
+		count, selected := usage[p.URL]
+		if !selected {
+			continue
+		}
+		matched++
+		if !p.Exclusive {
+			continue
+		}
+		if counts == nil {
+			counts, err = t.h.db.CountAccountsByProxyURL(ctx)
+			if err != nil {
+				return nil, errors.New("runtime proxy bindings unavailable")
+			}
+		}
+		if len(p.AllowedAccountIDs) != 0 || counts[p.URL] != 0 {
+			return nil, oauthGatewayFault(400, "runtime_proxy_unavailable", "所选专用代理已授权或绑定给其他账号，请换一条空闲专用代理。")
+		}
+		if count != 1 {
+			return nil, oauthGatewayFault(400, "runtime_proxy_exclusive_requires_one_account", "每条专用代理只能分配给一个账号；请检查批量默认与逐账号设置。")
+		}
+		claims[p.URL] = p.ID
 	}
-	if len(requested) > 0 {
-		return oauthGatewayFault(400, "runtime_proxy_unavailable", "请先在代理管理中添加并启用每个账号的运行代理；新账号不能使用受限专用或测试失败的代理，不会回退直连。")
+	if matched != len(usage) {
+		return nil, oauthGatewayFault(400, "runtime_proxy_unavailable", "请在代理管理中登记并启用运行代理，且代理测试不能失败；不会回退直连。")
 	}
-	return nil
+	return claims, nil
 }
 
 func oauthGatewayImportFailure(code string) (upstream.ImportResult, error) {
@@ -129,6 +143,14 @@ func setOAuthGatewayEnvironment(credentials map[string]any, raw json.RawMessage)
 // a recovery upsert: even a freshly authorized duplicate cannot replace a newer
 // credential or change the existing account's proxy, groups, status or history.
 func (t oauthGatewayTarget) Import(ctx context.Context, raw json.RawMessage, groupIDs []int64, runtimeProxy string, pauseAutoDetection bool) (upstream.ImportResult, error) {
+	return t.importAccount(ctx, raw, groupIDs, runtimeProxy, 0, pauseAutoDetection)
+}
+
+func (t oauthGatewayTarget) ImportExclusive(ctx context.Context, raw json.RawMessage, groupIDs []int64, runtimeProxy string, exclusiveID int64, pauseAutoDetection bool) (upstream.ImportResult, error) {
+	return t.importAccount(ctx, raw, groupIDs, runtimeProxy, exclusiveID, pauseAutoDetection)
+}
+
+func (t oauthGatewayTarget) importAccount(ctx context.Context, raw json.RawMessage, groupIDs []int64, runtimeProxy string, exclusiveID int64, pauseAutoDetection bool) (upstream.ImportResult, error) {
 	var result struct {
 		Platform string `json:"platform"`
 		Type     string `json:"type"`
@@ -155,25 +177,47 @@ func (t oauthGatewayTarget) Import(ctx context.Context, raw json.RawMessage, gro
 	if (seed.workspaceID != "" && workspace != "" && seed.workspaceID != workspace) || (seed.userID != "" && user != "" && seed.userID != user) {
 		return oauthGatewayImportFailure("gateway_identity_mismatch")
 	}
-	if err := t.h.validateOAuthGatewayDestination(ctx, groupIDs, runtimeProxy); err != nil {
+	usage := make(map[string]int)
+	if runtimeProxy != "" {
+		usage[runtimeProxy] = 1
+	}
+	claims, err := t.ValidateRuntimeDestination(ctx, groupIDs, usage)
+	if err != nil || claims[runtimeProxy] != exclusiveID {
 		return oauthGatewayImportFailure("invalid_import_destination")
 	}
 	if workspace == "" || user == "" {
-		if workspace != "" {
-			seed.accountID, seed.workspaceID = workspace, workspace
+		if exclusiveID > 0 {
+			if seed.invalidWorkspace {
+				return oauthGatewayImportFailure("gateway_identity_mismatch")
+			}
+			// An unclaimed exclusive proxy is not available to an accountless probe.
+			// Prefer the identity already normalized from the delivered credentials.
+			if workspace == "" {
+				workspace = seed.workspaceID
+			}
+			if user == "" {
+				user = seed.userID
+			}
+			if !openaiidentity.ValidWebWorkspaceID(workspace) || user == "" {
+				return oauthGatewayImportFailure("gateway_identity_unverified")
+			}
+		} else {
+			if workspace != "" {
+				seed.accountID, seed.workspaceID = workspace, workspace
+			}
+			if user != "" {
+				seed.userID = user
+			}
+			var identityErr error
+			seed, identityErr = t.h.prepareTokenCredentialSeed(ctx, seed, runtimeProxy, 0)
+			if identityErr != nil {
+				return oauthGatewayImportFailure("gateway_identity_mismatch")
+			}
+			if seed.workspaceDiagnostic != "" || !openaiidentity.ValidWebWorkspaceID(seed.workspaceID) || seed.userID == "" {
+				return oauthGatewayImportFailure("gateway_identity_unverified")
+			}
+			workspace, user = seed.workspaceID, seed.userID
 		}
-		if user != "" {
-			seed.userID = user
-		}
-		var identityErr error
-		seed, identityErr = t.h.prepareTokenCredentialSeed(ctx, seed, runtimeProxy, 0)
-		if identityErr != nil {
-			return oauthGatewayImportFailure("gateway_identity_mismatch")
-		}
-		if seed.workspaceDiagnostic != "" || !openaiidentity.ValidWebWorkspaceID(seed.workspaceID) || seed.userID == "" {
-			return oauthGatewayImportFailure("gateway_identity_unverified")
-		}
-		workspace, user = seed.workspaceID, seed.userID
 	}
 	if !openaiidentity.ValidWebWorkspaceID(workspace) || user == "" || seed.email == "" {
 		return oauthGatewayImportFailure("gateway_identity_mismatch")
@@ -182,7 +226,7 @@ func (t oauthGatewayTarget) Import(ctx context.Context, raw json.RawMessage, gro
 	workspaceName := oauthGatewayWorkspaceName(raw, workspace)
 	if workspaceName == "" {
 		workspaceName = upstream.NormalizeWorkspaceName(seed.workspaceName)
-		if workspaceName == "" && !seed.identityPrepared && t.h.store != nil {
+		if workspaceName == "" && !seed.identityPrepared && t.h.store != nil && exclusiveID == 0 {
 			if egress, usable := t.h.store.ResolveUsableProxyForAccount(&auth.Account{ProxyURL: runtimeProxy}); usable {
 				identity := auth.CodexWorkspaceIdentity{WorkspaceID: workspace, UserID: user, Email: seed.email}
 				workspaceName = upstream.NormalizeWorkspaceName(auth.LookupCodexWorkspaceName(ctx, identity, seed.accessToken, egress))
@@ -216,7 +260,10 @@ func (t oauthGatewayTarget) Import(ctx context.Context, raw json.RawMessage, gro
 	if workspaceName != "" {
 		credentials["workspace_name"] = workspaceName
 	}
-	id, err := t.h.db.InsertOAuthGatewayAccount(ctx, name, credentials, runtimeProxy, groupIDs, pauseAutoDetection)
+	id, err := t.h.db.ImportOAuthGatewayAccount(ctx, name, credentials, runtimeProxy, groupIDs, pauseAutoDetection, exclusiveID)
+	if errors.Is(err, database.ErrOAuthGatewayProxyUnavailable) || errors.Is(err, database.ErrProxyAccessConflict) {
+		return oauthGatewayImportFailure("invalid_import_destination")
+	}
 	if err != nil {
 		// A lost COMMIT response may already have inserted an account. Never
 		// classify arbitrary SQL errors as proof that another write is safe.

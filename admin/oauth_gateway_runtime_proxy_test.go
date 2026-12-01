@@ -19,7 +19,7 @@ func TestOAuthGatewayPerAccountRuntimeProxyValidation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = h.validateOAuthGatewayDestination(t.Context(), nil, good, other); err != nil {
+	if _, err = (oauthGatewayTarget{h}).ValidateRuntimeDestination(t.Context(), nil, map[string]int{good: 1, other: 1}); err != nil {
 		t.Fatal(err)
 	}
 	owner, err := h.db.InsertAccount(t.Context(), "proxy-owner", "synthetic-owner-refresh", "")
@@ -71,5 +71,36 @@ func TestOAuthGatewayPerAccountRuntimeProxyValidation(t *testing.T) {
 	w := oauthGatewayRequest(r, "POST", "jobs", string(raw))
 	if w.Code != 400 || !strings.Contains(w.Body.String(), "invalid_recovery_destination") {
 		t.Fatalf("repair allowed runtime pin: %d %s", w.Code, w.Body.String())
+	}
+}
+
+func TestOAuthGatewayRejectsDuplicateExclusiveRuntimeProxy(t *testing.T) {
+	h, r, _ := newOAuthGatewayAdminFixture(t)
+	const proxy = "http://exclusive-runtime.example.invalid:8080"
+	id, err := h.db.InsertProxy(t.Context(), proxy, "exclusive")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.db.UpdateProxyAccess(t.Context(), id, true, nil); err != nil {
+		t.Fatal(err)
+	}
+	first := service.InputAccount{Identifier: "one@example.invalid", Password: "synthetic", TOTPSecret: "JBSWY3DPEHPK3PXP"}
+	second := service.InputAccount{Identifier: "two@example.invalid", Password: "synthetic", TOTPSecret: "JBSWY3DPEHPK3PXP", RuntimeProxy: proxy}
+	for _, in := range []service.Input{
+		{RuntimeProxy: proxy, SourceText: "one@example.invalid----synthetic----JBSWY3DPEHPK3PXP\n\ntwo@example.invalid----synthetic----JBSWY3DPEHPK3PXP"},
+		{RuntimeProxy: proxy, Accounts: []service.InputAccount{first, second}},
+		{Accounts: []service.InputAccount{{Identifier: first.Identifier, Password: first.Password, TOTPSecret: first.TOTPSecret, RuntimeProxy: proxy}, second}},
+	} {
+		in.RequestID = "exclusive-duplicate"
+		raw, err := json.Marshal(in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, endpoint := range []string{"preview", "jobs"} {
+			w := oauthGatewayRequest(r, "POST", endpoint, string(raw))
+			if w.Code != 400 || !strings.Contains(w.Body.String(), "runtime_proxy_exclusive_requires_one_account") {
+				t.Fatalf("%s accepted duplicate exclusive assignments: %d %s", endpoint, w.Code, w.Body.String())
+			}
+		}
 	}
 }

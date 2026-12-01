@@ -6105,6 +6105,22 @@
     "claudeMaxToolSchemaBytes": "Tool schema limit",
     "claudeMaxToolSchemaBytesDesc": "0 means no gateway schema cap; request and upstream limits still apply."
   },
+  "oauthRuntimeProxy": {
+    "exclusive": "Exclusive proxies",
+    "shared": "Shared proxies",
+    "enterMaterial": "Enter account material before choosing an exclusive proxy.",
+    "batchMultiple": "An exclusive proxy can only be assigned to one account. Choose it for a single account below.",
+    "batchUnused": "No account would use this exclusive proxy. Clear the batch default or choose it for a single account below.",
+    "usedByAnotherRow": "Another account in this batch already uses this exclusive proxy.",
+    "disabled": "This exclusive proxy is disabled.",
+    "failed": "This exclusive proxy failed its connectivity test.",
+    "authorized": "Another account is already authorized to use this exclusive proxy.",
+    "bound": "This exclusive proxy is already bound to another account.",
+    "unknownAccess": "Could not verify this exclusive proxy’s access or bindings. Refresh the proxy list.",
+    "usedByCount_one": "This exclusive proxy will be used by {{count}} account.",
+    "usedByCount_other": "This exclusive proxy will be used by {{count}} accounts.",
+    "incompleteUri": "Invalid or incomplete proxy URI"
+  },
   "proxies": {
     "filterAll": "All Proxies",
     "filterEnabled": "Enabled",

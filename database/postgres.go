@@ -9265,10 +9265,10 @@ func (db *DB) InsertAccountWithUpstream(ctx context.Context, name, platform, acc
 // insertAccountRowWithFamily keeps legacy insert SQL untouched while ensuring
 // every newly-created account immediately receives its stable family key.
 func (db *DB) insertAccountRowWithFamily(ctx context.Context, postgresQuery, sqliteQuery string, credentials map[string]interface{}, proxyURL string, args ...interface{}) (int64, error) {
-	return db.insertAccountRowWithFamilyGroups(ctx, postgresQuery, sqliteQuery, credentials, proxyURL, nil, false, args...)
+	return db.insertAccountRowWithFamilyGroups(ctx, postgresQuery, sqliteQuery, credentials, proxyURL, nil, false, nil, args...)
 }
 
-func (db *DB) insertAccountRowWithFamilyGroups(ctx context.Context, postgresQuery, sqliteQuery string, credentials map[string]interface{}, proxyURL string, groupIDs []int64, pauseAutoDetection bool, args ...interface{}) (int64, error) {
+func (db *DB) insertAccountRowWithFamilyGroups(ctx context.Context, postgresQuery, sqliteQuery string, credentials map[string]interface{}, proxyURL string, groupIDs []int64, pauseAutoDetection bool, oauthProxyIntent *int64, args ...interface{}) (int64, error) {
 	candidate := credentialFamilyCandidate(credentials)
 	returnID := int64(0)
 	err := db.withImportedProxyBinding(proxyURL, func(promoted *ProxyRow) error {
@@ -9289,7 +9289,11 @@ func (db *DB) insertAccountRowWithFamilyGroups(ctx context.Context, postgresQuer
 			} else if err = tx.QueryRowContext(ctx, strings.TrimSpace(postgresQuery), args...).Scan(&returnID); err != nil {
 				return err
 			}
-			if err := applyProxyBindingTx(ctx, tx, db.isSQLite(), []int64{returnID}, proxyURL, true, true, promoted); err != nil {
+			if oauthProxyIntent != nil {
+				if err := bindOAuthGatewayProxyTx(ctx, tx, db.isSQLite(), returnID, proxyURL, *oauthProxyIntent, promoted); err != nil {
+					return err
+				}
+			} else if err := applyProxyBindingTx(ctx, tx, db.isSQLite(), []int64{returnID}, proxyURL, true, true, promoted); err != nil {
 				return err
 			}
 			if strings.TrimSpace(candidate) == "" {

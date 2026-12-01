@@ -100,6 +100,33 @@ export function proxyIsSelectable(proxy: ProxyBindingProxy, accountId?: number, 
     (manualBinding && proxy.allowed_account_ids?.length === 0 && proxy.bound_count === 0);
 }
 
+/** OAuth imports create new accounts, so an exclusive proxy must have no prior grants or bindings. */
+export function oauthExclusiveProxyUnavailableReason(proxy: ProxyBindingProxy) {
+  if (!proxy.enabled) return "disabled";
+  if (!proxyIsUsable(proxy)) return "failed";
+  if (proxy.allowed_account_ids?.length) return "authorized";
+  if ((proxy.bound_count ?? 0) > 0) return "bound";
+  if (proxy.allowed_account_ids?.length !== 0 || proxy.bound_count !== 0) return "unknownAccess";
+  return undefined;
+}
+
+/** Count the proxy actually used by each import row after applying the batch default. */
+export function getOAuthRuntimeProxyUsage(defaultURL: string, rowOverrides: (string | undefined)[]) {
+  const overrides = rowOverrides.map(trimValue);
+  const batchURL = trimValue(defaultURL);
+  const overrideCounts = new Map<string, number>();
+  const effectiveCounts = new Map<string, number>();
+  let inheriting = 0;
+  const effectiveURLs = overrides.map((url) => {
+    if (url) overrideCounts.set(url, (overrideCounts.get(url) ?? 0) + 1);
+    else inheriting++;
+    const effectiveURL = url || batchURL;
+    if (effectiveURL) effectiveCounts.set(effectiveURL, (effectiveCounts.get(effectiveURL) ?? 0) + 1);
+    return effectiveURL;
+  });
+  return { overrides, batchURL, effectiveURLs, effectiveCounts, countForDefault: (url: string) => inheriting + (overrideCounts.get(url) ?? 0) };
+}
+
 export function formatProxyIdentity(proxy: ProxyBindingProxy): string {
   return `#${proxy.id} · ${formatProxyShortName(proxy, proxy.url)}`;
 }

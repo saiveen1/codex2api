@@ -16,6 +16,7 @@ interface ProxyPoolSelectProps {
   className?: string;
   accountId?: number;
   manualBinding?: boolean;
+  groupedAccess?: { exclusiveDisabledReason: (proxy: ProxyRow) => string | undefined };
 }
 
 const DROPDOWN_GAP = 6;
@@ -53,6 +54,7 @@ export function ProxyPoolSelect({
   className,
   accountId,
   manualBinding = false,
+  groupedAccess,
 }: ProxyPoolSelectProps) {
   const { t } = useTranslation();
   const [open, setOpen] = useState(false);
@@ -155,11 +157,12 @@ export function ProxyPoolSelect({
   }, [open, computePosition]);
 
   // 空闲(bound_count=0)优先,其余按绑定数升序,负载最轻的排前面。
+  const grouped = Boolean(groupedAccess);
   const sorted = useMemo(
-    () => proxies.filter((proxy) => proxyIsSelectable(proxy, accountId, manualBinding)).sort((a, b) => (a.bound_count ?? 0) - (b.bound_count ?? 0)),
-    [proxies, accountId, manualBinding],
+    () => proxies.filter((proxy) => (grouped && proxy.exclusive) || proxyIsSelectable(proxy, accountId, manualBinding)).sort((a, b) => (a.bound_count ?? 0) - (b.bound_count ?? 0)),
+    [proxies, accountId, manualBinding, grouped],
   );
-  const mixed = sorted.some((proxy) => proxy.exclusive) && sorted.some((proxy) => !proxy.exclusive);
+  const mixed = !grouped && sorted.some((proxy) => proxy.exclusive) && sorted.some((proxy) => !proxy.exclusive);
   const filtered = sorted.filter((proxy) => !mixed || accessFilter === "all" || Boolean(proxy.exclusive) === (accessFilter === "exclusive"));
   const selected = useMemo(
     () => (value ? proxies.find((p) => p.url === value.trim()) : undefined),
@@ -185,7 +188,52 @@ export function ProxyPoolSelect({
   );
 
   const selectedLoc = selected?.test_location?.trim();
-  const selectedUnavailable = selected && !proxyIsSelectable(selected, accountId, manualBinding);
+  const exclusiveDisabledReason = (proxy: ProxyRow) => proxy.exclusive ? groupedAccess?.exclusiveDisabledReason(proxy) : undefined;
+  const selectedDisabledReason = selected && exclusiveDisabledReason(selected);
+  const selectedUnavailable = selected && (grouped && selected.exclusive ? Boolean(selectedDisabledReason) : !proxyIsSelectable(selected, accountId, manualBinding));
+
+  const renderOption = (proxy: ProxyRow) => {
+    const count = proxy.bound_count ?? 0;
+    const loc = proxy.test_location?.trim();
+    const name = formatProxyIdentity(proxy);
+    const active = selected?.url === proxy.url;
+    const reason = exclusiveDisabledReason(proxy);
+    return (
+      <button
+        key={proxy.url}
+        type="button"
+        role="option"
+        aria-selected={active}
+        disabled={Boolean(reason)}
+        title={[name, formatProxyDisplayURL(proxy.url), t("proxies.boundCount", { count }), reason].filter(Boolean).join("\n")}
+        onClick={() => {
+          onSelect(proxy.url);
+          setOpen(false);
+        }}
+        className={cn(
+          "flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left transition-colors hover:bg-muted",
+          active && "bg-primary/8",
+          reason && "cursor-not-allowed opacity-60 hover:bg-transparent",
+        )}
+      >
+        <span className="flex w-4 shrink-0 justify-center">
+          {active ? <Check className="size-3.5 text-primary" /> : null}
+        </span>
+        <span className="min-w-0 flex-1">
+          <span className="flex items-center gap-1.5">
+            <span className="break-words text-[13px] font-medium text-foreground">{name}</span>
+            {!grouped && <span className="shrink-0 text-[10px] text-muted-foreground">{t(proxy.exclusive ? "proxySubscriptions.exclusive" : "proxySubscriptions.shared")}</span>}
+            {count === 0 ? <IdleBadge /> : <BoundBadge count={count} />}
+          </span>
+          <span className="flex items-center gap-2 text-[11px] text-muted-foreground">
+            {loc ? <LocationTag loc={loc} /> : null}
+            <span className="truncate font-mono opacity-80">{formatProxyDisplayURL(proxy.url)}</span>
+          </span>
+          {reason && <span className="block text-xs text-muted-foreground">{reason}</span>}
+        </span>
+      </button>
+    );
+  };
 
   const dropdown =
     open && position
@@ -214,45 +262,16 @@ export function ProxyPoolSelect({
               {(["all", "shared", "exclusive"] as const).map((filter) => <button key={filter} type="button" aria-pressed={accessFilter === filter} onClick={() => setAccessFilter(filter)} className={cn("rounded px-2 py-1 text-xs", accessFilter === filter && "bg-muted font-semibold")}>{t(filter === "all" ? "proxies.filterAll" : `proxySubscriptions.${filter}`)}</button>)}
             </div>}
             <div role="listbox" aria-label={t("proxies.selectFromPool")}>
-            {sorted.length === 0 && <div role="status" className="px-3 py-2 text-sm text-muted-foreground">{t("proxies.noSelectable")}</div>}
-            {filtered.map((proxy) => {
-              const count = proxy.bound_count ?? 0;
-              const loc = proxy.test_location?.trim();
-              const name = formatProxyIdentity(proxy);
-              const active = selected?.url === proxy.url;
-              return (
-                <button
-                  key={proxy.url}
-                  type="button"
-                  role="option"
-                  aria-selected={active}
-                  title={`${name}\n${formatProxyDisplayURL(proxy.url)}\n${t("proxies.boundCount", { count })}`}
-                  onClick={() => {
-                    onSelect(proxy.url);
-                    setOpen(false);
-                  }}
-                  className={cn(
-                    "flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left transition-colors hover:bg-muted",
-                    active && "bg-primary/8",
-                  )}
-                >
-                  <span className="flex w-4 shrink-0 justify-center">
-                    {active ? <Check className="size-3.5 text-primary" /> : null}
-                  </span>
-                  <span className="min-w-0 flex-1">
-                    <span className="flex items-center gap-1.5">
-                      <span className="break-words text-[13px] font-medium text-foreground">{name}</span>
-                      <span className="shrink-0 text-[10px] text-muted-foreground">{t(proxy.exclusive ? "proxySubscriptions.exclusive" : "proxySubscriptions.shared")}</span>
-                      {count === 0 ? <IdleBadge /> : <BoundBadge count={count} />}
-                    </span>
-                    <span className="flex items-center gap-2 text-[11px] text-muted-foreground">
-                      {loc ? <LocationTag loc={loc} /> : null}
-                      <span className="truncate font-mono opacity-80">{formatProxyDisplayURL(proxy.url)}</span>
-                    </span>
-                  </span>
-                </button>
-              );
-            })}
+              {sorted.length === 0 && <div role="status" className="px-3 py-2 text-sm text-muted-foreground">{t("proxies.noSelectable")}</div>}
+              {grouped ? (["exclusive", "shared"] as const).map((access) => {
+                const options = sorted.filter((proxy) => Boolean(proxy.exclusive) === (access === "exclusive"));
+                if (options.length === 0) return null;
+                const heading = t(`oauthRuntimeProxy.${access}`);
+                return <div key={access} role="group" aria-label={heading} className="border-b border-border last:border-b-0">
+                  <p aria-hidden="true" className="px-2 pt-1.5 text-xs font-semibold text-muted-foreground">{heading}</p>
+                  {options.map(renderOption)}
+                </div>;
+              }) : filtered.map(renderOption)}
             </div>
           </div>,
           document.body,
@@ -265,7 +284,7 @@ export function ProxyPoolSelect({
         type="button"
         disabled={disabled}
         onClick={() => { if (!open) window.dispatchEvent(new Event(PROXY_POOL_CHANGED)); setOpen((v) => !v); }}
-        title={selected ? `${formatProxyIdentity(selected)}\n${formatProxyDisplayURL(selected.url)}` : t("proxies.selectFromPool")}
+        title={selected ? [formatProxyIdentity(selected), formatProxyDisplayURL(selected.url), selectedDisabledReason].filter(Boolean).join("\n") : t("proxies.selectFromPool")}
         aria-expanded={open}
         aria-haspopup="listbox"
         className={cn(

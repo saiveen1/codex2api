@@ -1,6 +1,7 @@
 package service
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -163,6 +164,48 @@ func normalize(in Input) ([]Group, Preview, error) {
 	p.Groups = len(groups)
 	p.Valid = len(p.Errors) == 0
 	return groups, p, nil
+}
+
+// Use the same material parser and effective proxy mapping for preflight and the worker.
+func (a *App) planRuntimeProxies(ctx context.Context, in Input, groups []Group) error {
+	target, ok := a.target.(RuntimeDestinationTarget)
+	if !ok || in.RecoveryAccountID > 0 {
+		return nil
+	}
+	usage := make(map[string]int)
+	if in.RuntimeProxy != "" {
+		usage[in.RuntimeProxy] = 0 // Validate the configured default even if every row overrides it.
+	}
+	for _, g := range groups {
+		for i := range g.Lines {
+			if url := g.runtimeProxyAt(i, in.RuntimeProxy); url != "" {
+				usage[url]++
+			}
+		}
+	}
+	claims, err := target.ValidateRuntimeDestination(ctx, in.GroupIDs, usage)
+	if err != nil || len(claims) == 0 {
+		return err
+	}
+	for gi := range groups {
+		g := &groups[gi]
+		for i := range g.Lines {
+			if id := claims[g.runtimeProxyAt(i, in.RuntimeProxy)]; id > 0 {
+				if g.ExclusiveProxyIDs == nil {
+					g.ExclusiveProxyIDs = make([]int64, len(g.Lines))
+				}
+				g.ExclusiveProxyIDs[i] = id
+			}
+		}
+	}
+	return nil
+}
+
+func (g Group) runtimeProxyAt(i int, fallback string) string {
+	if len(g.RuntimeProxies) > 0 {
+		return g.RuntimeProxies[i]
+	}
+	return fallback
 }
 
 func proxyProvided(raw json.RawMessage) bool {
