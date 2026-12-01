@@ -2,11 +2,13 @@ import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/comp
 import { useTranslation } from 'react-i18next'
 import { cn } from '@/lib/utils'
 import { getAccountFailure } from '@/lib/accountDiagnosis'
+import type { AccountOAuthRecoveryStatus } from '@/types'
 
 interface StatusBadgeProps {
   status?: string | null
   detail?: string | null
   errorMessage?: string | null
+  oauthRecovery?: AccountOAuthRecoveryStatus
 }
 
 const TONE_CLASS = {
@@ -37,12 +39,12 @@ const statusConfig: Record<string, { tone: keyof typeof TONE_CLASS; dotColor: st
   unsampled: { tone: 'neutral', dotColor: 'bg-slate-400' },
 }
 
-export default function StatusBadge({ status, detail, errorMessage }: StatusBadgeProps) {
+export default function StatusBadge({ status, detail, errorMessage, oauthRecovery }: StatusBadgeProps) {
   const { t } = useTranslation()
   const key = status ?? 'unknown'
   const config = statusConfig[key] ?? { tone: 'neutral' as const, dotColor: 'bg-muted-foreground/60' }
   const showErrorTooltip = key === 'unauthorized' || key === 'error'
-  const failure = showErrorTooltip ? getAccountFailure({ status: key, error_message: errorMessage ?? undefined }) : null
+  const failure = showErrorTooltip ? getAccountFailure({ status: key, error_message: errorMessage ?? undefined, oauth_recovery: oauthRecovery }) : null
   const label = failure?.badgeKey
     ? t(`accounts.diagnosis.badge.${failure.badgeKey}`)
     : t(`status.${key}`, { defaultValue: t('status.unknown', { defaultValue: key }) })

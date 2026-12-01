@@ -307,6 +307,9 @@ func (h *Handler) applyIntelligenceUpstreamFailure(account *auth.Account, resp *
 	if !account.IsRelayStyle() {
 		proxy.SyncCodexUsageState(h.store, account, resp)
 	}
+	if h.store.ObserveAccountDeactivation(account, resp.StatusCode, raw) {
+		return
+	}
 	switch resp.StatusCode {
 	case http.StatusUnauthorized:
 		h.store.MarkUpstreamUnauthorized(account, raw, detail)

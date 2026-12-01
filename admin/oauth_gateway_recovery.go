@@ -38,6 +38,13 @@ func (t oauthGatewayTarget) RecoverySnapshot(ctx context.Context, id int64) (ser
 	return database.OAuthRecoverySnapshot(row)
 }
 
+func (t oauthGatewayTarget) AccountDeactivated(snap service.RecoverySnapshot) {
+	if t.h.store != nil {
+		t.h.store.MarkRecoveryAccountDeactivated(snap.AccountID, snap.Generation, snap.Family)
+		t.h.invalidateAccountSnapshotCaches()
+	}
+}
+
 func (t oauthGatewayTarget) RefreshBeforeRecovery(ctx context.Context, snap service.RecoverySnapshot) (bool, error) {
 	if t.h.store == nil {
 		return false, service.LocalImportError("recovery_refresh_requires_review")

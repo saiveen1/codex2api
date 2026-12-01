@@ -2,10 +2,13 @@ package database
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"slices"
 	"testing"
+	"time"
 )
 
 func newProxyTestDB(t *testing.T) *DB {
@@ -127,6 +130,65 @@ func TestProxyTestStatusLifecycleAndPoolFiltering(t *testing.T) {
 	}
 	if gotIDs[errorID] || gotIDs[disabledID] {
 		t.Fatalf("enabled pool IDs = %v, must exclude error and disabled proxies", gotIDs)
+	}
+}
+
+func TestProxyTestResultPersistenceDialects(t *testing.T) {
+	for _, dialect := range []string{"sqlite", "postgres"} {
+		t.Run(dialect, func(t *testing.T) {
+			dsn := filepath.Join(t.TempDir(), "proxy.db")
+			if dialect == "postgres" {
+				dsn = os.Getenv("CODEX2API_TEST_POSTGRES_DSN")
+				if dsn == "" {
+					t.Skip("requires an isolated CODEX2API_TEST_POSTGRES_DSN database")
+				}
+			}
+			db, err := New(dialect, dsn)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = db.Close() })
+			ctx := context.Background()
+			url := fmt.Sprintf("http://proxy-test-%d.example:8080", time.Now().UnixNano())
+			id, err := db.InsertProxy(ctx, url, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _, _ = db.conn.ExecContext(ctx, "DELETE FROM proxies WHERE id = $1", id) })
+			update := func(status, ip, timezone string) error {
+				return db.UpdateProxyTestResultWithTimezone(ctx, id, url, status, ip, "US", 123, timezone)
+			}
+			check := func(status, ip, timezone string, latency int) {
+				t.Helper()
+				row, err := db.GetProxy(ctx, id)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if row.TestStatus != status || row.TestIP != ip || row.TestTimezone != timezone || row.TestLatencyMs != latency {
+					t.Fatalf("unexpected test result: %#v", row)
+				}
+			}
+			if err := update(ProxyTestStatusSuccess, "192.0.2.1", "America/New_York"); err != nil {
+				t.Fatal(err)
+			}
+			check(ProxyTestStatusSuccess, "192.0.2.1", "America/New_York", 123)
+			if err := update(ProxyTestStatusSuccess, "192.0.2.1", ""); err != nil {
+				t.Fatal(err)
+			}
+			check(ProxyTestStatusSuccess, "192.0.2.1", "America/New_York", 123)
+			if err := update(ProxyTestStatusSuccess, "192.0.2.2", ""); err != nil {
+				t.Fatal(err)
+			}
+			check(ProxyTestStatusSuccess, "192.0.2.2", "", 123)
+			if err := update(ProxyTestStatusError, "192.0.2.2", "ignored"); err != nil {
+				t.Fatal(err)
+			}
+			check(ProxyTestStatusError, "", "", 0)
+			if err := db.UpdateProxyTestResult(ctx, id, url+"-changed", ProxyTestStatusSuccess, "192.0.2.3", "US", 1); !errors.Is(err, ErrProxyTestTargetChanged) {
+				t.Fatalf("changed target: got %v", err)
+			}
+			check(ProxyTestStatusError, "", "", 0)
+		})
 	}
 }
 

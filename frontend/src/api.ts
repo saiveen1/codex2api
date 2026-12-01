@@ -1599,6 +1599,10 @@ export const api = {
     request<MessageResponse>('/usage/logs', { method: 'DELETE' }),
   getSetupHints: () => request<SetupHintsResponse>('/setup-hints'),
   getSettings: () => request<SystemSettings>('/settings'),
+  getProxySettings: (signal?: AbortSignal) =>
+    request<ProxySettings>('/settings/proxies', { signal }),
+  updateProxySettings: (data: ProxySettings) =>
+    request<ProxySettings>('/settings/proxies', { method: 'PUT', body: JSON.stringify(data) }),
   getClaudeConfig: () =>
     request<ClaudeGlobalConfig>('/settings/claude-config'),
   updateClaudeConfig: (data: ClaudeGlobalConfig) =>
@@ -2023,6 +2027,10 @@ export const api = {
     request<OAuthExchangeResponse>('/oauth/exchange-code', { method: 'POST', body: JSON.stringify(data) }),
   updateOAuthAccount: (id: number, data: UpdateOAuthAccountRequest) =>
     request<OAuthExchangeResponse>(`/accounts/${id}/oauth/exchange-code`, { method: 'POST', body: JSON.stringify(data) }),
+}
+
+interface ProxySettings {
+  auto_unbind_deactivated_proxy_enabled: boolean
 }
 
 export interface ProxyRow {

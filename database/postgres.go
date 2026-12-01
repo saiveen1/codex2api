@@ -4175,8 +4175,8 @@ func (db *DB) UpdateProxyTestResultWithTimezone(ctx context.Context, id int64, e
 		latencyMs = 0
 	}
 	res, err := db.conn.ExecContext(ctx,
-		`UPDATE proxies SET test_status = $1, test_ip = $2, test_location = $3, test_latency_ms = $4,
-		 test_timezone = CASE WHEN $1 = 'success' AND $7 = '' AND test_ip = $2 THEN test_timezone ELSE $7 END
+		`UPDATE proxies SET test_status = CAST($1 AS TEXT), test_ip = CAST($2 AS TEXT), test_location = $3, test_latency_ms = $4,
+		 test_timezone = CASE WHEN CAST($1 AS TEXT) = 'success' AND $7 = '' AND test_ip = CAST($2 AS TEXT) THEN test_timezone ELSE $7 END
 		 WHERE id = $5 AND url = $6`, status, ip, location, latencyMs, id, expectedURL, timezone)
 	if err != nil {
 		return err

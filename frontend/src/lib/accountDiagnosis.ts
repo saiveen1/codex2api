@@ -44,7 +44,7 @@ function parseUpstreamFailure(message: string) {
 }
 
 export function getAccountFailure(
-  account: Pick<AccountRow, 'status' | 'error_message' | 'cooldown_reason' | 'quota_pause_window'>,
+  account: Pick<AccountRow, 'status' | 'error_message' | 'cooldown_reason' | 'quota_pause_window' | 'oauth_recovery'>,
 ): { code?: string; badgeKey?: string; detail?: string } | null {
   const status = account.status
   if (status === 'active' || status === 'ready' || status === 'refreshing' || status === 'unsampled') return null
@@ -53,8 +53,14 @@ export function getAccountFailure(
     return { code: account.cooldown_reason || status }
   }
   const message = account.error_message?.trim()
+  const parsed = message ? parseUpstreamFailure(message) : null
+  const recovery = account.oauth_recovery
+  if ((status === 'unauthorized' || status === 'error') &&
+    (parsed?.code === 'account_deactivated' || recovery?.cause === 'account_deactivated' || recovery?.code === 'account_deactivated')) {
+    return parsed?.code === 'account_deactivated' ? parsed : { code: 'account_deactivated', badgeKey: 'account_deactivated' }
+  }
   if (message && !/^(?:上游返回 401:\s*)?Unauthorized$/i.test(message)) {
-    return parseUpstreamFailure(message) ?? { detail: message }
+    return parsed ?? { detail: message }
   }
   if (status === 'unauthorized') return { code: 'authorization_unknown' }
   if (status === 'error') return { code: 'error_unknown' }

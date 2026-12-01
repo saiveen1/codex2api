@@ -1536,6 +1536,7 @@ const AccountTableRow = memo(function AccountTableRow({
                                                 undefined
                                           }
                                           errorMessage={account.error_message}
+                                          oauthRecovery={account.oauth_recovery}
                                         />
                                         <AccountIntelligenceActions bar={intelligenceBar} accountID={account.id} accountName={account.email || account.name} />
                                       </div>
@@ -14257,6 +14258,7 @@ function AccountMobileCard({
                 status={getAccountStatusBadgeStatus(account)}
                 detail={getAccountRateLimitWindow(account) ?? undefined}
                 errorMessage={account.error_message}
+                oauthRecovery={account.oauth_recovery}
               />
               <AccountIntelligenceActions bar={intelligenceBar} accountID={account.id} accountName={account.email || account.name} />
               <AccountConcurrencyBadge account={account} />

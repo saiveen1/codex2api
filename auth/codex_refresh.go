@@ -113,7 +113,7 @@ func (s *Store) refreshCodexAccount(ctx context.Context, acc *Account, force boo
 		err = fmt.Errorf("refresh_token 为空")
 	}
 	warning := ""
-	if err != nil && st != "" && !isOAuthRefreshUncertain(err) {
+	if err != nil && st != "" && !isOAuthRefreshUncertain(err) && OAuthRefreshDeactivationCode(err) != "account_deactivated" {
 		rtErr := err
 		td, info, err = RefreshWithSessionTokenRetry(ctx, st, proxyURL, resinID)
 		if err == nil {
@@ -139,7 +139,9 @@ func (s *Store) refreshCodexAccount(ctx context.Context, acc *Account, force boo
 			}
 			cancel()
 		}
-		if uncertain {
+		if OAuthRefreshDeactivationCode(err) == "account_deactivated" {
+			s.markAccountDeactivated(acc, generation, acc.GetCredentialFamilyID())
+		} else if uncertain {
 			s.MarkError(acc, message)
 		} else if IsPermanentRefreshFailure(err) {
 			// Another credential replacement may have won while OAuth was in flight.

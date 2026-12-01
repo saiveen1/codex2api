@@ -27,6 +27,7 @@ import (
 var errWhamUnauthorized = errors.New("wham usage probe unauthorized")
 
 var errWhamRecoveryUnproven = errors.New("WHAM 未确认鉴权恢复")
+var errProbeAccountDeactivated = errors.New("account_deactivated")
 
 type usageProbeRequestFunc func(context.Context, *auth.Account, []byte, string, string, string, *proxy.DeviceProfileConfig, http.Header, ...bool) (*http.Response, error)
 
@@ -115,7 +116,7 @@ func (h *Handler) ProbeUsageSnapshot(ctx context.Context, account *auth.Account)
 			return nil
 		}
 		log.Printf("[账号 %d] wham 用量元数据刷新成功，继续用 /responses 裁决限流恢复", account.DBID)
-	} else if errors.Is(err, errWhamRecoveryUnproven) {
+	} else if errors.Is(err, errWhamRecoveryUnproven) || errors.Is(err, errProbeAccountDeactivated) {
 		return err
 	} else if errors.Is(err, errWhamUnauthorized) {
 		// wham 401 不直接封号（codex_at 账号可能 wham 恒 401 但流量可用，issue #328）：
@@ -411,6 +412,9 @@ func (h *Handler) probeUsageViaWham(ctx context.Context, account *auth.Account, 
 		// QueryWhamUsage 在非 200 时不会读 body；这里读取一小段用于账号错误详情。
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 		_ = resp.Body.Close()
+		if h.store.ObserveAccountDeactivation(account, resp.StatusCode, body) {
+			return errProbeAccountDeactivated
+		}
 		switch resp.StatusCode {
 		case http.StatusUnauthorized:
 			if isDefinitiveRevokedTokenError(body) {
@@ -573,6 +577,9 @@ func (h *Handler) probeUsageViaResponses(ctx context.Context, account *auth.Acco
 		return readErr
 	}
 
+	if h.store.ObserveAccountDeactivation(account, resp.StatusCode, body) {
+		return errProbeAccountDeactivated
+	}
 	switch resp.StatusCode {
 	case http.StatusOK:
 		outcome, terminalPayload, inspectErr := inspectResponsesProbeBody(body)

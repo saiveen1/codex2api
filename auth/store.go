@@ -4130,6 +4130,7 @@ type Store struct {
 	usageProbeConcurrency              atomic.Int64 // 用量探针并行度
 	usageProbeResponsesFallbackEnabled atomic.Bool
 	importUsageProbeDisabled           atomic.Bool
+	autoUnbindDeactivatedProxyDisabled atomic.Bool
 	recoveryProbeInterval              atomic.Int64 // 恢复探测最小间隔（ns）
 	backgroundRefreshWakeCh            chan struct{}
 	// 到点即探：限流冷却 / 5h·7d 窗口重置的倒计时归零那一刻，精确唤醒一次 wham 探针，
@@ -4975,6 +4976,7 @@ func NewStore(db *database.DB, tc cache.TokenCache, settings *database.SystemSet
 		s.proxyPoolLoader = db.ListEnabledProxyInventory
 		s.proxyInventoryLoader = db.ListProxies
 		db.SetImportProxyCommitter(s.commitProxyPolicy)
+		s.loadAutoUnbindDeactivatedProxySetting(backgroundCtx)
 	}
 	s.testModel.Store(settings.TestModel)
 	s.testContent.Store(NormalizeTestContent(settings.TestContent))

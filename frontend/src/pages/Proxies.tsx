@@ -449,6 +449,9 @@ export default function Proxies() {
   const [proxies, setProxies] = useState<ProxyRow[]>([]);
   const [loading, setLoading] = useState(true);
   const [poolEnabled, setPoolEnabled] = useState(false);
+  const [autoUnbind, setAutoUnbind] = useState<boolean | null>(null);
+  const [autoUnbindLoadFailed, setAutoUnbindLoadFailed] = useState(false);
+  const [autoUnbindSaving, setAutoUnbindSaving] = useState(false);
   // Resin 启用时代理池对 Codex 渠道整层失效,页面顶部必须明说(issue #679)。
   const [codexEgress, setCodexEgress] = useState<CodexEgressSummary | null>(null);
   const [showAdd, setShowAdd] = useState(false);
@@ -590,6 +593,16 @@ export default function Proxies() {
   useEffect(() => {
     reload();
   }, [reload]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    void api.getProxySettings(controller.signal).then((settings) => {
+      if (!controller.signal.aborted) setAutoUnbind(settings.auto_unbind_deactivated_proxy_enabled);
+    }).catch(() => {
+      if (!controller.signal.aborted) setAutoUnbindLoadFailed(true);
+    });
+    return () => controller.abort();
+  }, []);
 
   const counts = useMemo(() => {
     let enabled = 0;
@@ -753,6 +766,18 @@ export default function Proxies() {
       await api.updateSettings({ proxy_pool_enabled: next });
     } catch {
       setPoolEnabled(!next);
+    }
+  };
+
+  const handleToggleAutoUnbind = async (enabled: boolean) => {
+    setAutoUnbindSaving(true);
+    try {
+      const settings = await api.updateProxySettings({ auto_unbind_deactivated_proxy_enabled: enabled });
+      setAutoUnbind(settings.auto_unbind_deactivated_proxy_enabled);
+    } catch (error) {
+      showToast(t("proxies.autoUnbindSaveFailed", { error: getErrorMessage(error) }), "error");
+    } finally {
+      setAutoUnbindSaving(false);
     }
   };
 
@@ -1333,6 +1358,23 @@ export default function Proxies() {
               checked={poolEnabled}
               onCheckedChange={handleTogglePool}
               disabled={!canEnable && !poolEnabled}
+            />
+          </div>
+          <div className="proxies-control-head border-t border-border pt-3">
+            <div className="min-w-0">
+              <label className="proxies-control-title" htmlFor="auto-unbind-deactivated-proxy">
+                {t("proxies.autoUnbindDeactivated")}
+              </label>
+              <p className="proxies-control-desc" id="auto-unbind-deactivated-proxy-description">
+                {t(autoUnbindLoadFailed ? "proxies.autoUnbindLoadFailed" : "proxies.autoUnbindDeactivatedHint")}
+              </p>
+            </div>
+            <Switch
+              id="auto-unbind-deactivated-proxy"
+              aria-describedby="auto-unbind-deactivated-proxy-description"
+              checked={autoUnbind ?? false}
+              disabled={autoUnbind == null || autoUnbindSaving}
+              onCheckedChange={handleToggleAutoUnbind}
             />
           </div>
           <div className="proxies-control-footer">

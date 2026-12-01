@@ -6,8 +6,9 @@ import { formatBeijingTime } from '../utils/time'
 export default function AccountDiagnosis({ account, compact = false }: { account: AccountRow; compact?: boolean }) {
   const { t } = useTranslation()
   // The status badge already exposes failures in compact rows/cards.
+  const diagnosis = getAccountFailure(account)
   const failure = compact && account.enabled !== false && (account.status === 'error' || account.status === 'unauthorized')
-    ? null : getAccountFailure(account)
+    ? null : diagnosis
   const recovery = account.oauth_recovery
   const reason = (code: string) => t(`accounts.diagnosis.reason.${code}`, { defaultValue: code })
   const failureText = failure && (failure.code
@@ -15,7 +16,7 @@ export default function AccountDiagnosis({ account, compact = false }: { account
       defaultValue: failure.badgeKey ? t(`accounts.diagnosis.badge.${failure.badgeKey}`) : failure.code,
     })
     : failure.detail)
-  const recoveryCode = recovery?.cause || recovery?.code
+  const recoveryCode = recovery && (diagnosis?.code === 'account_deactivated' ? diagnosis.code : recovery.cause || recovery.code)
   const recoveryReason = recoveryCode ? reason(recoveryCode) : ''
   const recoveryState = recovery ? t(`accounts.diagnosis.recovery.${recovery.outcome || recovery.state}`, { defaultValue: recovery.state }) : ''
   const recoveryText = [recoveryReason, recoveryState].filter(Boolean).join(' · ')
@@ -24,8 +25,8 @@ export default function AccountDiagnosis({ account, compact = false }: { account
     : recoveryText
   const recoveryDetail = recovery && [
     recovery.http_status && `HTTP ${recovery.http_status}`,
-    recovery.cause,
-    recovery.code !== recovery.cause && recovery.code,
+    recoveryCode === 'account_deactivated' ? recoveryCode : recovery.cause,
+    recoveryCode !== 'account_deactivated' && recovery.code !== recovery.cause && recovery.code,
     recovery.outcome_at && formatBeijingTime(recovery.outcome_at),
   ].filter(Boolean).join(' · ')
   if (!failureText && !recoveryText) return null

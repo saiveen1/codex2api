@@ -95,7 +95,7 @@ func (a *App) advance(ctx context.Context, job Job, index int) error {
 		if err != nil {
 			return a.readFailure(ctx, job.ID, index, "lookup", err)
 		}
-		return a.acceptBatch(job, index, batch)
+		return a.acceptBatch(ctx, job, index, batch)
 	}
 	if job.CancelRequested && g.Batch.BatchID != "" && !g.CancelSent && g.Batch.Pending > 0 {
 		if err = a.mutateGroup(job.ID, index, func(g *Group) { g.CancelSent = true }); err != nil {
@@ -105,7 +105,7 @@ func (a *App) advance(ctx context.Context, job Job, index int) error {
 		if e != nil {
 			return a.failGroup(job.ID, index, "needs_review", publicError(e))
 		}
-		return a.acceptBatch(job, index, batch)
+		return a.acceptBatch(ctx, job, index, batch)
 	}
 	for d, delivery := range g.Deliveries {
 		if delivery.State == "ready" {
@@ -126,6 +126,7 @@ func (a *App) advance(ctx context.Context, job Job, index int) error {
 	if err = validateBatch(g, batch); err != nil {
 		return a.failGroup(job.ID, index, "needs_review", publicError(err))
 	}
+	a.observeRecoveryDeactivation(ctx, job, g.Batch, batch)
 	keepReturnedEnvironment(&batch, g.Batch)
 	// Persist status before attempting delivery; a read failure does not reauthorize.
 	if err = a.mutateGroup(job.ID, index, func(g *Group) {
@@ -280,10 +281,32 @@ func keepReturnedEnvironment(next *upstream.Batch, previous upstream.Batch) {
 	}
 }
 
-func (a *App) acceptBatch(job Job, index int, batch upstream.Batch) error {
+func (a *App) observeRecoveryDeactivation(ctx context.Context, job Job, previous, current upstream.Batch) {
+	if job.Recovery == nil || job.CancelRequested || !terminalAccountDeactivation(current) || terminalAccountDeactivation(previous) {
+		return
+	}
+	a.recoveryMu.Lock()
+	defer a.recoveryMu.Unlock()
+	if target, ok := a.target.(interface{ AccountDeactivated(RecoverySnapshot) }); ok && a.checkRecoveryJob(ctx, job) == nil {
+		target.AccountDeactivated(*job.Recovery)
+	}
+}
+
+func terminalAccountDeactivation(batch upstream.Batch) bool {
+	if batch.Pending != 0 || len(batch.Items) != 1 {
+		return false
+	}
+	item := batch.Items[0]
+	e := item.Error
+	return (item.State == "blocked" || item.State == "failed") && item.ReceiptID == nil && e != nil && !e.Uncertain && !e.Retryable && e.Source == "upstream_login" &&
+		(e.Code == "account_deactivated" || (e.Evidence != nil && e.Evidence.UpstreamCode == "account_deactivated"))
+}
+
+func (a *App) acceptBatch(ctx context.Context, job Job, index int, batch upstream.Batch) error {
 	if err := validateBatch(job.Groups[index], batch); err != nil {
 		return a.failGroup(job.ID, index, "needs_review", publicError(err))
 	}
+	a.observeRecoveryDeactivation(ctx, job, job.Groups[index].Batch, batch)
 	keepReturnedEnvironment(&batch, job.Groups[index].Batch)
 	return a.mutateGroup(job.ID, index, func(g *Group) {
 		g.Batch = batch
@@ -398,7 +421,7 @@ func (a *App) prepare(ctx context.Context, o *upstream.OAuthClient, c Target, jo
 		}
 		return a.failGroup(job.ID, index, stage, e)
 	}
-	return a.acceptBatch(job, index, batch)
+	return a.acceptBatch(ctx, job, index, batch)
 }
 func (a *App) importOne(ctx context.Context, c Target, job Job, index, d int) error {
 	a.recoveryMu.Lock()

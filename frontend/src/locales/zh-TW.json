@@ -2418,6 +2418,10 @@
   },
   "proxies": {
     "idle": "空閒",
+    "autoUnbindDeactivated": "帳號停用時自動解除代理綁定",
+    "autoUnbindDeactivatedHint": "關閉後，帳號停用時會保留已綁定的代理。",
+    "autoUnbindLoadFailed": "無法讀取此設定，請重新整理頁面後再試。",
+    "autoUnbindSaveFailed": "無法儲存自動解除綁定設定：{{error}}",
     "bindKindAntigravity": "Antigravity",
     "bindKindClaude": "Claude",
     "bindKindKiro": "Kiro",

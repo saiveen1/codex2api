@@ -428,6 +428,7 @@ export default function AccountDetailSheet({
                       status={getAccountStatusBadgeStatus(account)}
                       detail={rateWindow ?? undefined}
                       errorMessage={account.error_message}
+                      oauthRecovery={account.oauth_recovery}
                     />
                     <AccountIntelligenceActions bar={intelligenceBar} accountID={account.id} accountName={account.email || account.name} />
                   </div>

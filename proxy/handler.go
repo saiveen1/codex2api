@@ -2924,6 +2924,9 @@ func responseFailedStatusCodeWithEvidence(payload []byte) (int, bool) {
 		}
 	}
 
+	if firstGJSONString(payload, "error.code", "response.error.code", "response.status_details.error.code", "detail.code", "code") == "account_deactivated" {
+		return http.StatusForbidden, true
+	}
 	if auth.IsOAuthRecoveryUnauthorized(http.StatusUnauthorized, payload) {
 		return http.StatusUnauthorized, true
 	}
@@ -9237,6 +9240,9 @@ func (h *Handler) applyCooldownForModel(account *auth.Account, statusCode int, b
 		if statusCode == http.StatusTooManyRequests || statusCode == http.StatusServiceUnavailable {
 			return applyAntigravityCooldown(h.store, account, statusCode, body, resp, model)
 		}
+		return codex429Decision{}
+	}
+	if h.store.ObserveAccountDeactivation(account, statusCode, body) {
 		return codex429Decision{}
 	}
 	if IsUsageLimitReachedError(body) {

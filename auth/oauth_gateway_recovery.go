@@ -46,6 +46,17 @@ func IsOAuthRecoveryUnauthorized(status int, body []byte) bool {
 	if status != http.StatusUnauthorized || len(body) > 1<<20 || recoveryDenied(string(body)) {
 		return false
 	}
+	switch oauthRejectionCode(body) {
+	case "token_expired", "token_invalidated", "token_revoked", "invalid_token", "invalid_access_token", "access_token_expired", "session_expired", "session_invalidated":
+		return true
+	}
+	return false
+}
+
+func oauthRejectionCode(body []byte) string {
+	if len(body) > 1<<20 {
+		return ""
+	}
 	type codedError struct{ Code string }
 	var response struct {
 		Code     string
@@ -57,7 +68,7 @@ func IsOAuthRecoveryUnauthorized(status int, body []byte) bool {
 		}
 	}
 	if json.Unmarshal(body, &response) != nil {
-		return false
+		return ""
 	}
 	code := response.Code
 	for _, field := range []*codedError{response.Error, response.Response.Error, response.Response.StatusDetails.Error, response.Detail} {
@@ -66,11 +77,7 @@ func IsOAuthRecoveryUnauthorized(status int, body []byte) bool {
 			break
 		}
 	}
-	switch code {
-	case "token_expired", "token_invalidated", "token_revoked", "invalid_token", "invalid_access_token", "access_token_expired", "session_expired", "session_invalidated":
-		return true
-	}
-	return false
+	return code
 }
 
 func IsOAuthRecoveryRefreshFailure(err error) bool {
@@ -103,6 +110,9 @@ func OAuthRefreshDeactivationCode(err error) string {
 
 // MarkUpstreamUnauthorized applies the cooldown before the OAuth worker can refresh.
 func (s *Store) MarkUpstreamUnauthorized(acc *Account, body []byte, detail string) {
+	if s.ObserveAccountDeactivation(acc, http.StatusUnauthorized, body) {
+		return
+	}
 	s.MarkCooldownWithError(acc, 24*time.Hour, "unauthorized", detail)
 	if acc != nil && !acc.IsRelayStyle() && !acc.IsCodexAgentIdentity() {
 		s.NotifyOAuthRecoveryUnauthorized(acc, http.StatusUnauthorized, body)

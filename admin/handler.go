@@ -1445,6 +1445,8 @@ func (h *Handler) RegisterRoutes(r *gin.Engine) {
 	api.PUT("/settings/channel-tests", h.UpdateChannelTestSettings)
 	api.GET("/settings/account-defaults", h.GetAccountDefaults)
 	api.PUT("/settings/account-defaults", h.UpdateAccountDefaults)
+	api.GET("/settings/proxies", h.GetProxySettings)
+	api.PUT("/settings/proxies", h.UpdateProxySettings)
 	api.GET("/settings/antigravity", h.GetAntigravitySettings)
 	api.PUT("/settings/antigravity", h.UpdateAntigravitySettings)
 	api.GET("/settings/kiro", h.GetKiroSettings)

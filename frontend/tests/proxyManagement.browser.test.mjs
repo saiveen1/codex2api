@@ -33,7 +33,7 @@ before(async () => {
 })
 after(async () => { await browser?.close() })
 
-async function fixture(t, empty = false) {
+async function fixture(t, empty = false, editProxySettings = false) {
   const page = await browser.newPage({ viewport: { width: 1440, height: 1000 } })
   page.setDefaultTimeout(5_000)
   const errors = []
@@ -42,13 +42,19 @@ async function fixture(t, empty = false) {
   t.after(() => page.close())
   await page.route('http://proxy-management.test/**', route => route.fulfill({ contentType: 'text/html', body: '<div id="root"></div>' }))
   await page.goto('http://proxy-management.test/')
-  await page.evaluate(empty => {
+  await page.evaluate(({ empty, editProxySettings }) => {
+    let proxySettings = { auto_unbind_deactivated_proxy_enabled: true }
     localStorage.setItem('lang', 'zh')
     window.requests = []
     window.fetch = async (url, options = {}) => {
       const u = new URL(String(url), location.origin)
       const method = options.method || 'GET'
       window.requests.push({ path: u.pathname, query: u.search, method })
+      if (u.pathname.endsWith('/settings/proxies')) {
+        if (method === 'PUT' && editProxySettings) proxySettings = JSON.parse(options.body)
+        else if (method !== 'GET') throw new Error('Unexpected proxy settings mutation')
+        return Response.json(proxySettings)
+      }
       if (method !== 'GET') throw new Error('Unexpected production mutation in read-only fixture')
       let body = {}
       if (u.pathname.endsWith('/proxies')) body = { proxies: [
@@ -62,7 +68,7 @@ async function fixture(t, empty = false) {
       if (u.pathname.endsWith('/accounts')) body = { accounts: [{ id: 11, email: 'synthetic@example.invalid', proxy_url: 'http://proxy-one.example:8080' }], total: 1 }
       return new Response(JSON.stringify(body), { headers: { 'Content-Type': 'application/json' } })
     }
-  }, empty)
+  }, { empty, editProxySettings })
   await page.addStyleTag({ content: css })
   await page.addScriptTag({ content: script })
   await page.getByRole('button', { name: /^已绑定账号/ }).waitFor()
@@ -109,4 +115,17 @@ test('access filter treats a reserved zero-binding proxy as exclusive, not share
   await page.getByRole('option', { name: '共享', exact: true }).click()
   await table.getByText('Shared bound node', { exact: true }).waitFor()
   assert.equal(await table.getByText('Free node', { exact: true }).count(), 0)
+})
+
+test('automatic proxy unbinding is on by default and can be saved from the proxy page', async t => {
+  const page = await fixture(t, false, true)
+  const name = '账号停用时自动解绑代理'
+  const enabled = page.getByRole('switch', { name, checked: true })
+  const disabled = page.getByRole('switch', { name, checked: false })
+  await enabled.click()
+  await disabled.click()
+  await enabled.waitFor()
+  assert.deepEqual(await page.evaluate(() => window.requests.filter(item => item.method === 'PUT').map(item => item.path)), [
+    '/api/admin/settings/proxies', '/api/admin/settings/proxies',
+  ])
 })

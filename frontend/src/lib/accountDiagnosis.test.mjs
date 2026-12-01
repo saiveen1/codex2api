@@ -33,3 +33,18 @@ test('only explicit evidence gets a specific badge', () => {
   const tokenError = getAccountFailure({ status: 'unauthorized', error_message: '上游返回 401: token_expired' })
   assert.equal(tokenError.badgeKey, 'token_expired')
 })
+
+test('explicit account deactivation takes precedence over stale refresh failures', () => {
+  const expected = { code: 'account_deactivated', badgeKey: 'account_deactivated' }
+  for (const oauth_recovery of [
+    { state: 'manual_review', cause: 'account_deactivated', code: 'refresh_token_invalidated' },
+    { state: 'manual_review', cause: 'refresh_token_invalidated', code: 'account_deactivated' },
+  ]) {
+    assert.deepEqual(getAccountFailure({ status: 'unauthorized', error_message: 'refresh_token_invalidated', oauth_recovery }), expected)
+  }
+  const diagnosed = getAccountFailure({ status: 'unauthorized', error_message: '上游返回 401: account_deactivated', oauth_recovery: { state: 'manual_review', cause: 'refresh_token_invalidated' } })
+  assert.equal(diagnosed.badgeKey, 'account_deactivated')
+  assert.match(diagnosed.detail, /account_deactivated/)
+  assert.deepEqual(getAccountFailure({ status: 'unauthorized', error_message: 'Unauthorized', oauth_recovery: { state: 'manual_review', cause: 'refresh_token_invalidated' } }), { code: 'authorization_unknown' })
+  assert.equal(getAccountFailure({ status: 'active', oauth_recovery: { state: 'manual_review', cause: 'account_deactivated' } }), null)
+})

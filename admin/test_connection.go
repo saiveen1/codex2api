@@ -82,7 +82,13 @@ func (h *Handler) applyResponsesUsageLimitFailure(account *auth.Account, resp *h
 }
 
 func (h *Handler) applyResponsesOAuthRecovery(account *auth.Account, payload []byte) bool {
-	if h == nil || h.store == nil || account == nil || account.IsRelayStyle() || account.IsCodexAgentIdentity() || !h.store.OAuthRecoveryProtected(account.ID()) || !proxy.IsResponsesOAuthRecoveryFailure(payload) {
+	if h == nil || h.store == nil || account == nil || account.IsRelayStyle() || account.IsCodexAgentIdentity() {
+		return false
+	}
+	if h.store.ObserveAccountDeactivation(account, http.StatusForbidden, payload) {
+		return true
+	}
+	if !h.store.OAuthRecoveryProtected(account.ID()) || !proxy.IsResponsesOAuthRecoveryFailure(payload) {
 		return false
 	}
 	message := sanitizeCodexTestText(formatUpstreamTestError(payload, "上游凭据失效"), codexTestSecrets(account))
@@ -285,7 +291,7 @@ func (h *Handler) testConnection(c *gin.Context, quality *qualityTestRequest) {
 		errBody, _ := io.ReadAll(resp.Body)
 		recorder.observe(errBody)
 		errMsg := fmt.Sprintf("上游返回 %d: %s", resp.StatusCode, truncate(string(errBody), 500))
-		if !isTransient {
+		if !isTransient && !h.store.ObserveAccountDeactivation(account, resp.StatusCode, errBody) {
 			switch resp.StatusCode {
 			case http.StatusUnauthorized:
 				h.store.MarkUpstreamUnauthorized(account, errBody, errMsg)
@@ -1812,6 +1818,9 @@ func (h *Handler) runSingleBatchTest(ctx context.Context, acc *auth.Account) (st
 			return h.handleBatchTestReadError(testCtx, acc, readErr)
 		}
 		msg := fmt.Sprintf("上游返回 %d: %s", resp.StatusCode, truncate(string(body), 300))
+		if h.store.ObserveAccountDeactivation(acc, resp.StatusCode, body) {
+			return "banned", msg
+		}
 		if resp.StatusCode == http.StatusForbidden && proxy.IsAgentRuntimeDeletedError(body) {
 			h.store.MarkCooldownWithErrorExactDuration(acc, 24*time.Hour, "unauthorized", msg)
 			return "banned", msg
@@ -2019,6 +2028,9 @@ func (h *Handler) batchTestWhamPreflight(ctx context.Context, acc *auth.Account)
 	if resp != nil && resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 		_ = resp.Body.Close()
+		if h.store.ObserveAccountDeactivation(acc, resp.StatusCode, body) {
+			return "banned", "account_deactivated", true
+		}
 		switch resp.StatusCode {
 		case http.StatusUnauthorized:
 			msg := fmt.Sprintf("WHAM 用量探针返回 %d: %s", resp.StatusCode, truncate(string(body), 300))
