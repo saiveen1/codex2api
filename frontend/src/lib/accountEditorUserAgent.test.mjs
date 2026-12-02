@@ -22,7 +22,9 @@ async function submit(original, draft, relay = false, system = '', pending = fal
     editCodexSystem: system, editCodexVersionPending: pending, editCodexVersionError: versionError,
     api: { updateAccountScheduler: (id, payload) => writes.push({ id, payload }) },
     showToast: (message, kind) => { if (kind === 'error') errors.push(message) }, t: key => key,
-    getErrorMessage: String, isCodexOfficialAccount: () => !relay, setEditSubmitting: noop,
+    getErrorMessage: String, isCodexOfficialAccount: () => !relay, editSubmitting: false, setEditSubmitting: noop,
+    originalAPIKeyIDs: [], editAPIKeyDraft: null, apiKeysReady: true,
+    saveAccountScheduler: async ({ payload, save }) => { await save(payload); return true },
     parseCustomHeadersText: () => ({ ok: true, value: { 'X-Example': 'kept' } }), editCustomHeadersText: '{}',
     scoreMode: 'default', concurrencyMode: 'default', editProxyUrl: '', editTimezone: '',
     accountGroupChanges: () => ({}), editGroupIds: [], allowedAPIKeySelection: [], editTags: [],
@@ -52,11 +54,11 @@ test('account dialog saves preset, manual and inherit only against the edited ac
 })
 
 test('version choice previews the selected platform and pins only an exact matching response', async () => {
-  const body = block('const value = event.target.value;\n                                  const request'.replaceAll('\n', source.includes('\r\n') ? '\r\n' : '\n'), '}}>').replace('api.previewCodexUserAgent(', 'return api.previewCodexUserAgent(')
+  const body = block('const request = ++editCodexRequest.current;', '}} options=').replace('api.previewCodexUserAgent(', 'return api.previewCodexUserAgent(')
   for (const matches of [true, false]) {
     let sent, pinned, failed = false, pending
     const platform = { os_name: 'Mac OS', os_version: '15.0', arch: 'arm64' }
-    const context = { event: { target: { value: '1' } }, kind: 'codex-tui', platform, editCodexRequest: { current: 0 },
+    const context = { value: '1', kind: 'codex-tui', platform, editCodexRequest: { current: 0 },
       pairs: [{ cli_version: '1.2.3', app_version: '1.2.3' }], setEditCodexVersion: noop, setEditCodexVersionKind: noop,
       setEditCodexVersionError: v => { failed = v }, setEditCodexVersionPending: v => { pending = v }, setEditCodexUA: v => { pinned = v },
       api: { previewCodexUserAgent: async ({ config }) => { sent = JSON.parse(config); return { persona: { version: matches ? '1.2.3' : '1.2.4', app_version: '1.2.3', user_agent: 'synthetic/1.2.3' } } } },
@@ -80,7 +82,7 @@ test('screenshot dialog hosts both UA controls, opens from the account, and canc
   assert.match(section, /setEditCodexUA\(`raw:\$\{event.target.value\}`\)/)
   assert.doesNotMatch(section, /api\.update/)
   assert.match(block('const populateSchedulerEditor =', 'const openSchedulerEditor ='), /setEditCodexUA\(account.codex_user_agent \?\? ""\)/)
-  const context = { editSubmitting: false, emptyModelMappingEntries: () => [], editCodexRequest: { current: 0 } }
+  const context = { editSubmitting: false, emptyModelMappingEntries: () => [], editCodexRequest: { current: 0 }, schedulerEditorRequest: { current: 0 } }
   for (const [, setter] of close.matchAll(/\b(set[A-Z]\w+)\(/g)) context[setter] = noop
   let draft = 'raw:unsaved'
   context.setEditCodexUA = value => { draft = value }

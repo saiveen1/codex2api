@@ -17,7 +17,7 @@ before(async () => {
   const outerClass = statusSource.match(/className="([^"]*max-w-\[240px\][^"]*)"/)[1]
   const webClass = statusSource.match(/className="([^"]*)" data-account-web-row/)[1]
   // Keep this isolated layout harness tied to the actual table row, without mounting the entire admin page.
-  assert.match(statusSource, /<\/div>\s*\{isOAuthAccount\(account\) && <div[^>]*data-account-web-row><ChatGPTWebAccountBadge/)
+  assert.match(statusSource, /<\/div>\s*(?:<AccountDiagnosis\b[^>]*\/>\s*)?\{isOAuthAccount\(account\) && <div[^>]*data-account-web-row><ChatGPTWebAccountBadge/)
   assert.doesNotMatch(statusSource.slice(0, statusSource.indexOf('data-account-web-row')), /shrink-0[^]*?<ChatGPTWebAccountBadge/)
   const result = await build({ configFile: false, root, logLevel: 'silent', plugins: [react(), tailwindcss(), {
     name: 'web-batch-layout-harness', enforce: 'pre',
@@ -123,17 +123,21 @@ test('multi-account batch uses only explicit IDs and shows truthful partial resu
 
 test('group and Web-key scopes send server selectors, never expanded IDs or secret key strings', async t => {
   const page = await fixture(t, { width: 390 })
-  await page.getByLabel('Target scope', { exact: true }).selectOption('group')
+  const scope = page.getByRole('button', { name: 'Target scope', exact: true })
+  await scope.click()
+  await page.getByRole('option', { name: 'Account group', exact: true }).click()
   assert.equal(await page.getByRole('button', { name: 'Enable selected scope', exact: true }).isDisabled(), true)
-  await page.getByLabel('Account group', { exact: true }).selectOption('11')
-  assert.doesNotMatch(await page.getByLabel('Account group', { exact: true }).textContent(), /Other channel/)
+  await page.getByRole('button', { name: 'Account group', exact: true }).click()
+  assert.doesNotMatch(await page.getByRole('listbox').textContent(), /Other channel/)
+  await page.getByRole('option', { name: '#11 Current group', exact: true }).click()
   await page.getByRole('button', { name: 'Enable selected scope', exact: true }).click()
   await batchDone(page)
-  await page.getByLabel('Target scope', { exact: true }).selectOption('api_key')
-  const keys = page.getByLabel('Web API key', { exact: true })
-  assert.doesNotMatch(await keys.textContent(), /Native key|SECRET/)
+  await scope.click()
+  await page.getByRole('option', { name: 'Web API key', exact: true }).click()
+  await page.getByRole('button', { name: 'Web API key', exact: true }).click()
+  assert.doesNotMatch(await page.getByRole('listbox').textContent(), /Native key|SECRET/)
   assert.doesNotMatch(await page.content(), /SECRET_RAW|SECRET_MASKED/)
-  await keys.selectOption('21')
+  await page.getByRole('option', { name: '#21 Web key', exact: true }).click()
   assert.deepEqual(await page.evaluate(() => window.__writes.map(item => item.body)), [{ scope: 'group', enabled: true, group_id: 11 }], 'selecting a target must not mutate it')
   await page.getByRole('button', { name: 'Disable selected scope', exact: true }).click()
   await batchDone(page)

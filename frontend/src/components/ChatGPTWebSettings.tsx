@@ -9,6 +9,7 @@ import { webAccountStatusMessage } from '../lib/chatgptWebStatus'
 import { webActionError, webFailureSnapshot } from '../lib/chatgptWebActions'
 import { Button } from './ui/button'
 import { Card, CardContent } from './ui/card'
+import { Select } from './ui/select'
 
 export default function ChatGPTWebSettings() {
   const { t } = useTranslation()
@@ -86,15 +87,13 @@ export default function ChatGPTWebSettings() {
     <section className="min-w-0 space-y-3 rounded-md border p-3" aria-label={t('chatgptWeb.batchTitle')} aria-busy={busy}>
       <h4 className="text-sm font-medium">{t('chatgptWeb.batchTitle')}</h4>
       <p className="text-xs text-muted-foreground">{t('chatgptWeb.batchHint')}</p>
-      <label className="block space-y-1 text-sm"><span>{t('chatgptWeb.batchScope')}</span><select aria-label={t('chatgptWeb.batchScope')} className="h-9 w-full min-w-0 rounded-md border bg-background px-3" value={scope} disabled={busy} onChange={event => { setScope(event.target.value as ChatGPTWebBatchRequest['scope']); setSummary(null) }}>
-        <option value="accounts">{t('chatgptWeb.scopeAccounts')}</option><option value="group">{t('chatgptWeb.scopeGroup')}</option><option value="api_key">{t('chatgptWeb.scopeKey')}</option>
-      </select></label>
+      <div className="block space-y-1 text-sm"><span>{t('chatgptWeb.batchScope')}</span><Select aria-label={t('chatgptWeb.batchScope')} className="min-w-0" value={scope} disabled={busy} onValueChange={value => { setScope(value as ChatGPTWebBatchRequest['scope']); setSummary(null) }}
+        options={[{ value: 'accounts', label: t('chatgptWeb.scopeAccounts') }, { value: 'group', label: t('chatgptWeb.scopeGroup') }, { value: 'api_key', label: t('chatgptWeb.scopeKey') }]} /></div>
       {scope === 'accounts' ? <fieldset className="max-h-48 space-y-1 overflow-auto" disabled={busy}>
         <legend className="text-xs text-muted-foreground">{t('chatgptWeb.selectAccounts', { count: targetIDs.length })}</legend>
         {eligibleAccounts.map(account => <label key={account.id} className="flex min-w-0 items-start gap-2 text-sm"><input type="checkbox" className="mt-1 shrink-0" checked={selected.includes(account.id)} onChange={event => { setSelected(old => event.target.checked ? [...old, account.id] : old.filter(id => id !== account.id)); setSummary(null) }} /><span className="min-w-0 break-words">#{account.id} {account.name || account.email}</span></label>)}
-      </fieldset> : <label className="block space-y-1 text-sm"><span>{t(scope === 'group' ? 'chatgptWeb.scopeGroup' : 'chatgptWeb.scopeKey')}</span><select aria-label={t(scope === 'group' ? 'chatgptWeb.scopeGroup' : 'chatgptWeb.scopeKey')} className="h-9 w-full min-w-0 rounded-md border bg-background px-3" value={scope === 'group' ? groupID : keyID} disabled={busy} onChange={event => { if (scope === 'group') setGroupID(event.target.value); else setKeyID(event.target.value); setSummary(null) }}>
-        <option value="">{t('chatgptWeb.chooseScope')}</option>{(scope === 'group' ? groups : keys).map(item => <option key={item.id} value={item.id}>#{item.id} {item.name}</option>)}
-      </select></label>}
+      </fieldset> : <div className="block space-y-1 text-sm"><span>{t(scope === 'group' ? 'chatgptWeb.scopeGroup' : 'chatgptWeb.scopeKey')}</span><Select aria-label={t(scope === 'group' ? 'chatgptWeb.scopeGroup' : 'chatgptWeb.scopeKey')} className="min-w-0" value={scope === 'group' ? groupID : keyID} disabled={busy} onValueChange={value => { if (scope === 'group') setGroupID(value); else setKeyID(value); setSummary(null) }}
+        options={[{ value: '', label: t('chatgptWeb.chooseScope') }, ...(scope === 'group' ? groups : keys).map(item => ({ value: String(item.id), label: `#${item.id} ${item.name}` }))]} /></div>}
       <div className="flex flex-wrap gap-2"><Button type="button" size="sm" disabled={busy || !validScope} onClick={() => void batchAction(true)}>{t('chatgptWeb.batchEnable')}</Button><Button type="button" variant="outline" size="sm" disabled={busy || !validScope} onClick={() => void batchAction(false)}>{t('chatgptWeb.batchDisable')}</Button></div>
       {summary && <div className="space-y-1 break-words text-sm" role="status" data-testid="web-batch-summary"><p>{t('chatgptWeb.batchSummary', { ...summary })}</p>{summary.results.filter(item => item.code || item.error).map(item => <p key={item.account_id}>#{item.account_id} · {item.code || '—'} · {item.error || '—'}</p>)}</div>}
     </section>

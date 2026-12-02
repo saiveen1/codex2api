@@ -5811,13 +5811,14 @@ export default function Settings() {
                       <div className="flex flex-wrap items-center gap-2">
                         <Input className="w-40 tabular-nums" inputMode="numeric" placeholder={t('settings.codexUAAccountID')} aria-label={t('settings.codexUAAccountID')}
                           value={codexUAAccountID} onChange={(e) => selectUAAccount(e.target.value.trim())} aria-invalid={!!codexUAAccountID && !validUAAccountID} />
-                        <select className="h-9 rounded-lg border bg-background px-2 text-sm disabled:opacity-50" aria-label={t('settings.codexUAAccountKind')}
+                        <Select className="w-auto" aria-label={t('settings.codexUAAccountKind')}
                           disabled={!validUAAccountID} value={manualAccountUA !== undefined ? 'manual' : accountPreset.kind}
-                          onChange={(e) => e.target.value === 'manual' ? setAccountUADraft(savedAccountUA ?? '') : saveAccountBinding(bindCodexPreset(e.target.value, accountPreset.system))}>
-                          <option value="">{t('settings.codexUAFollowPool')}</option>
-                          {CODEX_UA_POOL_KINDS.map((kind) => <option key={kind} value={kind}>{codexUAKindLabel(kind)}</option>)}
-                          <option value="manual">{t('settings.codexUAManual')}</option>
-                        </select>
+                          onValueChange={(value) => value === 'manual' ? setAccountUADraft(savedAccountUA ?? '') : saveAccountBinding(bindCodexPreset(value, accountPreset.system))}
+                          options={[
+                            { value: '', label: t('settings.codexUAFollowPool') },
+                            ...CODEX_UA_POOL_KINDS.map((kind) => ({ value: kind, label: codexUAKindLabel(kind) })),
+                            { value: 'manual', label: t('settings.codexUAManual') },
+                          ]} />
                         {accountBinding && manualAccountUA === undefined && <CodexPresetSystemSelect binding={accountBinding} onChange={saveAccountBinding} />}
                         {manualAccountUA !== undefined && <>
                           <Input className="min-w-48 flex-1 font-mono" aria-label="User-Agent" placeholder="User-Agent" value={manualAccountUA}

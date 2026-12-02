@@ -130,13 +130,17 @@ func TestModelCatalogManifestReportsOnlyTerminalEmpty(t *testing.T) {
 	if local := h.InspectModelCatalog(context.Background(), row); local.Reason != "models_filtered" {
 		t.Fatalf("fixture must start with an empty local catalog: %+v", local)
 	}
-	request := func(etag string) *httptest.ResponseRecorder {
-		w := httptest.NewRecorder()
-		c, _ := gin.CreateTestContext(w)
-		c.Request = httptest.NewRequest(http.MethodGet, "/backend-api/codex/models", nil)
-		c.Request.Header.Set("If-None-Match", etag)
+	const path = "/backend-api/codex/models"
+	router := gin.New()
+	router.GET(path, func(c *gin.Context) {
 		c.Set(contextAPIKeyRow, row)
 		h.CodexModelsManifestHandler(c)
+	})
+	request := func(etag string) *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.Header.Set("If-None-Match", etag)
+		router.ServeHTTP(w, req)
 		return w
 	}
 	w := request("")

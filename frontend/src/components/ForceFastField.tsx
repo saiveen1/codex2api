@@ -3,6 +3,7 @@ import { CircleHelp } from "lucide-react";
 import { Popover } from "radix-ui";
 import { useTranslation } from "react-i18next";
 import { cn } from "@/lib/utils";
+import { Select } from "@/components/ui/select";
 
 export default function ForceFastField({ force, onChange, className }: {
   force: boolean;
@@ -19,16 +20,17 @@ export default function ForceFastField({ force, onChange, className }: {
           <label htmlFor={id} className="text-sm font-semibold">{t("forceFast.label")}</label>
           <ForceFastHelp />
         </div>
-        <select
+        <Select
           id={id}
           aria-describedby={`${id}-hint`}
-          className="h-9 rounded-md border border-input bg-background px-2 text-sm focus-visible:outline-2 focus-visible:outline-ring"
+          className="w-auto"
           value={force ? "force" : "passthrough"}
-          onChange={(event) => onChange(event.target.value === "force")}
-        >
-          <option value="passthrough">{t("forceFast.passthrough")}</option>
-          <option value="force">{t("forceFast.force")}</option>
-        </select>
+          onValueChange={(value) => onChange(value === "force")}
+          options={[
+            { value: "passthrough", label: t("forceFast.passthrough") },
+            { value: "force", label: t("forceFast.force") },
+          ]}
+        />
       </div>
       <p id={`${id}-hint`} className="mt-1 text-xs text-muted-foreground">{t("forceFast.hint")}</p>
     </div>

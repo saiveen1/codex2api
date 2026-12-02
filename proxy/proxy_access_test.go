@@ -10,6 +10,7 @@ import (
 )
 
 func TestResolveProxyForAttemptAccessAndUnavailable(t *testing.T) {
+	withResin(t, nil)
 	ctx := context.Background()
 	db, err := database.New("sqlite", filepath.Join(t.TempDir(), "proxy-access.sqlite"))
 	if err != nil {

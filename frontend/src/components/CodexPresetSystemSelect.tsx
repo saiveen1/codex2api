@@ -1,17 +1,18 @@
+import { useId } from 'react'
 import { useTranslation } from 'react-i18next'
+import { Select } from './ui/select'
 import { bindCodexPreset, presetSystemOptions, readCodexPreset } from '../lib/codexPresetSystem'
 
 export default function CodexPresetSystemSelect({ binding, onChange }: { binding: string; onChange: (binding: string) => void }) {
   const { t } = useTranslation()
+  const id = useId()
   const { kind, system } = readCodexPreset(binding)
   return (
-    <label className="inline-flex items-center gap-2 text-sm">
-      {t('settings.codexUAPresetSystem')}
-      <select className="h-9 rounded-lg border bg-background px-2 text-sm" value={system}
-        onChange={event => onChange(bindCodexPreset(kind, event.target.value))}>
-        <option value="">{t('settings.codexUAPresetSystemAuto')}</option>
-        {presetSystemOptions(kind).map(option => <option key={option.value} value={option.value}>{option.label}</option>)}
-      </select>
-    </label>
+    <div className="inline-flex items-center gap-2 text-sm">
+      <label htmlFor={id}>{t('settings.codexUAPresetSystem')}</label>
+      <Select id={id} className="w-auto" value={system}
+        onValueChange={value => onChange(bindCodexPreset(kind, value))}
+        options={[{ value: '', label: t('settings.codexUAPresetSystemAuto') }, ...presetSystemOptions(kind)]} />
+    </div>
   )
 }

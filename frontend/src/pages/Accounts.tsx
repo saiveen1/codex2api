@@ -10533,21 +10533,17 @@ export default function Accounts() {
                             {editingAccount.oauth_gateway_environment && editingAccount.codex_ua_display?.system_source !== "oauth" && <p className="mt-1 text-xs text-muted-foreground">
                               {t("accounts.codexUAGatewaySystem", { system: editingAccount.oauth_gateway_environment === "chrome_macos" ? "macOS" : "Windows", environment: editingAccount.oauth_gateway_environment })}
                             </p>}
-                            <label className="mt-3 flex items-center gap-2 text-sm">
-                              {t("settings.codexUAPresetSystem")}
-                              <select className="h-9 rounded-lg border bg-background px-2" value={editCodexSystem} onChange={event => {
-                                const system = event.target.value;
+                            <div className="mt-3 flex items-center gap-2 text-sm">
+                              <label htmlFor="account-codex-system">{t("settings.codexUAPresetSystem")}</label>
+                              <Select id="account-codex-system" className="w-auto" value={editCodexSystem} onValueChange={system => {
                                 editCodexRequest.current++;
                                 setEditCodexVersion(""); setEditCodexVersionKind(""); setEditCodexVersionPending(false); setEditCodexVersionError(false);
                                 setEditCodexSystem(system);
                                 const kind = editCodexVersionKind || readCodexPreset(editCodexUA).kind;
                                 if (editCodexVersionKind) setEditCodexVersionError(true);
                                 else if (kind && kind !== "raw:") setEditCodexUA(system && !presetSystemOptions(kind).some(option => option.value === system) ? "" : bindCodexPreset(kind, system));
-                              }}>
-                                <option value="">{t("settings.codexUAPresetSystemAuto")}</option>
-                                {presetSystemOptions("codex-tui").map(option => <option key={option.value} value={option.value}>{option.label}</option>)}
-                              </select>
-                            </label>
+                              }} options={[{ value: "", label: t("settings.codexUAPresetSystemAuto") }, ...presetSystemOptions("codex-tui")]} />
+                            </div>
                             <Select id="account-codex-ua" className="mt-3" value={editCodexVersionKind || (manualCodexUA ? "raw:" : readCodexPreset(editCodexUA).kind)}
                               onValueChange={(kind) => {
                                 editCodexRequest.current++;
@@ -10571,10 +10567,9 @@ export default function Accounts() {
                               const pairs = spec?.version_pairs ?? [];
                               const platform = spec?.platforms?.find(item => editCodexSystem === "macos" ? item.os_name === "Mac OS" : editCodexSystem === "windows" ? item.os_name === "Windows" : editCodexSystem === "linux" && item.os_name !== "Mac OS" && item.os_name !== "Windows");
                               if (!pairs.length || !platform) return null;
-                              return <label className="mt-2 flex items-center gap-2 text-sm">
-                                {t("accounts.codexUAVersion")}
-                                <select className="h-9 rounded-lg border bg-background px-2" value={editCodexVersion} onChange={event => {
-                                  const value = event.target.value;
+                              return <div className="mt-2 flex items-center gap-2 text-sm">
+                                <label htmlFor="account-codex-version">{t("accounts.codexUAVersion")}</label>
+                                <Select id="account-codex-version" className="w-auto" value={editCodexVersion} onValueChange={value => {
                                   const request = ++editCodexRequest.current;
                                   setEditCodexVersion(value); setEditCodexVersionError(false);
                                   if (!value) { setEditCodexVersionKind(""); setEditCodexVersionPending(false); setEditCodexUA(bindCodexPreset(kind, editCodexSystem)); return; }
@@ -10590,11 +10585,11 @@ export default function Accounts() {
                                     })
                                     .catch(() => { if (editCodexRequest.current === request) setEditCodexVersionError(true); })
                                     .finally(() => { if (editCodexRequest.current === request) setEditCodexVersionPending(false); });
-                                }}>
-                                  <option value="">{t("settings.codexUAAutoPaired")}</option>
-                                  {pairs.map((pair, index) => <option key={`${pair.cli_version}-${pair.app_version}-${index}`} value={String(index + 1)}>{pair.cli_version === pair.app_version ? pair.cli_version : `${pair.cli_version} / ${pair.app_version}`}</option>)}
-                                </select>
-                              </label>;
+                                }} options={[
+                                  { value: "", label: t("settings.codexUAAutoPaired") },
+                                  ...pairs.map((pair, index) => ({ value: String(index + 1), label: pair.cli_version === pair.app_version ? pair.cli_version : `${pair.cli_version} / ${pair.app_version}` })),
+                                ]} />
+                              </div>;
                             })()}
                             {(Boolean(editCodexSystem && !editCodexUA) || editCodexVersionPending || editCodexVersionError) && <p className="mt-1 text-xs text-destructive">{t("accounts.codexUAIncomplete")}</p>}
                             {manualCodexUA && <><p className="mt-1 text-xs text-muted-foreground">{t("accounts.codexUARawSystem")}</p><Input className="mt-2 font-mono" aria-label={t("settings.codexUAManual")}

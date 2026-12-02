@@ -3,6 +3,7 @@ import { useTranslation } from 'react-i18next'
 import { api, type ChatGPTWebConfig, type ChatGPTWebDeployment } from '../api'
 import { Button } from './ui/button'
 import { Input } from './ui/input'
+import { Select } from './ui/select'
 
 export default function ChatGPTWebServiceControl({ deployment, onChange }: {
   deployment: ChatGPTWebDeployment
@@ -46,13 +47,11 @@ export default function ChatGPTWebServiceControl({ deployment, onChange }: {
       <span role="status" className="text-sm">{t(`chatgptWeb.runtimeStages.${control.stage}`, { defaultValue: control.stage })}</span>
     </div>
     <div className="grid gap-3 sm:grid-cols-2">
-      <label className="space-y-1 text-sm" htmlFor={`${id}-mode`}>
-        <span>{t('chatgptWeb.mode')}</span>
-        <select id={`${id}-mode`} aria-label={t('chatgptWeb.mode')} className="h-9 w-full rounded-md border bg-background px-3" value={draft.mode} disabled={busy || transitioning || control.config.enabled || control.running} onChange={event => change({ mode: event.target.value as ChatGPTWebConfig['mode'] })}>
-          <option value="managed">{t('chatgptWeb.managed')}</option>
-          <option value="external">{t('chatgptWeb.external')}</option>
-        </select>
-      </label>
+      <div className="space-y-1 text-sm">
+        <label htmlFor={`${id}-mode`}>{t('chatgptWeb.mode')}</label>
+        <Select id={`${id}-mode`} aria-label={t('chatgptWeb.mode')} value={draft.mode} disabled={busy || transitioning || control.config.enabled || control.running} onValueChange={value => change({ mode: value as ChatGPTWebConfig['mode'] })}
+          options={[{ value: 'managed', label: t('chatgptWeb.managed') }, { value: 'external', label: t('chatgptWeb.external') }]} />
+      </div>
       <label className="space-y-1 text-sm" htmlFor={`${id}-timeout`}>
         <span>{t('chatgptWeb.timeout')}</span>
         <Input id={`${id}-timeout`} type="number" min={10} max={600} step={1} required value={draft.timeout_seconds} disabled={busy || transitioning} onChange={event => change({ timeout_seconds: Number(event.target.value) })} />

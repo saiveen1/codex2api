@@ -100,7 +100,7 @@ test('dashboard pool analysis follows the selected channel and rejects stale res
 test('API-key group selectors are channel filtered and channel changes prune both policies', () => {
   const groupFilter = extractBalancedBody(apiKeysSource, 'function accountGroupsForUpstreamChannel')
   assert.equal(groupFilter.includes('channel === "auto"'), true)
-  assert.equal(groupFilter.includes('group.channel === channel'), true)
+  assert.match(groupFilter, /group\.channel === \(channel === "chatgpt_web" \? "codex" : channel\)/)
 
   for (const marker of ['const updateCreateUpstreamChannel', 'const updateEditUpstreamChannel']) {
     const update = extractBalancedBody(apiKeysSource, marker)

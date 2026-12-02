@@ -26,8 +26,9 @@ test('pages and components use the shared Select instead of a raw <select>', () 
 test('Proxies risk selects stay content-sized (not the Select wrapper default w-full)', () => {
   const proxiesPath = join(srcRoot, 'pages', 'Proxies.tsx')
   const content = readFileSync(proxiesPath, 'utf8')
-  const selectBlocks = content.match(/<Select\b[\s\S]*?\/>/g) ?? []
-  assert.equal(selectBlocks.length, 2, `expected 2 <Select /> usages in Proxies.tsx, found ${selectBlocks.length}`)
+  const selectBlocks = (content.match(/<Select\b[\s\S]*?\/>/g) ?? [])
+    .filter((block) => /value=\{(?:riskFilter|String\(riskProfileDraft\.id\))\}/.test(block))
+  assert.equal(selectBlocks.length, 2, `expected 2 risk <Select /> usages in Proxies.tsx, found ${selectBlocks.length}`)
   for (const block of selectBlocks) {
     assert.match(
       block,

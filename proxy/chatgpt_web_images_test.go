@@ -315,16 +315,22 @@ func TestChatGPTWebErrorRedactionAndQuotaIsolation(t *testing.T) {
 		t.Fatal("native state was changed")
 	}
 }
-func TestChatGPTWebModelsOnlyShowImageChannel(t *testing.T) {
+func TestChatGPTWebCatalogSurvivesServiceDisabled(t *testing.T) {
 	f := newWebFixture(t, nil)
-	records := f.handler.scopedModelRecords(context.Background(), f.key)
-	if len(records) != len(chatGPTWebImageModels) || records["gpt-image-2"] == nil {
-		t.Fatalf("wrong web models: %+v", records)
+	ctx := context.Background()
+	before := f.handler.scopedModelRecords(ctx, f.key)
+	if len(before) != len(chatGPTWebImageModels)+len(chatGPTWebChatSlugs) || before["gpt-image-2"] == nil || before["gpt-6"] == nil {
+		t.Fatalf("wrong web models: %+v", before)
 	}
 	t.Setenv("CHATGPT_WEB_ENABLED", "false")
-	records = f.handler.scopedModelRecords(context.Background(), f.key)
-	if len(records) != len(chatGPTWebImageModels) {
-		t.Fatal("runtime service state emptied the supported model catalog")
+	after := f.handler.scopedModelRecords(ctx, f.key)
+	if len(after) != len(before) {
+		t.Fatalf("runtime service state changed the catalog size: %d -> %d", len(before), len(after))
+	}
+	for model := range before {
+		if after[model] == nil {
+			t.Errorf("runtime service state hid model %s", model)
+		}
 	}
 }
 

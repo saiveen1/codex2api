@@ -103,7 +103,8 @@ test('external saved secret stays blank and no worker process is claimed', async
 
 test('switching from managed to external requires an actual external secret', async t => {
   const page = await fixture(t)
-  await page.getByLabel('运行方式', { exact: true }).selectOption('external')
+  await page.getByRole('button', { name: '运行方式', exact: true }).click()
+  await page.getByRole('option', { name: '外部 Worker', exact: true }).click()
   assert.equal(await page.getByLabel('Worker 密钥', { exact: true }).getAttribute('required'), '')
   await page.getByLabel('Worker 私有地址', { exact: true }).fill('http://127.0.0.1:8091')
   await page.getByLabel('Worker 密钥', { exact: true }).fill('synthetic-external-secret-1234')

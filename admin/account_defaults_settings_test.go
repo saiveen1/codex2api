@@ -8,15 +8,18 @@ import (
 	"testing"
 
 	"github.com/codex2api/auth"
+	"github.com/codex2api/cache"
 	"github.com/gin-gonic/gin"
 )
 
 func TestAccountDefaultsSettingsSaveReadAndValidate(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	db := newTestAdminDB(t)
-	store := auth.NewStore(db, nil, nil)
+	tokenCache := cache.NewMemory(1)
+	t.Cleanup(func() { _ = tokenCache.Close() })
+	store := auth.NewStore(db, tokenCache, nil)
 	t.Cleanup(store.Stop)
-	h := NewHandler(store, db, nil, nil, "")
+	h := NewHandler(store, db, tokenCache, nil, "")
 	router := gin.New()
 	router.GET("/settings/account-defaults", h.GetAccountDefaults)
 	router.PUT("/settings/account-defaults", h.UpdateAccountDefaults)
