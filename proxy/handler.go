@@ -3679,6 +3679,26 @@ const (
 // 稳定错误码 ErrorCodeUpstreamStreamBreak，下游网关/客户端可据此自动重试。
 const upstreamStreamBreakMessage = "Upstream stream ended prematurely; safe to retry (status 502)"
 
+// observeRelayFrame accepts only lifecycle snapshots that remain valid in the
+// relay's downstream SSE framing. The caller checks delivery separately.
+func (i *responsesStreamBreakIdentity) observeRelayFrame(eventType string, data []byte, event gjson.Result) {
+	if !isPreContentLifecycleEvent(eventType) && eventType != "response.queued" {
+		return
+	}
+	// The relay drops the event name and emits just one data: prefix.
+	if kind := event.Get("type"); kind.Type != gjson.String || strings.TrimSpace(kind.Str) != eventType {
+		return
+	}
+	if bytes.IndexAny(bytes.TrimRight(data, " \t\r\n"), "\r\n") >= 0 || !gjson.ValidBytes(data) {
+		return
+	}
+	response := event.Get("response")
+	if object := response.Get("object"); object.Exists() && object.String() != "response" {
+		return
+	}
+	i.observe(event)
+}
+
 // writeResponsesStreamBreakEvent 在已写出正文的 Responses SSE 流上合成
 // response.failed 终止事件。首包后断流无法整段静默重试，又不能让 SSE 静默
 // EOF——下游会把截断响应当正常 200 收尾，既无从感知失败也无从重试
@@ -5145,6 +5165,8 @@ func (h *Handler) Responses(c *gin.Context) {
 				streamWriter.diag = streamDiag
 				clientGone := false
 				var pendingFirstTokenEvents bytes.Buffer
+				// A private retry replay can count writes that never reach the client.
+				trackStreamIdentity := streamAttempt == nil && account.IsOpenAIResponsesAPI() && !useWebsocket
 				var streamBreakIdentity responsesStreamBreakIdentity
 				var queuedSSEBytes, idAt, modelAt int64
 				emptyIncomplete := &emptyIncompleteTracker{}
@@ -5250,15 +5272,11 @@ func (h *Handler) Responses(c *gin.Context) {
 						shouldDefer := shouldDeferPreContentSSEEvent(eventType, contentTokenSeen, gotTerminal, preflightPassthrough) ||
 							(!contentTokenSeen && !visibleBody && !gotTerminal && isRetryableUpstreamErrorFrame(eventType, data, continuousRetryPolicy))
 						data = sanitizeCapacityShedEventForClient(eventType, data)
-						// Identity is usable only once its complete frame has been written,
-						// not while deferred, coalesced, or retained by the output filter.
-						queuedSSEBytes += int64(len(sseDataPrefix) + len(data) + len(sseDataSuffix))
-						// Relay writes one data: prefix; a multiline JSON snapshot may not
-						// survive as a complete JSON event on the client side.
-						if (idAt == 0 || modelAt == 0) && (isPreContentLifecycleEvent(eventType) || eventType == "response.queued") &&
-							bytes.IndexAny(bytes.TrimRight(data, " \t\r\n"), "\r\n") < 0 && gjson.ValidBytes(data) {
-							if object := parsed.Get("response.object"); !object.Exists() || object.String() == "response" {
-								streamBreakIdentity.observe(parsed)
+						if trackStreamIdentity {
+							// Count framed bytes in writer order, including deferred or filtered bytes.
+							queuedSSEBytes += int64(len(sseDataPrefix) + len(data) + len(sseDataSuffix))
+							if idAt == 0 || modelAt == 0 {
+								streamBreakIdentity.observeRelayFrame(eventType, data, parsed)
 								if idAt == 0 && streamBreakIdentity.id != "" {
 									idAt = queuedSSEBytes
 								}

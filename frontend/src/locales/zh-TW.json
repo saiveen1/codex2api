@@ -521,6 +521,7 @@
     }
   },
   "accounts": {
+    "allowedAPIKeysUnavailable": "尚未讀取到 API Key 清單，暫時無法變更白名單。",
     "batchAutoPauseDesc": "只修改勾選的欄位（{{count}} 個帳號），其餘保持原值。勾選門檻後留白或填 0 會清除該門檻。",
     "batchKeep": "保持不變",
     "batchTagsHint": "新增或移除只影響指定標籤；取代會覆寫每個帳號的全部標籤，留白則清空。",
@@ -1374,7 +1375,7 @@
       "retentionLabel": "保留天數",
       "retentionOption": "{{days}} 天",
       "retention": "請求內容保留 {{days}} 天。",
-      "disabled": "請求與回答記錄尚未開啟，不會儲存新請求的正文及模型回答。",
+      "disabled": "請求與回答記錄尚未開啟，不會儲存新請求的正文及模型回答。既有記錄在到期前仍可查看。",
       "openRecordingSettings": "開啟進階設定",
       "endpoint": "端點",
       "model": "模型",

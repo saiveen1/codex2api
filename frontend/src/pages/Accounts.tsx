@@ -2257,7 +2257,12 @@ export default function Accounts() {
     () => allGroups.filter((group) => group.channel === "codex"),
     [allGroups],
   );
-  const [apiKeys, setAPIKeys] = useState<APIKeyRow[]>([]);
+  const [apiKeys, setAPIKeys] = useState<APIKeyRow[] | null>(null);
+  const apiKeysReady = apiKeys !== null;
+  const editAPIKeyOptions = useMemo(
+    () => apiKeys === null ? [] : schedulerAPIKeyOptions(apiKeys, originalAPIKeyIDs),
+    [apiKeys, originalAPIKeyIDs],
+  );
   // 代理徽章的判定上下文。fail-closed(钉住的托管代理已不在启用池)只在代理池
   // 开启时成立,所以开关与全局代理都得跟着代理池一起进来。
   const [proxyPoolEnabled, setProxyPoolEnabled] = useState(false);
@@ -2337,11 +2342,6 @@ export default function Accounts() {
   const [batchProxyUrl, setBatchProxyUrl] = useState("");
   const [batchKeyMode, setBatchKeyMode] = useState<BatchMode>("keep");
   const [batchKeyIds, setBatchKeyIds] = useState<number[]>([]);
-  const [apiKeysReady, setAPIKeysReady] = useState(false);
-  const editAPIKeyOptions = useMemo(
-    () => apiKeysReady ? schedulerAPIKeyOptions(apiKeys, originalAPIKeyIDs) : [],
-    [apiKeysReady, apiKeys, originalAPIKeyIDs],
-  );
   const [batchMetaSubmitting, setBatchMetaSubmitting] = useState(false);
   const [showBatchQuotaAutoPauseEditor, setShowBatchQuotaAutoPauseEditor] =
     useState(false);
@@ -2864,10 +2864,10 @@ export default function Accounts() {
   useEffect(() => {
     if (providerView !== "codex") return;
     let cancelled = false;
-    setAPIKeysReady(false);
+    setAPIKeys(null);
     void api.getAPIKeys({ view: 'lite' })
       .then((response) => {
-        if (!cancelled) { setAPIKeys(response.keys ?? []); setAPIKeysReady(true); }
+        if (!cancelled) setAPIKeys(response.keys ?? []);
       })
       .catch(() => undefined);
     void api.listAccountGroups()
@@ -6177,7 +6177,7 @@ export default function Accounts() {
   ]);
 
   const handleSaveScheduler = async () => {
-    if (editSubmitting) return;
+    if (!editingAccount || editSubmitting) return;
     if (editCodexUAInvalid) {
       showToast(t("accounts.codexUAInvalid"), "error");
       return;
@@ -6186,7 +6186,6 @@ export default function Accounts() {
       showToast(t("accounts.codexUAIncomplete"), "error");
       return;
     }
-    if (!editingAccount) return;
     if (
       scoreInputInvalid ||
       concurrencyInputInvalid ||
@@ -6273,7 +6272,8 @@ export default function Accounts() {
   };
 
   const handleSaveAccountEditor = async () => {
-    if (editingAccount?.openai_responses_api && editTab === "account") {
+    if (!editingAccount || editSubmitting) return;
+    if (editingAccount.openai_responses_api && editTab === "account") {
       await handleSaveOpenAIAccountSettings();
       return;
     }
@@ -6281,6 +6281,8 @@ export default function Accounts() {
       await handleUpdateOAuthAccount();
       return;
     }
+    // Invalidate pending detail loads so they cannot replace the active draft during a save.
+    schedulerEditorRequest.current++;
     await handleSaveScheduler();
   };
 
@@ -9776,6 +9778,7 @@ export default function Accounts() {
                   <div className="flex gap-1.5 rounded-xl border border-border/60 bg-muted/40 p-1.5 shadow-2xs">
                     <button
                       type="button"
+                      disabled={editSubmitting}
                       onClick={() => setEditTab("scheduler")}
                       className={`flex flex-1 items-center justify-center gap-2 rounded-lg px-3 py-2 text-sm font-semibold transition-all duration-150 ${
                         editTab === "scheduler"
@@ -9788,6 +9791,7 @@ export default function Accounts() {
                     </button>
                     <button
                       type="button"
+                      disabled={editSubmitting}
                       onClick={() => setEditTab("account")}
                       className={`flex flex-1 items-center justify-center gap-2 rounded-lg px-3 py-2 text-sm font-semibold transition-all duration-150 ${
                         editTab === "account"
@@ -10448,7 +10452,7 @@ export default function Accounts() {
                               key={editingAccount.id}
                               options={editAPIKeyOptions}
                               value={allowedAPIKeySelection}
-                              disabled={!apiKeysReady || editAPIKeyOptions.length === 0}
+                              disabled={editSubmitting || !apiKeysReady || editAPIKeyOptions.length === 0}
                               onChange={setEditAPIKeyDraft}
                               allLabel={t("accounts.allowedAPIKeysAll")}
                               selectedLabel={t(
@@ -10459,7 +10463,11 @@ export default function Accounts() {
                               )}
                               placeholder={t("accounts.allowedAPIKeysPlaceholder")}
                               emptyLabel={t("accounts.allowedAPIKeysNoOptions")}
-                              emptyHint={t(apiKeysReady ? "accounts.allowedAPIKeysNoOptions" : "accounts.batchKeysUnavailable")}
+                              emptyHint={t(!apiKeysReady
+                                ? "accounts.allowedAPIKeysUnavailable"
+                                : editAPIKeyOptions.length === 0
+                                  ? "accounts.allowedAPIKeysNoOptionsHint"
+                                  : "accounts.allowedAPIKeysPlaceholder")}
                             />
                           </div>
                         </div>
@@ -11272,7 +11280,7 @@ export default function Accounts() {
                       { value: "keep", label: t("accounts.batchKeep") }, { value: "set", label: t("accounts.batchReplaceKeys") }, { value: "clear", label: t("accounts.batchAllowAllKeys") },
                     ]} />
                     {!apiKeysReady && <p className="text-xs text-muted-foreground">{t("accounts.batchKeysUnavailable")}</p>}
-                    {batchKeyMode === "set" && <APIKeyMultiSelect options={apiKeys} value={batchKeyIds} disabled={!apiKeysReady || !apiKeys.length} onChange={setBatchKeyIds}
+                    {batchKeyMode === "set" && <APIKeyMultiSelect options={apiKeys ?? []} value={batchKeyIds} disabled={!apiKeysReady || !apiKeys.length} onChange={setBatchKeyIds}
                       allLabel={t("accounts.allowedAPIKeysPlaceholder")} selectedLabel={t("accounts.allowedAPIKeysSelected", { count: batchKeyIds.length })}
                       placeholder={t("accounts.allowedAPIKeysPlaceholder")} emptyLabel={t("accounts.allowedAPIKeysNoOptions")} emptyHint={t("accounts.allowedAPIKeysNoOptions")} />}
                   </div>
