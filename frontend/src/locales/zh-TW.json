@@ -40,6 +40,12 @@
     "unavailable": "暫不可用"
   },
   "keyUsage": {
+    "cost": "請求費用",
+    "period": "統計時段",
+    "costPeriod": "統計時段：{{period}}",
+    "range": { "today": "今日", "7d": "7 天", "30d": "30 天", "all": "全部" },
+    "quotaUsedLabel": "已用額度（重設時歸零）",
+    "lifetimeUsed": "歷史累計消費",
     "endpointCacheHitRate": "請求快取命中率",
     "windowCostExemption": "實際費用 {{actual}}，其中 {{exempted}} 經管理員重置後不計入此視窗費用限額。歷史帳單保留。",
     "views": {

@@ -354,9 +354,10 @@ export default function APIKeyUsagePortal() {
     )
   }
 
-  const controls = (
+  const rangeFilter = (
     <div className="flex flex-wrap items-center gap-2">
-      <div className="inline-flex h-9 items-center rounded-lg border border-border bg-muted/50 p-0.5" role="group" aria-label={t('usage.tableTime')}>
+      <span className="text-sm font-medium text-muted-foreground" id="usage-range-label">{t('keyUsage.period')}</span>
+      <div className="inline-flex h-9 items-center rounded-lg border border-border bg-muted/50 p-0.5" role="group" aria-labelledby="usage-range-label">
         {RANGE_OPTIONS.map((item) => (
           <button
             key={item}
@@ -371,6 +372,11 @@ export default function APIKeyUsagePortal() {
           </button>
         ))}
       </div>
+    </div>
+  )
+
+  const controls = (
+    <div className="flex flex-wrap items-center gap-2">
       <Button type="button" variant="outline" size="sm" disabled={loading} onClick={() => void reload()} className="h-9">
         {loading ? <Loader2 className="size-3.5 animate-spin" /> : <RefreshCw className="size-3.5" />}
         {t('common.refresh')}
@@ -427,6 +433,8 @@ export default function APIKeyUsagePortal() {
         {data && summary ? (
           <div className="space-y-5">
 
+            {activeView === 'overview' || activeView === 'logs' ? rangeFilter : null}
+
             {/* 概览：核心指标 + 模型/端点分布 */}
             {activeView === 'overview' ? (
               <div className="space-y-5">
@@ -436,7 +444,7 @@ export default function APIKeyUsagePortal() {
                     icon={<CircleDollarSign />}
                     label={t('keyUsage.cost')}
                     value={formatCostCardValue(summary.user_billed)}
-                    hint={t('keyUsage.totalUsed', { amount: formatCostCardValue(data.key.total_used) })}
+                    hint={t('keyUsage.costPeriod', { period: t(`keyUsage.range.${data.range.name}`) })}
                   />
                   <StatCard
                     accent="blue"
