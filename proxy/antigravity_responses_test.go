@@ -769,7 +769,7 @@ func TestAntigravityInteractionsRequestEndpointHeadersAndBody(t *testing.T) {
 	defer func() { antigravityInteractionsEndpoint = previousEndpoint }()
 
 	account := &auth.Account{DBID: 55, UpstreamType: auth.UpstreamAntigravity, APIKey: "google-key"}
-	resp, err := executeAntigravityInteractionsRequest(context.Background(), account, "gemini-2.5-flash", []byte(`{"input":"hello","temperature":0.2}`), true, "")
+	resp, err := executeAntigravityInteractionsRequest(context.Background(), account, "gemini-2.5-flash", []byte(`{"input":"hello","temperature":0.2,"agent":"caller-supplied"}`), true, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -777,7 +777,7 @@ func TestAntigravityInteractionsRequestEndpointHeadersAndBody(t *testing.T) {
 	if gotPath != "/v1beta/interactions" || gotAPIKey != "google-key" || gotAccept != "text/event-stream" {
 		t.Fatalf("request path=%q key=%q accept=%q", gotPath, gotAPIKey, gotAccept)
 	}
-	if gotBody["input"] != "hello" || gotBody["model"] != "gemini-2.5-flash" || gotBody["agent"] != antigravityInteractionsAgent || gotBody["stream"] != true {
+	if _, hasAgent := gotBody["agent"]; hasAgent || gotBody["input"] != "hello" || gotBody["model"] != "gemini-2.5-flash" || gotBody["temperature"] != 0.2 || gotBody["stream"] != true {
 		t.Fatalf("request body = %#v", gotBody)
 	}
 }
@@ -830,26 +830,6 @@ func TestAntigravityInteractionsRequestRequiresInputBeforeNetwork(t *testing.T) 
 	_, err := executeAntigravityInteractionsRequest(context.Background(), account, "gemini-2.5-flash", []byte(`{"instructions":"missing input"}`), true, "")
 	if err == nil || !strings.Contains(err.Error(), "requires input") {
 		t.Fatalf("error = %v", err)
-	}
-}
-
-func TestAntigravityInteractionsPayloadAssumptionIsExplicit(t *testing.T) {
-	var request map[string]any
-	body := []byte(`{"input":"hello","temperature":0.2}`)
-	if err := json.Unmarshal(body, &request); err != nil {
-		t.Fatal(err)
-	}
-	request["model"] = "gemini-2.5-flash"
-	request["agent"] = "antigravity-preview-05-2026"
-	request["stream"] = true
-	payload, err := json.Marshal(request)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, fragment := range [][]byte{[]byte(`"input":"hello"`), []byte(`"model":"gemini-2.5-flash"`), []byte(`"agent":"antigravity-preview-05-2026"`), []byte(`"stream":true`)} {
-		if !bytes.Contains(payload, fragment) {
-			t.Fatalf("payload %s missing %s", payload, fragment)
-		}
 	}
 }
 

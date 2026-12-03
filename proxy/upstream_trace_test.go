@@ -19,20 +19,31 @@ func TestUpstreamTraceAttemptIsolation(t *testing.T) {
 	account := &auth.Account{DBID: 1, UpstreamRequestIDHeader: "Vendor-Trace"}
 	first := beginUpstreamTrace(c.Request.Context(), account, "http://user:password@proxy.invalid:1080", false)
 	second := beginUpstreamTrace(c.Request.Context(), account, "", false)
-	second(&http.Response{Header: http.Header{"Vendor-Trace": {"second"}, "X-Request-Id": {"not-selected"}}})
-	first(&http.Response{Header: http.Header{"Vendor-Trace": {"late-first"}}})
+	second(&http.Response{StatusCode: http.StatusOK, Header: http.Header{"Vendor-Trace": {"second"}, "X-Request-Id": {"not-selected"}, "X-Codex-Imagegen-Request-Id": {" nested-second "}}})
+	first(&http.Response{StatusCode: http.StatusBadGateway, Header: http.Header{"Vendor-Trace": {"late-first"}, "X-Codex-Imagegen-Request-Id": {"nested-first"}}})
 	input := &database.UsageLogInput{AccountID: 1}
 	populateUpstreamTrace(c, input)
-	if input.RequestID == "" || input.UpstreamRequestID != "second" || input.UpstreamProxyName != "direct/no_proxy" {
+	if input.RequestID == "" || input.UpstreamRequestID != "second" || input.ImagegenRequestID != "nested-second" || input.UpstreamProxyName != "direct/no_proxy" {
 		t.Fatalf("trace = %+v", input)
+	}
+	snapshot := snapshotUpstreamTrace(c.Request.Context())
+	frozen := &database.UsageLogInput{AccountID: 1}
+	snapshot.apply(frozen)
+	if frozen.ImagegenRequestID != input.ImagegenRequestID || frozen.TraceAttemptIndex != 2 || frozen.TraceHTTPStatus != http.StatusOK {
+		t.Fatalf("snapshot = %+v", frozen)
+	}
+	other := &database.UsageLogInput{AccountID: 2}
+	snapshot.apply(other)
+	if other.ImagegenRequestID != "" || other.TraceAttemptIndex != 0 {
+		t.Fatalf("trace leaked to another account: %+v", other)
 	}
 	before := input.RequestID
 	resetUpstreamRequestTrace(c)
 	ws := beginUpstreamTrace(c.Request.Context(), account, "", true)
-	ws(&http.Response{Header: http.Header{"Vendor-Trace": {"handshake-not-turn"}}})
+	ws(&http.Response{Header: http.Header{"Vendor-Trace": {"handshake-not-turn"}, "X-Codex-Imagegen-Request-Id": {"handshake-image-not-turn"}}})
 	input = &database.UsageLogInput{AccountID: 1}
 	populateUpstreamTrace(c, input)
-	if input.RequestID == before || input.UpstreamRequestID != "" || input.UpstreamProxyName != "unknown" {
+	if input.RequestID == before || input.UpstreamRequestID != "" || input.ImagegenRequestID != "" || input.UpstreamProxyName != "unknown" {
 		t.Fatalf("WS trace = %+v", input)
 	}
 }

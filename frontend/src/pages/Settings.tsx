@@ -2455,7 +2455,7 @@ function SettingsSectionIndex({
       <span aria-hidden="true" className="hidden h-3.5 w-px shrink-0 bg-border/70 sm:block" />
       <div
         className={cn(
-          'flex min-w-0 flex-1 items-center gap-1 overflow-x-auto py-0.5',
+          'flex min-w-0 flex-1 items-center gap-1 overflow-x-auto px-1 py-1 -mx-1 -my-1',
           '[-ms-overflow-style:none] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden',
         )}
       >
@@ -2483,7 +2483,7 @@ function SettingsSectionIndex({
                 />
               ) : null}
               <span
-                className={cn('relative z-10 shrink-0 transition-colors', active ? 'text-primary' : 'opacity-70')}
+                className={cn('relative z-10 inline-flex shrink-0 items-center transition-colors', active ? 'text-primary' : 'opacity-70')}
                 aria-hidden="true"
               >
                 {item.icon}
@@ -3106,6 +3106,7 @@ export default function Settings() {
       codex_plan_model_allowlists: cacheNormalized.codex_plan_model_allowlists ?? {},
       codex_model_auto_sync_mode: cacheNormalized.codex_model_auto_sync_mode ?? 'off',
       codex_images_main_model: cacheNormalized.codex_images_main_model ?? '',
+      codex_images_native_enabled: cacheNormalized.codex_images_native_enabled ?? false,
       codex_telemetry_enabled: cacheNormalized.codex_telemetry_enabled ?? false,
       codex_telemetry_timing_debug: cacheNormalized.codex_telemetry_timing_debug ?? false,
       import_usage_probe_enabled: cacheNormalized.import_usage_probe_enabled ?? true,
@@ -3273,6 +3274,7 @@ export default function Settings() {
     client_compat_mode: 'preserve',
     codex_min_cli_version: '0.160.0',
     codex_images_main_model: '',
+    codex_images_native_enabled: false,
     codex_cli_version_sync_enabled: true,
     codex_cli_version_sync_interval_hours: 12,
     codex_user_agent_config: '{}',
@@ -4586,7 +4588,7 @@ export default function Settings() {
               role="tablist"
               aria-label={t('settings.navLabel')}
               className={cn(
-                'flex min-w-0 flex-1 items-center gap-1 overflow-x-auto',
+                'flex min-w-0 flex-1 items-center gap-1 overflow-x-auto px-1 py-1 -mx-1 -my-1',
                 '[-ms-overflow-style:none] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden',
               )}
             >
@@ -4626,7 +4628,7 @@ export default function Settings() {
                       ) : null}
                       <span
                         className={cn(
-                          'relative z-10 shrink-0 transition-transform duration-150 [&_svg]:size-4',
+                          'relative z-10 inline-flex shrink-0 items-center transition-transform duration-150 [&_svg]:size-4',
                           active ? 'scale-[1.03] opacity-100' : 'opacity-80 group-hover:opacity-100',
                         )}
                       >
@@ -5999,6 +6001,13 @@ export default function Settings() {
                 </Link>
                 <SettingsCard title={t('chatgptWeb.nativeTitle')} description={t('settings.codexImagesDriverDesc')} icon={<ImageIcon className="size-4" />}>
                   <div className="space-y-4">
+                    <SettingField label={t('settings.codexImagesNative')} description={t('settings.codexImagesNativeDesc')} layout="row">
+                      <Switch
+                        aria-label={t('settings.codexImagesNative')}
+                        checked={settingsForm.codex_images_native_enabled}
+                        onCheckedChange={(checked) => autoSaveBooleanField('codex_images_native_enabled', checked)}
+                      />
+                    </SettingField>
                     <div className={SETTINGS_FIELD_GRID}>
                       <SettingField label={t('settings.codexImagesMainModel')} description={t('settings.codexImagesMainModelDesc')}>
                         <Select

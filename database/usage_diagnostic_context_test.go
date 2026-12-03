@@ -245,8 +245,8 @@ func TestUsageDiagnosticContextBatchBindsSQLite(t *testing.T) {
 	}
 	defer tx.Rollback()
 	batch := []usageLogEntry{
-		{StoreUsageLog: true, Model: "synthetic-first", StatusCode: 502, DiagnosticContext: `{"schema":2,"attempt":1}`, CreatedAt: time.Now()},
-		{StoreUsageLog: true, Model: "synthetic-second", StatusCode: 502, DiagnosticContext: `{"schema":2,"attempt":2}`, CreatedAt: time.Now()},
+		{StoreUsageLog: true, Model: "synthetic-first", StatusCode: 502, DiagnosticContext: `{"schema":2,"attempt":1}`, CreatedAt: time.Now(), UpstreamRoundIndex: 1},
+		{StoreUsageLog: true, Model: "synthetic-second", StatusCode: 502, DiagnosticContext: `{"schema":2,"attempt":2}`, CreatedAt: time.Now(), UpstreamRoundIndex: 2, ImageSentModel: "sent", ImageDriverModel: "driver", ImageReportedModel: "reported", ImagegenRequestID: "nested-id"},
 	}
 	// SQLite supports the PostgreSQL VALUES/RETURNING shape: exercise the actual
 	// multi-row placeholder offsets and argument order without a PostgreSQL connection.
@@ -262,11 +262,22 @@ func TestUsageDiagnosticContextBatchBindsSQLite(t *testing.T) {
 	}
 	for i, id := range ids {
 		var model, diagnostic string
-		if err := db.conn.QueryRowContext(ctx, `SELECT model, diagnostic_context FROM usage_logs WHERE id = $1`, id).Scan(&model, &diagnostic); err != nil {
+		var round int
+		var sent, driver, reported, nested sql.NullString
+		if err := db.conn.QueryRowContext(ctx, `SELECT model, diagnostic_context, upstream_round_index,
+			image_sent_model, image_driver_model, image_reported_model, imagegen_request_id
+			FROM usage_logs WHERE id = $1`, id).Scan(&model, &diagnostic, &round, &sent, &driver, &reported, &nested); err != nil {
 			t.Fatal(err)
 		}
-		if model != batch[i].Model || diagnostic != batch[i].DiagnosticContext {
-			t.Fatalf("batch row %d metadata mismatch: %s, %s", i, model, diagnostic)
+		want := batch[i]
+		if model != want.Model || diagnostic != want.DiagnosticContext || round != want.UpstreamRoundIndex {
+			t.Fatalf("batch row %d metadata mismatch: %s, %s, %d", i, model, diagnostic, round)
+		}
+		if sent.Valid != (want.ImageSentModel != "") || driver.Valid != (want.ImageDriverModel != "") ||
+			reported.Valid != (want.ImageReportedModel != "") || nested.Valid != (want.ImagegenRequestID != "") ||
+			sent.String != want.ImageSentModel || driver.String != want.ImageDriverModel ||
+			reported.String != want.ImageReportedModel || nested.String != want.ImagegenRequestID {
+			t.Fatalf("batch row %d image trace mismatch: %v %v %v %v", i, sent, driver, reported, nested)
 		}
 	}
 }

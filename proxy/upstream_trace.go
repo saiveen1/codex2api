@@ -15,11 +15,12 @@ import (
 
 type upstreamTraceContextKey struct{}
 type upstreamTraceAttempt struct {
-	round      upstreamRoundTiming
-	accountID  int64
-	requestID  string
-	proxy      auth.ProxyAuditLabel
-	diagnostic diagnosticAttempt
+	round             upstreamRoundTiming
+	accountID         int64
+	requestID         string
+	imagegenRequestID string
+	proxy             auth.ProxyAuditLabel
+	diagnostic        diagnosticAttempt
 	// upstreamTurnState 是上游响应回带的 X-Codex-Turn-State，空串表示没有。
 	upstreamTurnState string
 }
@@ -29,6 +30,7 @@ type upstreamTraceSnapshot struct {
 	RequestID         string
 	accountID         int64
 	UpstreamRequestID string
+	ImagegenRequestID string
 	Proxy             auth.ProxyAuditLabel
 	InjectedTurnState string
 	UpstreamTurnState string
@@ -48,6 +50,7 @@ func snapshotUpstreamTrace(ctx context.Context) upstreamTraceSnapshot {
 		result.accountID = a.current.accountID
 		result.round = a.current.round
 		result.UpstreamRequestID = a.current.requestID
+		result.ImagegenRequestID = a.current.imagegenRequestID
 		result.Proxy = a.current.proxy
 		result.UpstreamTurnState = a.current.upstreamTurnState
 		result.Diagnostic = a.current.diagnostic
@@ -59,6 +62,7 @@ func (s upstreamTraceSnapshot) apply(input *database.UsageLogInput) {
 	input.RequestID = s.RequestID
 	if s.accountID == input.AccountID {
 		input.UpstreamRequestID = s.UpstreamRequestID
+		input.ImagegenRequestID = s.ImagegenRequestID
 		input.UpstreamProxyID = s.Proxy.ID
 		input.UpstreamProxyName = s.Proxy.Name
 		input.InjectedTurnState = s.InjectedTurnState
@@ -193,6 +197,7 @@ func beginUpstreamTrace(ctx context.Context, account *auth.Account, proxyURL str
 		defer a.mu.Unlock()
 		if a.current == attempt {
 			attempt.requestID = id
+			attempt.imagegenRequestID = security.SafeTruncate(strings.TrimSpace(resp.Header.Get("X-Codex-Imagegen-Request-Id")), 128)
 			if turnState != "" {
 				attempt.upstreamTurnState = turnState
 			}
@@ -242,6 +247,7 @@ func populateUpstreamTrace(c *gin.Context, input *database.UsageLogInput) {
 	input.RequestID = a.requestID
 	if current := a.current; current != nil && current.accountID == input.AccountID {
 		input.UpstreamRequestID = current.requestID
+		input.ImagegenRequestID = current.imagegenRequestID
 		input.UpstreamProxyID = current.proxy.ID
 		input.UpstreamProxyName = current.proxy.Name
 		input.UpstreamTurnState = current.upstreamTurnState

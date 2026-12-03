@@ -232,12 +232,11 @@ Accept: application/json | text/event-stream
 x-goog-api-key: <google-api-key>
 ```
 
-It currently preserves the OpenAI Responses-style request body and injects:
+The model-based executor omits any `agent` selector and sets these fields on the normalized request:
 
 ```json
 {
   "model": "gemini-*",
-  "agent": "antigravity-preview-05-2026",
   "stream": true
 }
 ```

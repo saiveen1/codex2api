@@ -9771,6 +9771,7 @@ type settingsResponse struct {
 	GlobalRPM                           int    `json:"global_rpm"`
 	TestModel                           string `json:"test_model"`
 	CodexImagesMainModel                string `json:"codex_images_main_model"`
+	CodexImagesNativeEnabled            bool   `json:"codex_images_native_enabled"`
 	CodexImagesDefaultMainModel         string `json:"codex_images_default_main_model"`
 	TestContent                         string `json:"test_content"`
 	TestConcurrency                     int    `json:"test_concurrency"`
@@ -9984,6 +9985,7 @@ type updateSettingsReq struct {
 	GlobalRPM                           *int                             `json:"global_rpm"`
 	TestModel                           *string                          `json:"test_model"`
 	CodexImagesMainModel                *string                          `json:"codex_images_main_model"`
+	CodexImagesNativeEnabled            *bool                            `json:"codex_images_native_enabled"`
 	TestContent                         *string                          `json:"test_content"`
 	TestConcurrency                     *int                             `json:"test_concurrency"`
 	BackgroundRefreshIntervalMinutes    *int                             `json:"background_refresh_interval_minutes"`
@@ -10838,6 +10840,7 @@ func (h *Handler) GetSettings(c *gin.Context) {
 		GlobalRPM:                           h.rateLimiter.GetRPM(),
 		TestModel:                           h.store.GetTestModel(),
 		CodexImagesMainModel:                runtimeCfg.CodexImagesMainModel,
+		CodexImagesNativeEnabled:            runtimeCfg.CodexImagesNativeEnabled,
 		CodexImagesDefaultMainModel:         proxy.ImagesDefaultMainModel(),
 		TestContent:                         h.store.GetTestContent(),
 		TestConcurrency:                     h.store.GetTestConcurrency(),
@@ -11408,6 +11411,7 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 	persistedAutoResetCreditsBeforeExpiryMin := 60
 	persistedAutoActivate5hWindowEnabled := false
 	codexImagesMainModel := ""
+	codexImagesNativeEnabled := false
 	persistedUTLSShutdownTimeoutMinutes := database.NormalizeUTLSShutdownTimeoutMinutes(0)
 	modelsListReadMaxBytes := database.DefaultModelsListReadMaxBytes
 	sessionSlotBufferEnabled := h.store.SessionSlotBufferEnabled()
@@ -11434,6 +11438,7 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 		persistedAutoResetCreditsBeforeExpiryMin = existingSettings.AutoResetCreditsBeforeExpiryMin
 		persistedAutoActivate5hWindowEnabled = existingSettings.AutoActivate5hWindowEnabled
 		codexImagesMainModel = existingSettings.CodexImagesMainModel
+		codexImagesNativeEnabled = existingSettings.CodexImagesNativeEnabled
 		persistedUTLSShutdownTimeoutMinutes = database.NormalizeUTLSShutdownTimeoutMinutes(existingSettings.UTLSShutdownTimeoutMinutes)
 		modelsListReadMaxBytes = database.NormalizeModelsListReadMaxBytes(existingSettings.ModelsListReadMaxBytes)
 		sessionSlotBufferEnabled = existingSettings.SessionSlotBufferEnabled
@@ -11454,6 +11459,9 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 	}
 	if req.CodexImagesMainModel != nil {
 		codexImagesMainModel = *req.CodexImagesMainModel
+	}
+	if req.CodexImagesNativeEnabled != nil {
+		codexImagesNativeEnabled = *req.CodexImagesNativeEnabled
 	}
 	if req.SessionSlotBufferSeconds != nil {
 		sessionSlotBufferSeconds = database.NormalizeSessionSlotBufferSeconds(*req.SessionSlotBufferSeconds)
@@ -12546,6 +12554,7 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 		GlobalRPM:                           globalRPMToApply,
 		TestModel:                           h.store.GetTestModel(),
 		CodexImagesMainModel:                codexImagesMainModel,
+		CodexImagesNativeEnabled:            codexImagesNativeEnabled,
 		TestContent:                         h.store.GetTestContent(),
 		TestConcurrency:                     h.store.GetTestConcurrency(),
 		BackgroundQuietHours:                quietHours,
@@ -12702,8 +12711,8 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 			writeError(c, http.StatusInternalServerError, "保存防护设置失败，设置未生效："+err.Error())
 			return
 		}
-		if req.CodexImagesMainModel != nil {
-			writeError(c, http.StatusInternalServerError, "保存生图设置失败，文本驱动模型未生效")
+		if req.CodexImagesMainModel != nil || req.CodexImagesNativeEnabled != nil {
+			writeError(c, http.StatusInternalServerError, "保存生图设置失败，设置未生效")
 			return
 		}
 		if req.SessionSlotBufferEnabled != nil || req.SessionSlotBufferSeconds != nil {
@@ -12784,8 +12793,10 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 			log.Printf("设置已更新: session_slot_buffer_seconds = %d", sessionSlotBufferSeconds)
 		}
 		runtimeCfg.CodexImagesMainModel = codexImagesMainModel
+		runtimeCfg.CodexImagesNativeEnabled = codexImagesNativeEnabled
 		proxy.UpdateRuntimeSettings(func(current proxy.RuntimeSettings) proxy.RuntimeSettings {
 			current.CodexImagesMainModel = codexImagesMainModel
+			current.CodexImagesNativeEnabled = codexImagesNativeEnabled
 			return current
 		})
 		if req.SessionSlotBufferEnabled != nil {
@@ -12947,6 +12958,7 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 		GlobalRPM:                           h.rateLimiter.GetRPM(),
 		TestModel:                           h.store.GetTestModel(),
 		CodexImagesMainModel:                runtimeCfg.CodexImagesMainModel,
+		CodexImagesNativeEnabled:            runtimeCfg.CodexImagesNativeEnabled,
 		CodexImagesDefaultMainModel:         proxy.ImagesDefaultMainModel(),
 		TestContent:                         h.store.GetTestContent(),
 		TestConcurrency:                     h.store.GetTestConcurrency(),
