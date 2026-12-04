@@ -193,6 +193,7 @@ test('Web scheduling and key permissions persist across edit tabs', async t => {
     { view_enabled: false, reset_enabled: true },
     { view_enabled: false, reset_enabled: false },
   ])
+  await dialog.getByRole('tab', { name: '基本设置', exact: true }).click()
   const mode = dialog.getByRole('button', { name: 'Web 生图账号选择', exact: true })
   assert.match(await mode.innerText(), /优先用满/)
   await mode.click()
