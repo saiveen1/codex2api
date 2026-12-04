@@ -64,7 +64,7 @@ async function fixture(t, options = {}) {
     failures: { capabilities: options.capabilityFailures || 0, quota: options.quotaFailures || 0, groups: options.groupFailures || 0 },
     settings: { oauth_url: 'https://oauth.cala.lol', oauth_token_set: true, configured: true, auto_recovery_supported: true, auto_recovery_reason: '', max_jobs: 200, max_archived_jobs: 10000 },
     caps: { countries: ['auto', 'US'], environments: ['auto', 'custom_ua'], proxy_modes: ['system', 'custom'], workspace_policies: ['team_preferred'], max_batch_size: 100, max_upload_bytes: 1048576, features: { proxy_check: true, expected_identity_guard: true } },
-    proxyTests: [],
+    proxyTests: [], matchInputs: [], enrollInputs: [], matches: options.matches || { 'fixture@example.invalid': { status: 'matched', account_id: 42, credential_version: 'v1', recovery_epoch: 0 } }, enrollResult: options.enrollResult || { enabled: 1, queued: 0, already_enabled: 0, skipped: 0, rows: [{ account_id: 42, identifier: 'fixture@example.invalid', status: 'enabled' }] }, holdMatch: null, holdEnroll: null,
     quota: { total: 10, remaining: 9, reserved: 0, used: 1 }, groups: options.emptyGroups ? [] : [{ id: 1, name: '测试分组' }],
     recoveries: options.recoveries || [], disabledRecoveries: [], missingLookup: false,
     proxies: options.proxies || [{ id: 1, url: 'http://one-runtime.example.invalid:8080', label: '运行节点一', enabled: true, test_status: 'success', bound_count: 0, exclusive: false }, { id: 2, url: 'http://two-runtime.example.invalid:8080', label: '运行节点二', enabled: true, test_status: 'untested', bound_count: 0, exclusive: false }],
@@ -96,6 +96,20 @@ async function fixture(t, options = {}) {
     if (p === '/quota') return send(state.quota)
     if (p === '/groups') return send(state.groups)
     if (p === '/connections/test') return send({ oauth: { ok: true, capabilities: state.caps, quota: state.quota }, codex: { ok: true, groups: state.groups } })
+    if (p === '/recovery/matches') {
+      state.matchInputs.push(request.postDataJSON())
+      const snapshot = structuredClone(state.matches)
+      if (state.holdMatch) await state.holdMatch
+      return send(snapshot)
+    }
+    if (p === '/recovery/enroll') {
+      state.enrollInputs.push(request.postDataJSON())
+      if (state.holdEnroll) await state.holdEnroll
+      if (options.enrollFailure === 'network') return route.abort()
+      if (options.enrollFailure === 'server') return fail('enroll_failed', 503)
+      if (options.enrollFailure === 'unknown') return send({ unexpected: true })
+      return send(state.enrollResult)
+    }
     if (p === '/recovery') return send(state.recoveries)
     if (/^\/recovery\/\d+\/disable$/.test(p)) {
       const id = Number(p.split('/')[2]); state.disabledRecoveries.push(id)
@@ -151,6 +165,78 @@ async function prepare(page) {
   await page.getByRole('button', { name: '预检', exact: true }).click()
   await page.getByText(/^预检通过 ·/).waitFor()
 }
+
+async function matching(page) {
+  await ready(page)
+  await page.getByRole('button', { name: '匹配已有账号', exact: true }).click()
+  await page.getByLabel('账号材料', { exact: true }).fill(material)
+  await page.getByText(/匹配到 1 个可恢复/).waitFor()
+}
+
+test('matched enrollment sends exact material, locks controls and reports queued', async t => {
+  const { page, state } = await fixture(t, { enrollResult: { enabled: 1, queued: 1, already_enabled: 0, skipped: 0, rows: [{ account_id: 42, identifier: 'fixture@example.invalid', status: 'queued' }] } })
+  await matching(page)
+  assert.deepEqual(state.matchInputs[0], { identifiers: ['fixture@example.invalid'] })
+  let release
+  state.holdEnroll = new Promise(resolve => { release = resolve })
+  const button = page.getByRole('button', { name: '补材料并启用 401 恢复' })
+  await button.click()
+  await page.waitForFunction(() => document.querySelector('textarea[aria-label="账号材料"]')?.matches(':disabled'))
+  assert.equal(await button.isDisabled(), true)
+  assert.equal(await page.getByRole('button', { name: '退出匹配模式' }).isDisabled(), true)
+  assert.equal(await page.getByLabel('OAuth 地址').isDisabled(), true)
+  await button.evaluate(el => el.click())
+  assert.equal(state.enrollInputs.length, 1)
+  assert.deepEqual(state.enrollInputs[0], { accounts: [{ account_id: 42, credential_version: 'v1', recovery_epoch: 0, identifier: 'fixture@example.invalid', password: '  synthetic-password  ', totp_secret: 'JBSWY3DPEHPK3PXP' }] })
+  const recoveryRefresh = page.waitForResponse(response => new URL(response.url()).pathname.endsWith('/recovery'))
+  const jobsRefresh = page.waitForResponse(response => new URL(response.url()).pathname.endsWith('/jobs'))
+  release()
+  await Promise.all([recoveryRefresh, jobsRefresh])
+  await page.getByText('已启用 1 个，其中 1 个进入恢复队列 · 原已启用 0 个 · 跳过 0 个').waitFor()
+  assert.equal(await page.getByLabel('账号材料', { exact: true }).inputValue(), '')
+  assert.ok(state.requests.filter(r => r.path === '/recovery').length >= 2)
+  assert.ok(state.requests.filter(r => r.path === '/jobs').length >= 2)
+  assert.equal((await page.evaluate(() => JSON.stringify({ ...localStorage, ...sessionStorage }))).includes('synthetic-password'), false)
+})
+
+test('enrollment partial refusal retains material and displays the failed row', async t => {
+  const { page } = await fixture(t, { enrollResult: { enabled: 0, queued: 0, already_enabled: 0, skipped: 1, rows: [{ account_id: 42, identifier: 'fixture@example.invalid', status: 'account_changed' }] } })
+  await matching(page)
+  await page.getByRole('button', { name: '补材料并启用 401 恢复' }).click()
+  await page.getByText(/#42 · fixture@example.invalid · account_changed/).waitFor()
+  assert.equal(await page.getByLabel('账号材料', { exact: true }).inputValue(), material)
+})
+
+test('material edits and changed match status invalidate stale matches and zero candidates', async t => {
+  const { page, state } = await fixture(t)
+  await matching(page)
+  const button = page.getByRole('button', { name: '补材料并启用 401 恢复' })
+  let release
+  state.holdMatch = new Promise(resolve => { release = resolve })
+  const staleRequest = page.waitForRequest(request => request.url().endsWith('/recovery/matches'))
+  await page.getByRole('button', { name: '刷新匹配' }).click()
+  assert.equal(await button.isDisabled(), true)
+  await staleRequest
+  await page.getByLabel('账号材料', { exact: true }).fill(material.replace('synthetic-password', 'changed-password'))
+  state.matches = { 'fixture@example.invalid': { status: 'already_enabled', account_id: 42 } }
+  state.holdMatch = null
+  release()
+  await page.getByText(/其中 1 个已启用/).waitFor()
+  assert.equal(await button.isDisabled(), true)
+  assert.equal(state.enrollInputs.length, 0)
+})
+
+for (const failure of ['network', 'server', 'unknown']) test(`enrollment ${failure} preserves material and never retries`, async t => {
+  const { page, state } = await fixture(t, { enrollFailure: failure })
+  await matching(page)
+  const button = page.getByRole('button', { name: '补材料并启用 401 恢复' })
+  await button.click()
+  await page.getByText(/提交失败或结果未知/).waitFor()
+  assert.equal(await page.getByLabel('账号材料', { exact: true }).inputValue(), material)
+  assert.equal(await button.isDisabled(), true)
+  assert.equal(state.enrollInputs.length, 1)
+  assert.equal(await page.getByText(/已启用 \d+ 个，其中/).count(), 0)
+})
 
 test('initial load, full identifiers, preview invalidation, terminal reasons and archive', async t => {
   const { page, state } = await fixture(t)

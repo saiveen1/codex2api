@@ -3,13 +3,17 @@ package database
 import (
 	"context"
 	"strings"
+
+	"github.com/codex2api/internal/oauthgateway/service"
 )
 
 // OAuthGatewayMatch contains only the facts needed for the read-only admin view.
 // A matching identifier alone never proves control of the account.
 type OAuthGatewayMatch struct {
-	AccountID int64  `json:"account_id,omitempty"`
-	Status    string `json:"status"`
+	AccountID         int64  `json:"account_id,omitempty"`
+	Status            string `json:"status"`
+	CredentialVersion string `json:"credential_version,omitempty"`
+	RecoveryEpoch     int64  `json:"recovery_epoch"`
 }
 
 func (db *DB) MatchOAuthGatewayAccounts(ctx context.Context, identifiers []string) (map[string]OAuthGatewayMatch, error) {
@@ -45,8 +49,11 @@ func (db *DB) MatchOAuthGatewayAccounts(ctx context.Context, identifiers []strin
 			match.Status = "disabled"
 		} else {
 			row.Credentials = decodeCredentials(raw)
-			if _, err := OAuthRecoverySnapshot(&row); err != nil {
+			// Phone-only delivery cannot yet prove the identifier at recovery writeback.
+			if snap, err := OAuthRecoverySnapshot(&row); err != nil || strings.TrimSpace(row.GetCredential("email")) == "" {
 				match.Status = "unsupported"
+			} else {
+				match.CredentialVersion = service.RecoveryEnrollmentVersion(snap)
 			}
 		}
 		matches[key] = match

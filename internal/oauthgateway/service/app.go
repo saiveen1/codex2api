@@ -398,6 +398,11 @@ func (a *App) Create(in Input) (JobView, bool, error) {
 				incoming[account.Identifier] = true
 			}
 		}
+		for _, r := range s.Recoveries {
+			if r.Enabled && incoming[r.Material.Identifier] && (r.State == "pending" || r.State == "refreshing" || r.State == "recovering") {
+				return fault(409, "account_busy", "相同账号已在恢复队列中，请处理原任务。")
+			}
+		}
 		active := 0
 		for _, j := range s.Jobs {
 			if recovery != nil && j.Recovery != nil && recovery.AccountID == j.Recovery.AccountID && recoveryInFlight(j) {

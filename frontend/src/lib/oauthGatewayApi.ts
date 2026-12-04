@@ -7,7 +7,7 @@ export class GatewayError extends Error {
   }
 }
 export async function gatewayRequest<T>(path: string, method = 'GET', body?: unknown, signal?: AbortSignal): Promise<T> {
-  const createsJob = path === '/jobs' && method === 'POST'
+  const createsJob = method === 'POST' && (path === '/jobs' || path === '/recovery/enroll')
   const controller = new AbortController()
   const abort = () => controller.abort()
   signal?.addEventListener('abort', abort, { once: true })

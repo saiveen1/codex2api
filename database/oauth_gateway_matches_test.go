@@ -1,9 +1,16 @@
 package database
 
-import "testing"
+import (
+	"path/filepath"
+	"testing"
+)
 
 func TestMatchOAuthGatewayAccounts(t *testing.T) {
-	db := newOAuthGatewayStoreDB(t)
+	db, err := New("sqlite", filepath.Join(t.TempDir(), "matches.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
 	ctx := t.Context()
 	insert := func(email, workspace string) int64 {
 		t.Helper()
@@ -25,7 +32,7 @@ func TestMatchOAuthGatewayAccounts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(matches) != 4 || matches["one@example.invalid"] != (OAuthGatewayMatch{AccountID: id, Status: "matched"}) || matches["two@example.invalid"] != (OAuthGatewayMatch{Status: "ambiguous"}) || matches["gone@example.invalid"].Status != "not_found" || matches["incomplete@example.invalid"].Status != "unsupported" {
+	if len(matches) != 4 || matches["one@example.invalid"].AccountID != id || matches["one@example.invalid"].Status != "matched" || len(matches["one@example.invalid"].CredentialVersion) != 64 || matches["two@example.invalid"] != (OAuthGatewayMatch{Status: "ambiguous"}) || matches["gone@example.invalid"].Status != "not_found" || matches["incomplete@example.invalid"].Status != "unsupported" {
 		t.Fatalf("unexpected matches: %+v", matches)
 	}
 }

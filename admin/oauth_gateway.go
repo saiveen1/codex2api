@@ -206,13 +206,31 @@ func (h *Handler) handleOAuthGateway(c *gin.Context) {
 		}
 		var matches map[string]database.OAuthGatewayMatch
 		matches, err = h.db.MatchOAuthGatewayAccounts(ctx, input.Identifiers)
+		if err != nil {
+			break
+		}
+		var enrollment map[int64]service.EnrollmentState
+		enrollment, err = app.EnrollmentStates()
+		if err != nil {
+			break
+		}
 		for key, match := range matches {
-			if match.Status == "matched" && app.RecoveryEnabled(match.AccountID) {
+			match.RecoveryEpoch = enrollment[match.AccountID].Epoch
+			if match.Status == "matched" && enrollment[match.AccountID].Enabled {
 				match.Status = "already_enabled"
-				matches[key] = match
 			}
+			matches[key] = match
 		}
 		data = matches
+	case method == "POST" && path == "recovery/enroll":
+		var input service.EnrollmentInput
+		if !decodeOAuthGatewayJSON(c, &input) {
+			return
+		}
+		data, err = app.EnrollRecovery(ctx, input)
+		if err == nil {
+			h.invalidateAccountSnapshotCaches()
+		}
 	case method == "GET" && path == "recovery":
 		var entries []service.RecoveryView
 		entries, err = app.Recoveries()

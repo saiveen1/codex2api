@@ -216,6 +216,23 @@ func (a *App) DisableRecovery(id int64) error {
 	return err
 }
 
+func recoveryAccountBusy(j Job, id int64, identifier string) bool {
+	if !recoveryInFlight(j) && jobView(j).State != "needs_review" {
+		return false
+	}
+	if j.Recovery != nil && j.Recovery.AccountID == id {
+		return true
+	}
+	for _, g := range j.Groups {
+		for _, account := range g.Request.Accounts {
+			if strings.EqualFold(account.Identifier, identifier) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func recoveryInFlight(j Job) bool {
 	v := jobView(j)
 	return v.CanRefresh || v.CanRetryImport || v.Pending > 0
@@ -355,7 +372,7 @@ func (a *App) stepRecovery(ctx context.Context, state State) (bool, error) {
 		}
 		busy := false
 		for _, j := range state.Jobs {
-			if j.Recovery != nil && j.Recovery.AccountID == r.Snapshot.AccountID && recoveryInFlight(j) {
+			if recoveryAccountBusy(j, r.Snapshot.AccountID, r.Snapshot.Identifier) {
 				busy = true
 				break
 			}
@@ -474,7 +491,7 @@ func (a *App) startRecovery(ctx context.Context, target RecoveryTarget, r Recove
 	now := time.Now().UTC()
 	return a.store.Update(func(s *State) error {
 		for _, j := range s.Jobs {
-			if j.Recovery != nil && j.Recovery.AccountID == snap.AccountID && recoveryInFlight(j) {
+			if recoveryAccountBusy(j, snap.AccountID, snap.Identifier) {
 				return nil
 			}
 		}

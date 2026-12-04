@@ -10,7 +10,7 @@ import { api, PROXY_POOL_CHANGED, type ProxyRow, type ProxyTestResult } from '..
 import { ProxyPoolSelect } from '../components/ProxyPoolSelect'
 import { formatProxyDisplayURL, formatProxyIdentity, proxyIsUsable } from '../lib/accountProxyBinding'
 import { createSubmission, parseMaterial, withAccountRuntimeProxies, previewMatches, readPendingRequest, rememberPendingRequest, forgetPendingRequest, type Account, type GatewayInput, type Problem } from '../lib/oauthGateway'
-import { OAuthAccountMatches } from '../components/OAuthAccountMatches'
+import { OAuthAccountMatches, type EnrollResult } from '../components/OAuthAccountMatches'
 import { OAuthJobs, type Job } from '../components/OAuthJobs'
 import { gatewayRequest, GatewayError } from '../lib/oauthGatewayApi'
 import { COMMON_DISPLAY_TIMEZONES } from '../lib/displayTimezone'
@@ -86,6 +86,8 @@ export default function OAuthGateway({ embedded = false, active = true }: { embe
   const [runtimeProxies, setRuntimeProxies] = useState<ProxyRow[] | null>(null)
   const [accountRuntimeProxies, setAccountRuntimeProxies] = useState<Record<string, string>>({})
   const [matchMode, setMatchMode] = useState(false)
+  const [enrollBusy, setEnrollBusy] = useState(false)
+  const [enrollResult, setEnrollResult] = useState<EnrollResult | null>(null)
   const [saveCredentials, setSaveCredentials] = useState(false)
   const [pauseAutoDetection, setPauseAutoDetection] = useState(false)
   const [recoveryAccountID, setRecoveryAccountID] = useState('')
@@ -112,7 +114,7 @@ export default function OAuthGateway({ embedded = false, active = true }: { embe
   const busy = useRef(new Set<string>())
   const controller = useRef<AbortController | null>(null)
   const fileRef = useRef<HTMLInputElement>(null)
-  const formLocked = !!pending.submit || !!uncertain
+  const formLocked = !!pending.submit || !!uncertain || enrollBusy
   const setupBusy = !!(pending.settings || pending.save || pending.test || pending.capabilities || pending.quota || pending.groups)
   const configLocked = setupBusy || formLocked || !!pending.preview
   const settingsDirty = !!settings && (url.trim() !== settings.oauth_url || token !== '')
@@ -154,6 +156,7 @@ export default function OAuthGateway({ embedded = false, active = true }: { embe
   }
   const invalidate = () => {
     revisionRef.current++
+    setEnrollResult(null)
     setRevision(revisionRef.current)
     setPreview(null)
     if (hadPreview.current) setPreviewChanged(true)
@@ -216,11 +219,11 @@ export default function OAuthGateway({ embedded = false, active = true }: { embe
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
   useEffect(() => {
-    if (!pendingID && !uncertain) return
+    if (!pendingID && !uncertain && !enrollBusy) return
     const warn = (event: BeforeUnloadEvent) => { event.preventDefault() }
     window.addEventListener('beforeunload', warn)
     return () => window.removeEventListener('beforeunload', warn)
-  }, [pendingID, uncertain])
+  }, [pendingID, uncertain, enrollBusy])
   useEffect(() => {
     const abort = new AbortController(); let timer: ReturnType<typeof setTimeout> | undefined
     const poll = async () => {
@@ -254,7 +257,7 @@ export default function OAuthGateway({ embedded = false, active = true }: { embe
     invalidate()
   }
   const inputProblem = () => {
-    if (matchMode) return tr('Local matching only. No credentials are saved and recovery settings are unchanged.', '仅在本地匹配账号；不保管材料，不变更 401 恢复状态。')
+    if (matchMode) return tr('Matching mode does not create authorization jobs.', '匹配模式不创建授权任务。')
     if (uncertain) return tr('Resolve the original submission below before creating another job.', '先核查下方原请求，结果明确前不能创建新任务。')
     if (!settings) return tr('Load gateway settings first.', '请先读取网关设置；读取失败时使用上方重试。')
     if (!settings.configured) return tr('Save the gateway URL and customer CDK first.', '请先保存网关地址和客户 CDK。')
@@ -551,7 +554,8 @@ export default function OAuthGateway({ embedded = false, active = true }: { embe
       </fieldset>
       <div className="space-y-3 border-t border-border pt-4">
         <Button variant="outline" aria-pressed={matchMode} disabled={formLocked || !!retry || !!pending.preview || !settings?.auto_recovery_supported} onClick={() => { invalidate(); setMatchMode(!matchMode) }}>{matchMode ? tr('Exit matching mode', '退出匹配模式') : tr('Match existing accounts', '匹配已有账号')}</Button>
-        {matchMode && <OAuthAccountMatches identifiers={material.accounts.map(a => a.identifier)} error={material.error} zh={zh} />}
+        {matchMode && <OAuthAccountMatches accounts={material.accounts} error={material.error || errors.material || ''} zh={zh} revision={revision} locked={formLocked || setupBusy || settingsDirty || !settings?.configured || !!pending.preview} onBusy={setEnrollBusy} onSuccess={result => { if (result.skipped === 0) clearMaterial(); else invalidate(); setEnrollResult(result); setArchived(false); setReload(n => n + 1) }} />}
+        {matchMode && enrollResult && <div role="status" className="space-y-1 rounded-md border border-border p-3 text-sm"><p>{tr(`Enabled ${enrollResult.enabled}, including ${enrollResult.queued} queued for recovery · Already enabled ${enrollResult.already_enabled} · Skipped ${enrollResult.skipped}`, `已启用 ${enrollResult.enabled} 个，其中 ${enrollResult.queued} 个进入恢复队列 · 原已启用 ${enrollResult.already_enabled} 个 · 跳过 ${enrollResult.skipped} 个`)}</p>{enrollResult.rows.filter(row => !['enabled', 'queued', 'already_enabled'].includes(row.status)).map((row, i) => <p className="break-all" key={i}>#{row.account_id} · {row.identifier} · {row.status}</p>)}</div>}
         <p id="oauth-submit-reason" role="status" className="break-words text-sm">{submitReason || tr('Preview passed. Create one job to begin authorization.', '预检通过，可以创建授权任务。')}</p>
         <div className="flex flex-wrap gap-2"><Button variant="outline" disabled={!!previewReason} aria-describedby="oauth-submit-reason" onClick={checkPreview}>{pending.preview ? tr('Checking…', '预检中…') : tr('Preview', '预检')}</Button><Button disabled={!!submitReason} aria-describedby="oauth-submit-reason" onClick={submit}>{pending.submit ? tr('Submitting…', '提交中…') : repairing ? tr('Authorize and repair this account', '授权并修复原账号') : tr('Create authorization job', '创建授权任务')}</Button></div>
         {showError('preview')}{showError('submit')}

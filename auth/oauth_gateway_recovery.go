@@ -31,7 +31,8 @@ func (s *Store) OAuthRecoveryProtected(id int64) bool {
 	return hooks != nil && hooks.Enabled != nil && hooks.Enabled(id)
 }
 
-func recoveryDenied(body string) bool {
+// OAuthRecoveryDenied excludes account bans, challenges and non-account auth failures.
+func OAuthRecoveryDenied(body string) bool {
 	body = strings.ToLower(body)
 	for _, word := range []string{"missing_scope", "deactivated", "suspended", "banned", "account_disabled", "workspace_disabled", "phone", "verification", "verify", "captcha", "challenge", "invalid_client", "unauthorized_client", "access_denied", "proxy_authentication", "gateway_auth"} {
 		if strings.Contains(body, word) {
@@ -43,7 +44,7 @@ func recoveryDenied(body string) bool {
 
 // A bare HTTP status or arbitrary text containing "401" is not credential proof.
 func IsOAuthRecoveryUnauthorized(status int, body []byte) bool {
-	if status != http.StatusUnauthorized || len(body) > 1<<20 || recoveryDenied(string(body)) {
+	if status != http.StatusUnauthorized || len(body) > 1<<20 || OAuthRecoveryDenied(string(body)) {
 		return false
 	}
 	switch oauthRejectionCode(body) {
@@ -85,7 +86,7 @@ func IsOAuthRecoveryRefreshFailure(err error) bool {
 		return false
 	}
 	var remote *oauthRefreshHTTPError
-	if !errors.As(err, &remote) || (remote.status != 400 && remote.status != 401) || recoveryDenied(remote.body) {
+	if !errors.As(err, &remote) || (remote.status != 400 && remote.status != 401) || OAuthRecoveryDenied(remote.body) {
 		return false
 	}
 	switch remote.code {
