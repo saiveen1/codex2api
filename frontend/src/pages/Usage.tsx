@@ -885,8 +885,8 @@ function UsageStatusCode({ log, diagnostic, onFilterStatus, onSearchRequest }: {
   const triggerClass = 'min-h-8 max-w-full rounded-md px-1 text-left transition-colors hover:bg-accent active:bg-muted focus-visible:outline-2 focus-visible:outline-ring motion-reduce:transition-none'
   if (!diagnostic.failed) return <span className="inline-flex flex-wrap items-center gap-1">
     <button type="button" className={triggerClass} onClick={onFilterStatus} title={t('usage.filterByStatus', { status: code })}>{badge}</button>
-    {diagnostic.hasSelection && <DiagnosticDetailsButton log={log} onSearchRequest={onSearchRequest} trigger={
-      <Button type="button" size="xs" variant="ghost">{t('accounts.selectionDetails')}</Button>
+    {(diagnostic.hasSelection || diagnostic.hasPromptCache) && <DiagnosticDetailsButton log={log} onSearchRequest={onSearchRequest} trigger={
+      <Button type="button" size="xs" variant="ghost">{diagnostic.hasPromptCache ? '诊断详情' : t('accounts.selectionDetails')}</Button>
     } />}
   </span>
   return <DiagnosticDetailsButton log={log} onSearchRequest={onSearchRequest} trigger={

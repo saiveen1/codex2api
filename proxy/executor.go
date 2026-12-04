@@ -1490,6 +1490,7 @@ type requestSessionIdentity struct {
 	affinityID            string
 	upstreamSeed          string
 	explicitUpstreamID    string
+	upstreamIDSource      string
 	hasDownstreamAffinity bool
 	hasRequestFingerprint bool
 }
@@ -1516,7 +1517,7 @@ func ResolveSessionID(headers http.Header, body []byte) string {
 
 func resolveRequestSessionIdentity(headers http.Header, body []byte) requestSessionIdentity {
 	hasEngineFingerprint := EvaluateEngineFingerprint(headers, body, nil)
-	explicitID := ResolveExplicitSessionID(headers, body)
+	explicitID, source := resolveExplicitSessionID(headers, body)
 	upstreamSeed := explicitID
 	if upstreamSeed == "" {
 		upstreamSeed = deriveContentSessionSeed(body)
@@ -1547,6 +1548,7 @@ func resolveRequestSessionIdentity(headers http.Header, body []byte) requestSess
 			affinityID:            affinityID,
 			upstreamSeed:          upstreamSeed,
 			explicitUpstreamID:    explicitID,
+			upstreamIDSource:      source,
 			hasDownstreamAffinity: true,
 			hasRequestFingerprint: true,
 		}
@@ -1555,6 +1557,7 @@ func resolveRequestSessionIdentity(headers http.Header, body []byte) requestSess
 		affinityID:            affinityID,
 		upstreamSeed:          upstreamSeed,
 		explicitUpstreamID:    explicitID,
+		upstreamIDSource:      source,
 		hasRequestFingerprint: hasEngineFingerprint,
 	}
 }
@@ -1572,13 +1575,18 @@ func resolveDownstreamAffinityID(headers http.Header) string {
 }
 
 func ResolveExplicitSessionID(headers http.Header, body []byte) string {
+	id, _ := resolveExplicitSessionID(headers, body)
+	return id
+}
+
+func resolveExplicitSessionID(headers http.Header, body []byte) (id, source string) {
 	if headers != nil {
 		// 注意：Codex CLI 发的是连字符头 session-id / conversation-id（HTTP/2 全小写，
 		// 服务端规范化成 Session-Id / Conversation-Id），与旧的下划线写法 Session_id 不同，
 		// 两种都要认，否则取不到显式会话 id、affinity 只能退回内容种子。
 		for _, key := range []string{"Session-Id", "Session_id", "Conversation-Id", "Conversation_id", "Idempotency-Key"} {
 			if v := strings.TrimSpace(headers.Get(key)); v != "" {
-				return v
+				return v, "header"
 			}
 		}
 		// opencode 等第三方 CLI 客户端用 x-session-id / x-session-affinity 标识会话
@@ -1586,16 +1594,16 @@ func ResolveExplicitSessionID(headers http.Header, body []byte) string {
 		// UUIDv7）。优先级低于既有显式头，高于 body prompt_cache_key。
 		for _, key := range []string{"X-Session-Id", "X-Session-Affinity"} {
 			if v := strings.TrimSpace(headers.Get(key)); v != "" {
-				return v
+				return v, "header"
 			}
 		}
 	}
 	// 没有显式会话头时，从 body 的 prompt_cache_key 提取。
 	if v := strings.TrimSpace(gjson.GetBytes(body, "prompt_cache_key").String()); v != "" {
-		return v
+		return v, "body"
 	}
 
-	return ""
+	return "", "gateway"
 }
 
 const statelessWebsocketSessionPrefix = "stateless-"

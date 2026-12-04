@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/gin-gonic/gin"
 	"github.com/klauspost/compress/zstd"
 	"github.com/tidwall/gjson"
 )
@@ -22,6 +23,7 @@ func noteDiagnosticHTTPRequest(req *http.Request) {
 		encoding = "identity"
 	}
 	capture := "decoded_transport"
+	var jsonBody []byte
 	shape := &diagnosticRequestShape{Bytes: int(req.ContentLength), Inspection: "unavailable"}
 	if encoding != "identity" && encoding != "zstd" && encoding != "gzip" {
 		encoding, capture, shape.Inspection = "other", "unsupported_encoding", "unsupported_encoding"
@@ -70,14 +72,26 @@ func noteDiagnosticHTTPRequest(req *http.Request) {
 					shape = &diagnosticRequestShape{Bytes: len(body), Inspection: "non_json_body", Fingerprint: diagnosticFingerprint(string(body))}
 				} else {
 					shape = summarizeDiagnosticRequest(body)
+					jsonBody = body
 				}
 			}
 		}
 	}
-	setDiagnosticRequest(req.Context(), req.ContentLength, encoding, capture, shape)
+	setDiagnosticRequest(req.Context(), req.ContentLength, encoding, capture, shape, jsonBody)
 }
 
-func setDiagnosticRequest(ctx context.Context, wireBytes int64, encoding, capture string, shape *diagnosticRequestShape) {
+func resolveTracedCodexRequestSession(c *gin.Context, identityBody, inboundBody []byte) requestSessionIdentity {
+	identity := resolveRequestSessionIdentity(c.Request.Header, identityBody)
+	if a := upstreamTraceFromContext(c.Request.Context()); a != nil {
+		key := gjson.GetBytes(inboundBody, "prompt_cache_key")
+		a.mu.Lock()
+		a.codexCacheIngress = diagnosticPromptCache{Source: identity.upstreamIDSource, InboundBodyKey: key.Type == gjson.String && strings.TrimSpace(key.Str) != ""}
+		a.mu.Unlock()
+	}
+	return identity
+}
+
+func setDiagnosticRequest(ctx context.Context, wireBytes int64, encoding, capture string, shape *diagnosticRequestShape, jsonBody []byte) {
 	a := upstreamTraceFromContext(ctx)
 	if a == nil {
 		return
@@ -88,6 +102,15 @@ func setDiagnosticRequest(ctx context.Context, wireBytes int64, encoding, captur
 		a.current.diagnostic.RequestEncoding = encoding
 		a.current.diagnostic.RequestCapture = capture
 		a.current.diagnostic.Request = shape
+		if pc := a.current.diagnostic.PromptCache; pc != nil && shape.Inspection == "complete" {
+			observed := *pc
+			observed.OutboundObserved = true
+			observed.OutboundKeyFingerprint = ""
+			if key := gjson.GetBytes(jsonBody, "prompt_cache_key"); key.Type == gjson.String && key.Str != "" {
+				observed.OutboundKeyFingerprint = diagnosticFingerprint("codex-prompt-cache:" + key.Str)
+			}
+			a.current.diagnostic.PromptCache = &observed
+		}
 	}
 	a.mu.Unlock()
 }
@@ -98,7 +121,7 @@ func RecordDiagnosticWebsocketRequest(ctx context.Context, body []byte) {
 	if upstreamTraceFromContext(ctx) == nil {
 		return
 	}
-	setDiagnosticRequest(ctx, int64(len(body)), "websocket", "websocket_frame", summarizeDiagnosticRequest(body))
+	setDiagnosticRequest(ctx, int64(len(body)), "websocket", "websocket_frame", summarizeDiagnosticRequest(body), body)
 }
 
 func noteDiagnosticStreamEvent(ctx context.Context, event string, body []byte) {

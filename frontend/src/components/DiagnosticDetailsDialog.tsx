@@ -18,6 +18,7 @@ import {
   getDiagnosticRequestScopes,
   getDispatchDecision,
   getErrorAttempt,
+  getPromptCacheDiagnostic,
   getSelectionReason,
   getWSBusyEvidence,
   usageDiagnosticStatus,
@@ -493,6 +494,7 @@ function DiagnosticDetailsContent({ log, actions }: { log: UsageLog; actions: Re
 
   const event = parsed.event
   const selection = getSelectionReason(event)
+  const promptCache = getPromptCacheDiagnostic(event)
   const busy = getWSBusyEvidence(event)
   const attempt = diagnosticRecord(event.attempt)
   const error = getDiagnosticError(event)
@@ -535,6 +537,14 @@ function DiagnosticDetailsContent({ log, actions }: { log: UsageLog; actions: Re
         <p>{log.attempt_index > 0 ? t('accounts.selectedAttempt', { index: log.attempt_index, id: log.account_id }) : t('opsErrors.accountReference', { id: log.account_id })}</p>
         {log.attempt_index > 1 && <p className="text-xs text-muted-foreground">{t('accounts.selectionCompare')}</p>}
       </section>}
+      {promptCache && <DetailSection title="提示词缓存会话 / prompt cache session">
+        <div className="space-y-2">
+          <DetailRow label="会话标识来源" value={{ header: '请求头', body: '请求体 prompt_cache_key', gateway: '网关兜底（未解析到显式标识）' }[promptCache.source]} />
+          {promptCache.inboundBodyKey !== undefined && <DetailRow label="入站请求体携带缓存键" value={promptCache.inboundBodyKey ? '是' : '否'} />}
+          <DetailRow label="出站缓存键指纹" value={promptCache.fingerprint ?? (promptCache.observed ? '未见有效缓存键' : '未采集')} mono />
+          <DetailRow label="上游返回缓存 token" value={log.cached_tokens} />
+        </div>
+      </DetailSection>}
       {actions}
 
       {(captureExplanation || attemptCaptureExplanation) ? (

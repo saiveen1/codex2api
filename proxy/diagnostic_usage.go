@@ -21,12 +21,13 @@ func compactDiagnosticRequest(s *diagnosticRequestShape) *diagnosticRequestShape
 	return &copy
 }
 
-func encodeUsageResponseTiming(timing *database.UsageResponseTiming, captureStatus string) string {
+func encodeUsageResponseTiming(timing *database.UsageResponseTiming, captureStatus string, promptCache *diagnosticPromptCache) string {
 	data, _ := json.Marshal(struct {
 		Schema        int                           `json:"schema"`
 		CaptureStatus string                        `json:"capture_status,omitempty"`
-		Timing        *database.UsageResponseTiming `json:"response_timing"`
-	}{2, captureStatus, timing})
+		Timing        *database.UsageResponseTiming `json:"response_timing,omitempty"`
+		PromptCache   *diagnosticPromptCache        `json:"prompt_cache,omitempty"`
+	}{2, captureStatus, timing, promptCache})
 	return string(data)
 }
 
@@ -77,8 +78,8 @@ func encodeDiagnosticEvent(e diagnosticEvent) string {
 		e.Error.EvidenceTruncated, e.Attempt.Error.EvidenceTruncated = true, true
 		data, _ = json.Marshal(e)
 	}
-	if len(data) > database.MaxUsageDiagnosticContextBytes && e.ResponseTiming != nil {
-		return encodeUsageResponseTiming(e.ResponseTiming, "size_limit")
+	if len(data) > database.MaxUsageDiagnosticContextBytes && (e.ResponseTiming != nil || e.Attempt.PromptCache != nil) {
+		return encodeUsageResponseTiming(e.ResponseTiming, "size_limit", e.Attempt.PromptCache)
 	}
 	return database.NormalizeUsageDiagnosticContext(string(data))
 }
@@ -88,7 +89,7 @@ func writeDiagnosticEvent(e diagnosticEvent) {
 }
 
 func applyDiagnosticTraceSnapshot(s upstreamTraceSnapshot, input *database.UsageLogInput) {
-	if input.StatusCode < 400 && input.ErrorMessage == "" && input.UpstreamErrorKind == "" {
+	if input.StatusCode < 400 && input.ErrorMessage == "" && input.UpstreamErrorKind == "" && s.Diagnostic.PromptCache == nil {
 		return
 	}
 	input.DiagnosticContext = encodeDiagnosticEvent(diagnosticEvent{Schema: 2, RequestID: s.RequestID, ParentRequestID: diagnosticID(s.ParentRequestID), AccountID: s.accountID, UpstreamRequestID: diagnosticID(s.UpstreamRequestID), ProxyID: s.Proxy.ID, Attempt: s.Diagnostic, Error: s.Diagnostic.Error})

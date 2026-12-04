@@ -4348,7 +4348,7 @@ func (h *Handler) Responses(c *gin.Context) {
 	pin := pinnedAccountDispatchForRequest(c)
 	continuousRetryPolicy := pin.continuousRetryPolicy(continuousRetryPolicyForCall(nil))
 	rememberContinuousRetryPolicyForRequest(c, continuousRetryPolicy)
-	sessionIdentity := resolveRequestSessionIdentity(c.Request.Header, rawBody)
+	sessionIdentity := resolveTracedCodexRequestSession(c, rawBody, rawBody)
 	apiKeyID := requestAPIKeyID(c)
 	affinityKey := sessionAffinityKey(sessionIdentity.affinityID, apiKeyID)
 	turnContinuation := codexTurnContinuationToken(c.Request.Header, rawBody) != ""
@@ -6647,7 +6647,7 @@ func (h *Handler) ResponsesCompact(c *gin.Context) {
 	stopRetryKeepalive := installContinuousRetryHTTPInformationalKeepalive(c)
 	defer stopRetryKeepalive()
 	activateContinuousRetryKeepalive(c.Request.Context())
-	sessionIdentity := resolveRequestSessionIdentity(c.Request.Header, rawBody)
+	sessionIdentity := resolveTracedCodexRequestSession(c, rawBody, rawBody)
 	apiKeyID := requestAPIKeyID(c)
 	affinityKey := sessionAffinityKey(sessionIdentity.affinityID, apiKeyID)
 	reasoningEffort := extractReasoningEffort(rawBody)
@@ -7614,7 +7614,7 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 	defer stopRetryKeepalive()
 	activateContinuousRetryKeepalive(c.Request.Context())
 
-	sessionIdentity := resolveRequestSessionIdentity(c.Request.Header, codexBody)
+	sessionIdentity := resolveTracedCodexRequestSession(c, codexBody, rawBody)
 	if pin == nil {
 		accountFilter = applyAffinityGroupRouting(c, sessionIdentity, accountFilter)
 	}

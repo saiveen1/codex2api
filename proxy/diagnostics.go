@@ -19,6 +19,13 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
+type diagnosticPromptCache struct {
+	Source                 string `json:"source"`
+	InboundBodyKey         bool   `json:"inbound_body_key"`
+	OutboundObserved       bool   `json:"outbound_observed"`
+	OutboundKeyFingerprint string `json:"outbound_key_fingerprint,omitempty"`
+}
+
 type diagnosticAttempt struct {
 	Index           int                     `json:"index"`
 	HTTPStatus      int                     `json:"http_status,omitempty"`
@@ -29,6 +36,7 @@ type diagnosticAttempt struct {
 	RequestCapture  string                  `json:"request_capture,omitempty"`
 	RequestBytes    int64                   `json:"request_bytes"`
 	Request         *diagnosticRequestShape `json:"request,omitempty"`
+	PromptCache     *diagnosticPromptCache  `json:"prompt_cache,omitempty"`
 	Error           diagnosticError         `json:"error"`
 }
 
@@ -197,8 +205,12 @@ func logUsageDiagnostic(c *gin.Context, input *database.UsageLogInput) {
 		a.diagnosticFailed = true
 	}
 	currentAttempt := 0
+	var promptCache *diagnosticPromptCache
 	if a.current != nil {
 		currentAttempt = a.current.diagnostic.Index
+		if !input.HiddenContinuationRound && input.TraceAttemptIndex == currentAttempt && a.current.accountID == input.AccountID {
+			promptCache = a.current.diagnostic.PromptCache
+		}
 	}
 	if !input.IsRetryAttempt && input.TraceAttemptIndex == currentAttempt {
 		a.diagnosticOutcome = input.StatusCode
@@ -209,8 +221,14 @@ func logUsageDiagnostic(c *gin.Context, input *database.UsageLogInput) {
 	}
 	a.mu.Unlock()
 	if !failed && !previousFailure {
-		if input.ResponseTiming != nil {
-			input.DiagnosticContext = encodeUsageResponseTiming(input.ResponseTiming, "")
+		if input.HiddenContinuationRound && input.DiagnosticContext != "" {
+			var held diagnosticEvent
+			if json.Unmarshal([]byte(input.DiagnosticContext), &held) == nil {
+				promptCache = held.Attempt.PromptCache
+			}
+		}
+		if input.ResponseTiming != nil || promptCache != nil {
+			input.DiagnosticContext = encodeUsageResponseTiming(input.ResponseTiming, "", promptCache)
 		}
 		return
 	}

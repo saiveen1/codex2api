@@ -11,6 +11,7 @@ import {
   getDiagnosticError,
   getDiagnosticRequestScopes,
   getErrorAttempt,
+  getPromptCacheDiagnostic,
   parseDiagnosticContext,
   getUsageResponseTiming,
   getSelectionReason,
@@ -118,6 +119,17 @@ test('only observed account selection is displayed, independently of attempt and
     assert.deepEqual(usageDiagnosticStatus({ status_code: 200, diagnostic_context: JSON.stringify(event) }), { failed: false })
   }
 });
+
+test('prompt cache diagnostics open for successful requests and reject raw identifiers', () => {
+  const fingerprint = 'ab'.repeat(12)
+  const cache = { source: 'header', inbound_body_key: false, outbound_observed: true, outbound_key_fingerprint: fingerprint }
+  assert.deepEqual(getPromptCacheDiagnostic({ prompt_cache: cache }), { source: 'header', inboundBodyKey: false, observed: true, fingerprint })
+  assert.deepEqual(getPromptCacheDiagnostic({ attempt: { prompt_cache: { ...cache, source: 'body' } } }), { source: 'body', inboundBodyKey: false, observed: true, fingerprint })
+  assert.deepEqual(getPromptCacheDiagnostic({ prompt_cache: { ...cache, outbound_observed: false } }), { source: 'header', inboundBodyKey: false, observed: false, fingerprint: undefined })
+  assert.equal(getPromptCacheDiagnostic({ prompt_cache: { ...cache, outbound_key_fingerprint: 'raw-session-id' } }).fingerprint, undefined)
+  assert.equal(getPromptCacheDiagnostic({ prompt_cache: { ...cache, source: 'unknown' } }), undefined)
+  assert.deepEqual(usageDiagnosticStatus({ status_code: 200, diagnostic_context: JSON.stringify({ prompt_cache: cache }) }), { failed: false, hasPromptCache: true })
+})
 
 test('generic, omitted, and unavailable evidence retain their distinct meanings', () => {
   assert.match(

@@ -270,6 +270,20 @@ export function getWSBusyEvidence(event: DiagnosticRecord) {
   }
 }
 
+export function getPromptCacheDiagnostic(event: DiagnosticRecord) {
+  const cache = diagnosticRecord(event.prompt_cache) ?? diagnosticRecord(diagnosticRecord(event.attempt)?.prompt_cache)
+  const source = cache?.source
+  if (source !== 'header' && source !== 'body' && source !== 'gateway') return undefined
+  const fingerprint = cache?.outbound_key_fingerprint
+  const observed = cache?.outbound_observed === true
+  return {
+    source,
+    inboundBodyKey: diagnosticBoolean(cache?.inbound_body_key),
+    observed,
+    fingerprint: observed && typeof fingerprint === 'string' && /^[0-9a-f]{24}$/.test(fingerprint) ? fingerprint : undefined,
+  }
+}
+
 export function getSelectionReason(event: DiagnosticRecord) {
   const reason = event.selection_reason
   return reason === 'fresh' || reason === 'affinity' || reason === 'continuation' || reason === 'overflow' || reason === 'pinned' || reason === 'retained_http_fallback' ? reason : undefined
@@ -303,9 +317,11 @@ export function usageDiagnosticStatus(
   const failed = log.status_code >= 400 || (outcomeStatus ?? 0) >= 400
     || event?.outcome === 'failure' || event?.outcome === 'error'
     || Boolean(log.error_message?.trim() || log.upstream_error_kind?.trim())
-  if (!failed) return event && getSelectionReason(event)
-    ? { failed: false as const, hasSelection: true as const }
-    : { failed: false as const }
+  if (!failed) {
+    if (event && getPromptCacheDiagnostic(event)) return { failed: false as const, hasPromptCache: true as const }
+    if (event && getSelectionReason(event)) return { failed: false as const, hasSelection: true as const }
+    return { failed: false as const }
+  }
   const failure = (label: string) => ({ failed: true as const, label, httpStatus: diagnosticNumber(event?.downstream_http_status) ?? log.status_code })
   if (log.upstream_error_kind === 'ws_busy_acquire' || diagnosticRecord(event?.attempt)?.transport === 'ws_busy_acquire') return failure('网关 WS 连接等待超时')
   if (!event) return failure(parsed.state === 'legacy' ? '历史未采集' : '诊断详情不可读')

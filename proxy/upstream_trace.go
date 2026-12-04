@@ -86,6 +86,7 @@ type upstreamTraceAudit struct {
 	diagnosticFinal       string
 	diagnosticDB          *database.DB
 	diagnosticUsageLogged bool
+	codexCacheIngress     diagnosticPromptCache
 	dispatchDecision      *dispatchDecision
 	dispatchStream        bool
 }
@@ -164,6 +165,10 @@ func beginUpstreamTrace(ctx context.Context, account *auth.Account, proxyURL str
 	a.mu.Lock()
 	a.attempts++
 	attempt.diagnostic = diagnosticAttempt{Index: a.attempts, RequestBytes: -1, Error: diagnosticError{Detail: "unavailable"}}
+	if attempt.round.codex && a.codexCacheIngress.Source != "" {
+		cache := a.codexCacheIngress
+		attempt.diagnostic.PromptCache = &cache
+	}
 	attempt.diagnostic.Protocol = "http"
 	if ws {
 		attempt.diagnostic.Protocol = "websocket"
