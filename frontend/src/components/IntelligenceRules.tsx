@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from "react";
+import { useId, useState, type ReactNode } from "react";
 import { ArrowDown, ArrowUp, Plus, Trash2 } from "lucide-react";
 import {
   intelligenceActionMovesGroups, intelligenceActionOptions, intelligenceChannels, intelligenceRuleError, intelligenceRuleNumbers,
@@ -25,6 +25,8 @@ export default function IntelligenceRules({ settings, saved, groups, onChange, d
   settings: IntelligenceSettings; saved: IntelligenceSettings | null; groups: IntelligenceGroup[];
   onChange: (rules: IntelligenceRule[]) => void; disabled: boolean; dirty: boolean;
 }) {
+  const modelID = useId();
+  const modelHintID = `${modelID}-hint`;
   const [editor, setEditor] = useState<string>();
   const [preview, setPreview] = useState<string>();
   const rules = settings.rules ?? [];
@@ -94,7 +96,11 @@ export default function IntelligenceRules({ settings, saved, groups, onChange, d
               <span className="text-xs text-muted-foreground">跳过异常或不可调度账号；不影响手动检测和已处置账号的恢复复检。</span>
             </Field>
             <p className="col-span-full text-xs text-muted-foreground">以下参数留空时继承全局配置。</p>
-            <Field label="检测模型"><textarea rows={2} className="w-full rounded-md border border-input bg-transparent px-3 py-2 text-sm outline-none focus-visible:ring-2 focus-visible:ring-ring" value={rule.model ?? ""} placeholder="留空继承来源模型" onChange={e => patch({ model: e.target.value })} /><span className="text-xs text-muted-foreground">多个模型按优先顺序填写，以英文逗号、中文逗号或换行分隔；留空继承来源配置。</span></Field>
+            <div className="flex min-w-0 flex-col gap-2 text-sm">
+              <label htmlFor={modelID} className="font-medium">检测模型</label>
+              <textarea id={modelID} aria-describedby={modelHintID} rows={2} className="w-full rounded-md border border-input bg-transparent px-3 py-2 text-sm outline-none focus-visible:ring-2 focus-visible:ring-ring" value={rule.model ?? ""} placeholder="留空继承来源模型" onChange={e => patch({ model: e.target.value })} />
+              <span id={modelHintID} className="text-xs text-muted-foreground">多个模型按优先顺序填写，以英文逗号、中文逗号或换行分隔；留空继承来源配置。</span>
+            </div>
             {rule.channel === "codex" && <Field label="推理强度"><Select aria-label="推理强度" value={rule.reasoning_effort ?? ""} options={[inherit, ...choices({ none: "none", minimal: "minimal", low: "low", medium: "medium", high: "high", xhigh: "xhigh", max: "max", ultra: "ultra" })]} onValueChange={v => patch({ reasoning_effort: v || undefined })} /></Field>}
             <Field label="判断方式"><Select aria-label="判断方式" value={rule.judge_mode ?? ""} options={[inherit, ...choices({ answer: "仅答案", latency: "仅耗时", both: "答案和耗时均满足" })]} onValueChange={v => patch({ judge_mode: (v || undefined) as IntelligenceRule["judge_mode"] })} /></Field>
             {intelligenceRuleNumbers.map(([key, label, max]) => <Field key={key} label={label}>

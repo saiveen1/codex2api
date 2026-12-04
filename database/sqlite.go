@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -39,7 +40,9 @@ func sqliteConnectDSN(dsn string) string {
 		return dsn + sep + q.Encode()
 	}
 
-	return "file:" + dsn + "?" + q.Encode()
+	// A plain filename is not a URI: e.g. a subtest's #00 must not truncate the path.
+	path := url.URL{Path: filepath.ToSlash(dsn)}
+	return "file:" + path.EscapedPath() + "?" + q.Encode()
 }
 
 func applySQLiteConnLimits(conn *sql.DB, n int) {

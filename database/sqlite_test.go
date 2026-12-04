@@ -26,6 +26,32 @@ func TestNewSQLiteInitializesFreshDatabase(t *testing.T) {
 	}
 }
 
+func TestSQLitePlainPathWithURICharacters(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "admin #00 %20.sqlite")
+	db, err := New("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.conn.Exec(`CREATE TABLE path_marker (id INTEGER)`); err != nil {
+		_ = db.Close()
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Open the literal filename independently of sqliteConnectDSN.
+	literal, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer literal.Close()
+	var count int
+	if err := literal.QueryRow(`SELECT COUNT(*) FROM path_marker`).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestChartAggregationUsesEpochBucketsForDailyRange(t *testing.T) {
 	db, err := New("sqlite", filepath.Join(t.TempDir(), "chart-daily.db"))
 	if err != nil {

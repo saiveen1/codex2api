@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { useSearchParams } from "react-router-dom";
 import { Tabs } from "radix-ui";
 import {
@@ -54,6 +54,8 @@ const options = (values: Record<string, string>) =>
   Object.entries(values).map(([value, label]) => ({ value, label }));
 
 export default function IntelligenceCheck() {
+  const modelFieldsID = useId();
+  const modelHintID = `${modelFieldsID}-hint`;
   const [params, setParams] = useSearchParams();
   const accountID = Number(params.get("account_id")) || undefined;
   const runID = Number(params.get("run")) || null;
@@ -291,10 +293,14 @@ export default function IntelligenceCheck() {
                 </div>
                 <p className="text-xs text-muted-foreground">Antigravity 来源的 Claude 模型仍归 Antigravity。Grok 和 Antigravity 为新增支持，默认关闭，开启前请核对检测模型。</p>
               </div>
-              <p className="col-span-full text-xs text-muted-foreground">每个来源可按优先顺序填写多个模型，用英文逗号、中文逗号或换行分隔；无匹配模型时跳过检测。单个模型仍可直接填写。</p>
-              {([ ["grok_model", "Grok 检测模型", "grok-4.5"], ["antigravity_model", "Antigravity 检测模型", "gemini-3.8-flash-medium"], ["kiro_model", "Kiro 检测模型", "claude-sonnet-4.6"], ["opencode_model", "OpenCode 检测模型", "glm-5.3"], ["gpt_model", "GPT / Codex 模型", ""], ["claude_model", "Claude 模型", ""] ] as const).map(([key, label, fallback]) => (
-                <div key={key}>{field(label, <textarea rows={2} className={fieldClass} value={settings[key] ?? fallback} onChange={e => change(key, e.target.value)} />)}</div>
-              ))}
+              <p id={modelHintID} className="col-span-full text-xs text-muted-foreground">每个来源可按优先顺序填写多个模型，用英文逗号、中文逗号或换行分隔；无匹配模型时跳过检测。单个模型仍可直接填写。</p>
+              {([ ["grok_model", "Grok 检测模型", "grok-4.5"], ["antigravity_model", "Antigravity 检测模型", "gemini-3.8-flash-medium"], ["kiro_model", "Kiro 检测模型", "claude-sonnet-4.6"], ["opencode_model", "OpenCode 检测模型", "glm-5.3"], ["gpt_model", "GPT / Codex 模型", ""], ["claude_model", "Claude 模型", ""] ] as const).map(([key, label, fallback]) => {
+                const id = `${modelFieldsID}-${key}`;
+                return <div key={key} className="flex flex-col gap-2 text-sm">
+                  <label htmlFor={id} className="font-medium">{label}</label>
+                  <textarea id={id} aria-describedby={modelHintID} rows={2} className={fieldClass} value={settings[key] ?? fallback} onChange={e => change(key, e.target.value)} />
+                </div>;
+              })}
               {field(
                 "GPT 推理强度",
                 <Select

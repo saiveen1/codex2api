@@ -156,7 +156,17 @@ func TestIntelligenceModelCandidates(t *testing.T) {
 		{"single", &auth.Account{}, " gpt-4o-mini ", []string{"gpt-4o-mini"}},
 		{"empty", &auth.Account{}, " , ，\r\n ", nil},
 		{"no intersection", &auth.Account{Models: []string{"first"}}, "second, third", nil},
-		{"projected Antigravity tier", &auth.Account{UpstreamType: auth.UpstreamAntigravity, Models: []string{"gemini-3.8-flash-tiered"}}, "not-allowed, gemini-3.8-flash-medium", []string{"gemini-3.8-flash-medium"}},
+		{
+			name: "projected Antigravity tier",
+			account: &auth.Account{
+				UpstreamType: auth.UpstreamAntigravity,
+				AccessToken:  "test-token",
+				Models:       []string{"gemini-3.8-flash-tiered"},
+			},
+			configured: "gemini-3.8-flash-tiered, gemini-3.7-flash-medium, gemini-3.8-flash-medium",
+			want:       []string{"gemini-3.8-flash-medium"},
+		},
+		{"uncredentialed Antigravity does not project", &auth.Account{UpstreamType: auth.UpstreamAntigravity, Models: []string{"gemini-3.8-flash-tiered"}}, "gemini-3.8-flash-medium", nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := intelligenceModelCandidates(tc.account, tc.configured); !slices.Equal(got, tc.want) {
@@ -170,9 +180,17 @@ func TestIntelligenceExecutorSkipsWithNoMatchingModel(t *testing.T) {
 	h, account, _ := newCodexDiagnosticsTestHandler(t, func(http.ResponseWriter, *http.Request) {
 		t.Error("no intersection must not send a request")
 	})
-	result := h.executeIntelligenceCheck(t.Context(), account, "gpt-4o， gpt-5", "high", "answer")
-	if !result.Skipped || result.Complete || result.Interrupted || result.Error == "" || result.RequestedModel != "" {
-		t.Fatalf("expected skipped before any request: %+v", result)
+	account.Models = append(account.Models, "gpt-image-1")
+	for _, tc := range []struct{ name, configured string }{
+		{"outside account allowlist", "gpt-4o， gpt-5"},
+		{"allowlisted but not a text-test model", "gpt-image-1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			result := h.executeIntelligenceCheck(t.Context(), account, tc.configured, "high", "answer")
+			if !result.Skipped || result.Complete || result.Interrupted || result.Error == "" || result.RequestedModel != "" {
+				t.Fatalf("expected skipped before any request: %+v", result)
+			}
+		})
 	}
 }
 

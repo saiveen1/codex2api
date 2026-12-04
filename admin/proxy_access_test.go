@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/codex2api/auth"
@@ -143,23 +144,58 @@ func TestProxyAccessAutoBalanceExcludesExclusiveAndKeepsManualPins(t *testing.T)
 }
 
 func TestProxyAccessIntelligenceCheckRejectsDeniedPinBeforeOutbound(t *testing.T) {
+	t.Setenv("CODEX_TRANSPORT_MODE", "standard")
+	var proxyCalls, directCalls atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		directCalls.Add(1)
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	t.Cleanup(upstream.Close)
+	private := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		proxyCalls.Add(1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprintf(w, "data: %s\n\n", intelligenceSuccess)
+	}))
+	t.Cleanup(private.Close)
+
 	db := newAdminProxyTestDB(t)
-	ctx := context.Background()
-	const url = "http://intelligence.example:8080"
-	id, err := db.InsertProxy(ctx, url, "")
+	ctx := t.Context()
+	id, err := db.InsertProxy(ctx, private.URL, "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	a, err := db.InsertAccount(ctx, "allowed", "rt-a", "")
+	allowedID, err := db.InsertAccount(ctx, "allowed", "rt-a", private.URL)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.UpdateProxyAccess(ctx, id, true, []int64{a}); err != nil {
+	deniedID, err := db.InsertAccount(ctx, "denied", "rt-b", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.UpdateProxyAccess(ctx, id, true, []int64{allowedID}); err != nil {
 		t.Fatal(err)
 	}
 	h := &Handler{db: db, store: newAdminProxyTestStore(t, db)}
-	result := h.executeIntelligenceCheck(ctx, &auth.Account{DBID: a + 1, ProxyURL: url}, "model", "", "prompt")
-	if !result.Interrupted || result.Error != "proxy access denied or unavailable" || result.CredentialRejected {
-		t.Fatalf("denied policy was not a configuration interruption: %+v", result)
+	const model = "gpt-4o-mini"
+	accountWithPin := func(id int64) *auth.Account {
+		return &auth.Account{
+			DBID:         id,
+			UpstreamType: auth.UpstreamOpenAIResponses,
+			APIKey:       "test-key",
+			BaseURL:      upstream.URL,
+			Models:       []string{model},
+			ProxyURL:     private.URL,
+		}
+	}
+	// Inject a denied runtime pin without conflicting with the persisted policy setup.
+	result := h.executeIntelligenceCheck(ctx, accountWithPin(deniedID), model, "", "prompt")
+	if !result.Interrupted || result.Skipped || result.Complete || result.CredentialRejected || result.Error != "proxy access denied or unavailable" || proxyCalls.Load() != 0 || directCalls.Load() != 0 {
+		t.Fatalf("expected access denial before outbound: result=%+v proxy=%d direct=%d", result, proxyCalls.Load(), directCalls.Load())
+	}
+
+	// The same model, credentials and pin work when the account ID is authorized.
+	result = h.executeIntelligenceCheck(ctx, accountWithPin(allowedID), model, "", "prompt")
+	if !result.Complete || result.Error != "" || proxyCalls.Load() != 1 || directCalls.Load() != 0 {
+		t.Fatalf("expected authorized proxy use: result=%+v proxy=%d direct=%d", result, proxyCalls.Load(), directCalls.Load())
 	}
 }
