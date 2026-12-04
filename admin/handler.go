@@ -5111,6 +5111,7 @@ func (h *Handler) SyncAccountUpstreamModels(c *gin.Context) {
 
 // importToken 导入时的统一 token 载体
 type importToken struct {
+	recoveryMaterial      *importRecoveryMaterial
 	refreshToken          string
 	sessionToken          string
 	accessToken           string // AT-only 兼容路径
@@ -5153,6 +5154,7 @@ type importSettings struct {
 	defaultProxyURL string
 	// importProxies 打开后采用文件内携带的代理，并把它们注册进代理池。
 	importProxies  bool
+	autoRecovery   bool
 	allowDuplicate bool
 	customHeaders  map[string]string
 }
@@ -5304,6 +5306,7 @@ type sub2apiImportPayload struct {
 }
 
 type sub2apiAccountEntry struct {
+	Notes       json.RawMessage           `json:"notes"`
 	Name        string                    `json:"name"`
 	Platform    string                    `json:"platform"`
 	Type        string                    `json:"type"`
@@ -5638,7 +5641,12 @@ func sub2apiAccountEntryToTokens(account sub2apiAccountEntry) []importToken {
 		}
 
 		if rt != "" || st != "" || at != "" {
+			var recoveryMaterial *importRecoveryMaterial
+			if nativeCodexTrainingOptOutSource(account.Platform, account.Type, c.UpstreamType, c.AuthMode) {
+				recoveryMaterial = parseImportRecoveryNotes(account.Notes)
+			}
 			tokens = append(tokens, importToken{
+				recoveryMaterial:      recoveryMaterial,
 				refreshToken:          rt,
 				sessionToken:          st,
 				accessToken:           at,
@@ -5787,8 +5795,11 @@ func (g *importOAuthIdentityGuard) key(t importToken) string {
 }
 
 type importOAuthIdentityState struct {
-	first       [32]byte
-	conflicting bool
+	first               [32]byte
+	conflicting         bool
+	recoveryMaterial    *importRecoveryMaterial
+	recoveryConflicting bool
+	recoveryUserID      string
 }
 
 type importOAuthIdentityGuard struct {
@@ -5822,11 +5833,25 @@ func (g *importOAuthIdentityGuard) collect(tokens []importToken) {
 			continue
 		}
 		fingerprint := sha256.Sum256([]byte(importTokenCredentialFingerprint(token, g.exportIDs)))
+		userID := importTokenSeed(token, g.exportIDs).userID
 		if !exists {
-			g.states[key] = importOAuthIdentityState{first: fingerprint}
-		} else if state.first != fingerprint {
-			g.states[key] = importOAuthIdentityState{conflicting: true}
+			state.first, state.recoveryUserID = fingerprint, userID
+		} else {
+			if state.first != fingerprint {
+				state.conflicting = true
+			}
+			if state.recoveryUserID != userID {
+				state.recoveryConflicting = true
+			}
 		}
+		if material := token.recoveryMaterial; material != nil {
+			if state.recoveryMaterial == nil {
+				state.recoveryMaterial = material
+			} else if *state.recoveryMaterial != *material {
+				state.recoveryConflicting = true
+			}
+		}
+		g.states[key] = state
 	}
 }
 
@@ -5866,6 +5891,7 @@ func (h *Handler) accountImportOptions(c *gin.Context) (string, importSettings, 
 		// TXT 系格式一行一个 token，物理上不可能携带代理。这里忽略开关而不是
 		// 报错，免得前端还要跟着格式切换清理该状态。
 		importProxies:  parseBoolForm(c.PostForm("import_proxy")) && (format == "json" || format == "json_at"),
+		autoRecovery:   parseBoolForm(c.PostForm("enable_auto_recovery")) && (format == "json" || format == "json_at"),
 		allowDuplicate: parseBoolForm(c.PostForm("allow_duplicate")),
 		customHeaders:  customHeaders,
 	}
@@ -6063,8 +6089,9 @@ type importEvent struct {
 	// 空值时省略，老前端不受影响。
 	CreatedIDs []int64 `json:"created_ids,omitempty"`
 	// 代理注册结果，只在开启"导入文件内代理"时非零。同样 omitempty。
-	ProxiesImported int `json:"proxies_imported,omitempty"`
-	ProxiesSkipped  int `json:"proxies_skipped,omitempty"`
+	ProxiesImported int                    `json:"proxies_imported,omitempty"`
+	ProxiesSkipped  int                    `json:"proxies_skipped,omitempty"`
+	AutoRecovery    *importRecoverySummary `json:"auto_recovery,omitempty"`
 }
 
 // sendImportEvent 推送一条导入进度事件；返回 false 表示下游连接已经写不进去了。
@@ -6188,6 +6215,7 @@ func (h *Handler) prepareAccountImportIdentity(c *gin.Context, tokens []importTo
 }
 
 func (h *Handler) writeImportedAccounts(c *gin.Context, tokens []importToken, settings importSettings, proxyOutcome importProxyOutcome, identities *importOAuthIdentityGuard) {
+	recovery := h.newImportRecoveryCollector(settings.autoRecovery, tokens)
 	importCustomHeaders := settings.customHeaders
 	allowDuplicate := settings.allowDuplicate
 	identityWarning := ""
@@ -6233,11 +6261,18 @@ func (h *Handler) writeImportedAccounts(c *gin.Context, tokens []importToken, se
 		oauthIdentity := identities.key(t)
 		if oauthIdentity != "" {
 			key := sha256.Sum256([]byte(oauthIdentity))
+			state := identities.states[key]
+			if state.recoveryConflicting || t.skipTrainingOptOut {
+				t.recoveryMaterial = nil
+			}
 			if identities.states[key].conflicting {
 				ambiguousOAuthIdentityCount++
 				continue
 			}
 			if identities.seen[key] {
+				if recovery != nil && t.recoveryMaterial != nil {
+					recovery.duplicates = append(recovery.duplicates, t)
+				}
 				continue
 			}
 			identities.seen[key] = true
@@ -6299,7 +6334,15 @@ func (h *Handler) writeImportedAccounts(c *gin.Context, tokens []importToken, se
 	// 队列在去重阶段只读状态、不写库，复活动作放到后面的并发闸里执行。
 	var reviveRows []*database.AccountRow
 	queuedReviveIDs := make(map[int64]bool)
-	queueDuplicate := func(row *database.AccountRow) {
+	queueDuplicate := func(row *database.AccountRow, token importToken) {
+		if row != nil {
+			recovery.add(row.ID, token)
+		}
+		// Explicit recovery enrollment must see the original 401 instead of merely clearing it.
+		if row != nil && recovery != nil && token.recoveryMaterial != nil && accountErrorStateNeedsReset(row) && h.preserveImportRecoveryFailure(row, token) {
+			duplicateCount++
+			return
+		}
 		if row != nil && accountErrorStateNeedsReset(row) && !queuedReviveIDs[row.ID] {
 			queuedReviveIDs[row.ID] = true
 			reviveRows = append(reviveRows, row)
@@ -6331,7 +6374,7 @@ func (h *Handler) writeImportedAccounts(c *gin.Context, tokens []importToken, se
 					if err != nil {
 						log.Printf("查询已有 OAuth 账号 %d 失败: %v", duplicateID, err)
 					} else if importAccountCredentialFingerprint(row) == importTokenCredentialFingerprint(t, conflictingChatGPTIDs) {
-						queueDuplicate(row)
+						queueDuplicate(row, t)
 						continue
 					}
 				}
@@ -6358,7 +6401,7 @@ func (h *Handler) writeImportedAccounts(c *gin.Context, tokens []importToken, se
 					if err != nil {
 						log.Printf("查询已有 OAuth 账号 %d 失败: %v", duplicateID, err)
 					} else if importAccountCredentialFingerprint(row) == importTokenCredentialFingerprint(t, conflictingChatGPTIDs) {
-						queueDuplicate(row)
+						queueDuplicate(row, t)
 						continue
 					}
 				}
@@ -6385,7 +6428,7 @@ func (h *Handler) writeImportedAccounts(c *gin.Context, tokens []importToken, se
 						ownerRow = row
 					}
 				}
-				queueDuplicate(ownerRow)
+				queueDuplicate(ownerRow, t)
 				continue
 			}
 			newTokens = append(newTokens, t)
@@ -6419,7 +6462,12 @@ func (h *Handler) writeImportedAccounts(c *gin.Context, tokens []importToken, se
 			response["proxies_imported"] = proxyOutcome.inserted
 			response["proxies_skipped"] = proxyOutcome.skipped
 		}
-		if warning := joinImportWorkspaceWarnings(proxyOutcome.warning(), identityWarning); warning != "" {
+		recoverySummary := h.finishImportedRecovery(recovery)
+		if recoverySummary != nil {
+			response["auto_recovery"] = recoverySummary
+			h.invalidateAccountSnapshotCaches()
+		}
+		if warning := joinImportWorkspaceWarnings(proxyOutcome.warning(), identityWarning, recoverySummary.warning()); warning != "" {
 			response["warning"] = warning
 		}
 		c.JSON(http.StatusOK, response)
@@ -6447,6 +6495,14 @@ func (h *Handler) writeImportedAccounts(c *gin.Context, tokens []importToken, se
 	addPendingRuntime := func(account *auth.Account, source string, skipTrainingOptOut bool) {
 		if account == nil {
 			return
+		}
+		// New import objects are not published yet. Hydrate the DB-assigned
+		// credential family so recovery and the live badge share the same fence.
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		row, err := h.db.GetAccountByID(ctx, account.ID())
+		cancel()
+		if err == nil && row.GetCredential("refresh_token") == account.RefreshToken && row.GetCredential("access_token") == account.AccessToken && row.GetCredential("session_token") == account.SessionToken {
+			account.CredentialGeneration, account.CredentialFamilyID = row.CredentialGeneration, row.CredentialFamilyID
 		}
 		pendingMu.Lock()
 		pendingRuntime = append(pendingRuntime, pendingRuntimeAccount{account: account, source: source, skipTrainingOptOut: skipTrainingOptOut})
@@ -6539,6 +6595,7 @@ func (h *Handler) writeImportedAccounts(c *gin.Context, tokens []importToken, se
 					return
 				}
 
+				recovery.add(id, tok)
 				if updated {
 					// 已有账号只更新凭证，不计入"新增"，分组也保持原样。
 					atomic.AddInt64(&updatedCount, 1)
@@ -6588,6 +6645,7 @@ func (h *Handler) writeImportedAccounts(c *gin.Context, tokens []importToken, se
 				createdATIDs.add(id)
 				atomic.AddInt64(&current, 1)
 
+				recovery.add(id, tok)
 				newAcc := h.newCodexAccountFromSeed(id, proxyURL, seed)
 				addPendingRuntime(newAcc, "import_at", tok.skipTrainingOptOut)
 			} else {
@@ -6612,6 +6670,7 @@ func (h *Handler) writeImportedAccounts(c *gin.Context, tokens []importToken, se
 				createdRTIDs.add(id)
 				atomic.AddInt64(&current, 1)
 
+				recovery.add(id, tok)
 				newAcc := h.newCodexAccountFromSeed(id, proxyURL, seed)
 				addPendingRuntime(newAcc, "import", tok.skipTrainingOptOut)
 			}
@@ -6621,6 +6680,7 @@ func (h *Handler) writeImportedAccounts(c *gin.Context, tokens []importToken, se
 	wg.Wait()
 	h.db.BatchInsertAccountEventsAsync(createdATIDs.snapshot(), "added", "import_at")
 	h.db.BatchInsertAccountEventsAsync(createdRTIDs.snapshot(), "added", "import")
+	recoverySummary := h.finishImportedRecovery(recovery)
 	if len(pendingRuntime) > 0 && h.store != nil {
 		accounts := make([]*auth.Account, 0, len(pendingRuntime))
 		for _, pending := range pendingRuntime {
@@ -6632,6 +6692,9 @@ func (h *Handler) writeImportedAccounts(c *gin.Context, tokens []importToken, se
 		for _, pending := range pendingRuntime {
 			h.applyImportedAccountUsageState(pending.account, pending.source)
 		}
+	}
+	if recoverySummary != nil {
+		h.invalidateAccountSnapshotCaches()
 	}
 	close(done)
 	// 等推送 goroutine 真正退出再写收尾事件：gin 的 ResponseWriter 不支持并发写，
@@ -6672,7 +6735,8 @@ func (h *Handler) writeImportedAccounts(c *gin.Context, tokens []importToken, se
 		CreatedIDs:      newAccountIDs,
 		ProxiesImported: proxyOutcome.inserted,
 		ProxiesSkipped:  proxyOutcome.skipped,
-		Warning:         joinImportWorkspaceWarnings(proxyOutcome.warning(), identityWarning),
+		Warning:         joinImportWorkspaceWarnings(proxyOutcome.warning(), identityWarning, recoverySummary.warning()),
+		AutoRecovery:    recoverySummary,
 	})
 
 	log.Printf("导入完成: success=%d, updated=%d, duplicate=%d, failed=%d, total=%d", suc, upd, duplicateCount, fai, total)

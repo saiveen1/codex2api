@@ -527,6 +527,10 @@
     }
   },
   "accounts": {
+    "importAutoRecovery": "自動啟用 401 自動恢復（僅對識別到的帳號）",
+    "importAutoRecoveryHint": "僅識別 Sub2API notes 中的密碼+TOTP。一般 JSON 含可恢復憑據及可驗證身分時可啟用；AT-only 和未識別帳號會跳過，不影響一般匯入。密碼和 TOTP 加密保管，閘道未設定或登記失敗會另行提示。",
+    "importRecoverySummary": "401 自動恢復：識別 {{recognized}}、已啟用 {{enabled}}（其中排隊 {{queued}}）、原已啟用 {{already_enabled}}、跳過 {{skipped}}、失敗 {{failed}}。",
+    "importRecoveryUnknown": "部分自動恢復結果未提供，無法確認其狀態。",
     "autoOAuthEnabled": "自動 OAuth 已啟用",
     "allowedAPIKeysUnavailable": "尚未讀取到 API Key 清單，暫時無法變更白名單。",
     "batchAutoPauseDesc": "只修改勾選的欄位（{{count}} 個帳號），其餘保持原值。勾選門檻後留白或填 0 會清除該門檻。",

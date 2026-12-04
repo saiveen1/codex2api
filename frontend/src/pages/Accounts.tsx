@@ -20,6 +20,7 @@ import {
   sendAccountImportBatches,
   splitAccountImportFiles,
 } from "../lib/accountImportBatches";
+import { accumulateRecoverySummary, appendImportRecovery, createRecoverySummary, type RecoverySummary } from "../lib/accountImportRecovery";
 import { useIntelligenceBars } from "../hooks/useIntelligenceBars";
 import AccountIntelligenceBar, { AccountIntelligenceActions } from "../components/AccountIntelligenceBar";
 import type { IntelligenceBar } from "../lib/intelligenceCheck";
@@ -2180,6 +2181,7 @@ export default function Accounts() {
   // 采用文件内代理：勾选后 JSON 文件里带的 proxy_url 生效，并自动注册进代理池。
   // 只对 JSON 系格式有意义，TXT 一行一个 token 物理上带不了代理。
   const [importFileProxies, setImportFileProxies] = useState(false);
+  const [importAutoRecovery, setImportAutoRecovery] = useState(true);
   const [openAIForm, setOpenAIForm] =
     useState<AddOpenAIResponsesAccountRequest>({
       base_url: "https://api.openai.com",
@@ -4280,6 +4282,7 @@ export default function Accounts() {
     // proxySummary 原地累加代理注册结果(complete 事件下发),跨批累加,
     // 供导入结束后在 toast 里汇报。
     proxySummary?: { imported: number; skipped: number; warnings: string[] },
+    recoverySummary?: RecoverySummary,
   ) => {
     const base = baseline ?? {
       current: 0,
@@ -4337,7 +4340,11 @@ export default function Accounts() {
             proxies_imported?: number;
             proxies_skipped?: number;
             warning?: string;
+            auto_recovery?: unknown;
           };
+          if (event.type === "complete" && !complete && recoverySummary) {
+            accumulateRecoverySummary(recoverySummary, event.auto_recovery);
+          }
           if (event.type === "complete") complete = true;
           if (event.type === "complete" && createdIDs && event.created_ids?.length) {
             createdIDs.push(...event.created_ids);
@@ -4455,12 +4462,14 @@ export default function Accounts() {
     const importedAccountIDs: number[] = [];
     // 本次导入注册进代理池的代理统计,跨批累加后在结束 toast 里汇报。
     const proxySummary = { imported: 0, skipped: 0, warnings: [] as string[] };
+    const recoverySummary = createRecoverySummary();
     // 只有 JSON 系格式的文件才可能携带代理,后端也只对这两种格式认这个开关。
     const carriesFileProxies = importFileProxies && isJSON;
 
     const makeForm = (batch: File[]) => {
       const formData = new FormData();
       if (format !== "txt") formData.append("format", format);
+      appendImportRecovery(formData, format, importAutoRecovery);
       const trimmedImportProxy = (options.proxyUrl ?? importProxyUrl).trim();
       if (trimmedImportProxy) formData.append("proxy_url", trimmedImportProxy);
       const timezone = options.timezone?.trim();
@@ -4506,6 +4515,7 @@ export default function Accounts() {
             isLastBatch,
             importedAccountIDs,
             proxySummary,
+            isJSON && importAutoRecovery ? recoverySummary : undefined,
           );
           if (!complete) {
             throw new Error(t("accounts.importStreamInterrupted", { defaultValue: "Import stream ended before completion" }));
@@ -4539,6 +4549,7 @@ export default function Accounts() {
             }
             return false;
           }
+          if (isJSON && importAutoRecovery) accumulateRecoverySummary(recoverySummary, data.auto_recovery);
           totals.current += data.total ?? 0;
           totals.total += data.total ?? 0;
           totals.success += data.success ?? 0;
@@ -4564,8 +4575,16 @@ export default function Accounts() {
           skipped: proxySummary.skipped,
         }));
       }
+      if (isJSON && importAutoRecovery) {
+        if (completedBatches > recoverySummary.missing) {
+          parts.push(t("accounts.importRecoverySummary", recoverySummary));
+        }
+        if (recoverySummary.missing > 0 || completedBatches === 0) {
+          parts.push(t("accounts.importRecoveryUnknown"));
+        }
+      }
       parts.push(...proxySummary.warnings);
-      showToast(parts.join(" "), proxySummary.warnings.length > 0 ? "error" : "success");
+      showToast(parts.join(" "), proxySummary.warnings.length > 0 || (isJSON && importAutoRecovery && (recoverySummary.failed > 0 || recoverySummary.missing > 0 || completedBatches === 0)) ? "error" : "success");
       // 引导只在有新建账号时触发;开关状态由后端判定,前端拿到 enabled=false
       // 就不展示,避免把开关语义复制两份。
       if (importedAccountIDs.length > 0) {
@@ -9118,6 +9137,19 @@ export default function Accounts() {
               </label>
               <p className="text-[11px] text-muted-foreground">
                 {t("accounts.importFileProxiesHint")}
+              </p>
+              <label className="flex cursor-pointer items-center gap-2 text-xs text-muted-foreground">
+                <input
+                  type="checkbox"
+                  className="size-3.5"
+                  checked={importAutoRecovery}
+                  disabled={importing}
+                  onChange={(e) => setImportAutoRecovery(e.target.checked)}
+                />
+                {t("accounts.importAutoRecovery")}
+              </label>
+              <p className="text-[11px] text-muted-foreground">
+                {t("accounts.importAutoRecoveryHint")}
               </p>
               <div className="space-y-1.5 pt-1">
                 <label className="text-xs font-medium text-foreground">
