@@ -79,6 +79,7 @@ type Handler struct {
 	refreshAccount            func(context.Context, int64) error
 	trainingOptOutSubmit      trainingOptOutSubmitFunc
 	probeUsage                func(context.Context, *auth.Account) error
+	queryImportRecoveryUsage  func(context.Context, *auth.Account, string) (*proxy.WhamUsage, *http.Response, error)
 
 	promptTraceExporter *promptTraceExporter
 
@@ -6680,7 +6681,6 @@ func (h *Handler) writeImportedAccounts(c *gin.Context, tokens []importToken, se
 	wg.Wait()
 	h.db.BatchInsertAccountEventsAsync(createdATIDs.snapshot(), "added", "import_at")
 	h.db.BatchInsertAccountEventsAsync(createdRTIDs.snapshot(), "added", "import")
-	recoverySummary := h.finishImportedRecovery(recovery)
 	if len(pendingRuntime) > 0 && h.store != nil {
 		accounts := make([]*auth.Account, 0, len(pendingRuntime))
 		for _, pending := range pendingRuntime {
@@ -6692,9 +6692,6 @@ func (h *Handler) writeImportedAccounts(c *gin.Context, tokens []importToken, se
 		for _, pending := range pendingRuntime {
 			h.applyImportedAccountUsageState(pending.account, pending.source)
 		}
-	}
-	if recoverySummary != nil {
-		h.invalidateAccountSnapshotCaches()
 	}
 	close(done)
 	// 等推送 goroutine 真正退出再写收尾事件：gin 的 ResponseWriter 不支持并发写，
@@ -6719,6 +6716,10 @@ func (h *Handler) writeImportedAccounts(c *gin.Context, tokens []importToken, se
 			Success: suc, Updated: upd, Duplicate: duplicateCount, Failed: fai,
 			Warning: "账号已导入，但分组绑定失败: " + groupErr.Error(),
 		})
+	}
+	recoverySummary := h.finishImportedRecovery(recovery)
+	if recoverySummary != nil {
+		h.invalidateAccountSnapshotCaches()
 	}
 	trainingOptOut := len(pendingRuntime) != 0 && groupErr == nil && h.importTrainingOptOutEnabled(c.Request.Context())
 	for _, pending := range pendingRuntime {

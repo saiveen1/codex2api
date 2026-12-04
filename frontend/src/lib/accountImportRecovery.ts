@@ -1,9 +1,9 @@
 const recoveryFields = ["recognized", "enabled", "queued", "already_enabled", "skipped", "failed"] as const;
 type RecoveryField = typeof recoveryFields[number];
-export type RecoverySummary = Record<RecoveryField, number> & { missing: number };
+export type RecoverySummary = Record<RecoveryField, number> & { missing: number; unverified: number };
 
 export function createRecoverySummary(): RecoverySummary {
-  return { recognized: 0, enabled: 0, queued: 0, already_enabled: 0, skipped: 0, failed: 0, missing: 0 };
+  return { recognized: 0, enabled: 0, queued: 0, already_enabled: 0, skipped: 0, failed: 0, missing: 0, unverified: 0 };
 }
 
 export function appendImportRecovery(form: FormData, format: string, enabled = true): void {
@@ -20,6 +20,9 @@ export function accumulateRecoverySummary(summary: RecoverySummary, value: unkno
     summary.missing++;
     return;
   }
-  const counts = value as Record<RecoveryField, number>;
+  const counts = value as Record<RecoveryField, number> & { unverified?: unknown };
   for (const field of recoveryFields) summary[field] += counts[field];
+  if (typeof counts.unverified === "number" && Number.isSafeInteger(counts.unverified) && counts.unverified >= 0) {
+    summary.unverified += counts.unverified;
+  }
 }

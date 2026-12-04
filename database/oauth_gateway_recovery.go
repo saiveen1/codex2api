@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"reflect"
 	"strings"
 	"time"
 
@@ -47,6 +48,44 @@ func OAuthRecoverySnapshot(row *AccountRow) (service.RecoverySnapshot, error) {
 	raw, _ := json.Marshal(version)
 	digest := sha256.Sum256(raw)
 	return service.RecoverySnapshot{AccountID: row.ID, Identifier: identifier, Identity: upstream.Identity{ChatGPTUserID: user, ChatGPTAccountID: workspace}, Generation: row.CredentialGeneration, Family: row.CredentialFamilyID, CredentialVersion: hex.EncodeToString(digest[:]), PersonalFree: personalFree}, nil
+}
+
+// ConfirmImportedOAuthRecovery publishes only metadata observed for the exact imported grant and route.
+func (db *DB) ConfirmImportedOAuthRecovery(ctx context.Context, original *AccountRow, updates map[string]any) (snap service.RecoverySnapshot, err error) {
+	err = db.withOAuthGatewayWrite(ctx, func(conn *sql.Conn) error {
+		tx, err := conn.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		query := `SELECT credentials,credential_generation,credential_family_id,status,enabled,COALESCE(proxy_url,'') FROM accounts WHERE id=$1`
+		if !db.isSQLite() {
+			query += ` FOR UPDATE`
+		}
+		row := AccountRow{ID: original.ID}
+		var raw any
+		if err = tx.QueryRowContext(ctx, query, row.ID).Scan(&raw, &row.CredentialGeneration, &row.CredentialFamilyID, &row.Status, &row.Enabled, &row.ProxyURL); err != nil {
+			return err
+		}
+		if row.CredentialGeneration != original.CredentialGeneration || row.CredentialFamilyID != original.CredentialFamilyID || row.ProxyURL != original.ProxyURL {
+			return ErrCodexCredentialsChanged
+		}
+		row.Credentials = decodeCredentials(raw)
+		for _, key := range []string{"refresh_token", "access_token", "session_token", "id_token", "email", "user_id", "workspace_id", "account_id", "custom_headers", "plan_type"} {
+			if !reflect.DeepEqual(row.Credentials[key], original.Credentials[key]) {
+				return ErrCodexCredentialsChanged
+			}
+		}
+		row.Credentials = mergeCredentialMaps(row.Credentials, updates)
+		if snap, err = OAuthRecoverySnapshot(&row); err != nil {
+			return err
+		}
+		if err = db.writeCodexRefreshCredentials(ctx, tx, row, row.Credentials, false); err != nil {
+			return err
+		}
+		return tx.Commit()
+	})
+	return snap, err
 }
 
 // RecoverOAuthGatewayAccount uses the existing Codex generation/family fence.

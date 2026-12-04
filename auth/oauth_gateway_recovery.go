@@ -224,6 +224,26 @@ func (s *Store) RefreshOAuthRecoveryAccount(ctx context.Context, original servic
 	return nil
 }
 
+// PublishImportedRecoveryObservation mirrors the committed metadata without clearing cooldowns or replacing credentials.
+func (s *Store) PublishImportedRecoveryObservation(original *database.AccountRow, snap service.RecoverySnapshot, plan string) {
+	acc := s.FindByID(snap.AccountID)
+	if acc == nil {
+		return
+	}
+	acc.mu.Lock()
+	if acc.CredentialGeneration != snap.Generation || acc.CredentialFamilyID != snap.Family ||
+		acc.AccessToken != original.GetCredential("access_token") || acc.ProxyURL != original.ProxyURL ||
+		!strings.EqualFold(acc.PlanType, original.GetCredential("plan_type")) {
+		acc.mu.Unlock()
+		return
+	}
+	acc.PlanType, acc.Email, acc.AccountID = plan, snap.Identifier, snap.Identity.ChatGPTAccountID
+	acc.recomputeSchedulerLocked(s.maxConcurrency.Load())
+	acc.mu.Unlock()
+	s.invalidateRoutingSchedulers()
+	s.fastSchedulerUpdate(acc)
+}
+
 // Reload in place so statistics and scheduling metadata are not reconstructed.
 func (s *Store) ReloadOAuthRecoveredAccount(ctx context.Context, id int64) error {
 	row, err := s.db.GetAccountByIDIncludingDeleted(ctx, id)

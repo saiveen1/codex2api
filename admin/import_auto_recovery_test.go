@@ -2,6 +2,7 @@ package admin
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"net/http"
@@ -11,8 +12,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/codex2api/auth"
 	"github.com/codex2api/database"
 	"github.com/codex2api/internal/oauthgateway/service"
+	"github.com/codex2api/proxy"
 	"github.com/gin-gonic/gin"
 )
 
@@ -73,6 +76,13 @@ func notesImportFixture(t *testing.T) (*Handler, *gin.Engine, *oauthGatewayMemor
 	h, router, store := newOAuthGatewayAdminFixture(t)
 	h.store.SetLazyMode(true)
 	h.store.SetImportUsageProbeEnabled(false)
+	h.queryImportRecoveryUsage = func(ctx context.Context, acc *auth.Account, _ string) (*proxy.WhamUsage, *http.Response, error) {
+		row, err := h.db.GetAccountByID(ctx, acc.ID())
+		if err != nil {
+			return nil, nil, err
+		}
+		return &proxy.WhamUsage{PlanType: "team", Email: acc.Email, UserID: row.GetCredential("user_id"), AccountID: acc.EffectiveAccountID()}, nil, nil
+	}
 	no := false
 	if err := h.db.SaveInviteGuideConfig(t.Context(), database.InviteGuideConfig{Enabled: &no}); err != nil {
 		t.Fatal(err)
@@ -213,8 +223,11 @@ func TestImportRecoveryNotesOffUnsupportedAndUnavailable(t *testing.T) {
 			if scenario == "gateway-unavailable" && summary.Failed != 1 {
 				t.Fatal("missing gateway was not reported")
 			}
-			if (scenario == "at-only" || scenario == "missing-user") && summary.Skipped != 1 {
-				t.Fatal("unsupported identity not skipped")
+			if scenario == "at-only" && summary.Skipped != 1 {
+				t.Fatal("AT-only account not skipped")
+			}
+			if scenario == "missing-user" && summary.Unverified != 1 {
+				t.Fatal("missing identity not reported as unverified")
 			}
 		})
 	}
@@ -261,8 +274,8 @@ func TestImportRecoveryNotesSiblingRoutesDoNotRejectOtherAccounts(t *testing.T) 
 	h, _, store, _ := notesImportFixture(t)
 	collector := h.newImportRecoveryCollector(true, nil)
 	for i, entry := range []struct{ email, workspace string }{{"same@example.invalid", "workspace-first"}, {"same@example.invalid", "workspace-second"}, {"unique@example.invalid", "workspace-third"}} {
-		token := importToken{refreshToken: "fixture-rt-" + entry.workspace, email: entry.email, workspaceID: entry.workspace, chatgptUserID: "user-fixture", recoveryMaterial: &importRecoveryMaterial{password: "synthetic", totp: notesTestSecret}}
-		id, err := h.db.InsertAccountWithCredentials(t.Context(), "fixture", map[string]any{"email": entry.email, "workspace_id": entry.workspace, "user_id": "user-fixture", "refresh_token": token.refreshToken}, "")
+		token := importToken{refreshToken: "fixture-rt-" + entry.workspace, accessToken: "fixture-at-" + entry.workspace, email: entry.email, workspaceID: entry.workspace, chatgptUserID: "user-fixture", recoveryMaterial: &importRecoveryMaterial{password: "synthetic", totp: notesTestSecret}}
+		id, err := h.db.InsertAccountWithCredentials(t.Context(), "fixture", map[string]any{"email": entry.email, "workspace_id": entry.workspace, "user_id": "user-fixture", "refresh_token": token.refreshToken, "access_token": "fixture-at-" + entry.workspace}, "")
 		if err != nil {
 			t.Fatal(err)
 		}

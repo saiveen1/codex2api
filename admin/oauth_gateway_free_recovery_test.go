@@ -1,6 +1,7 @@
 package admin
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -9,20 +10,38 @@ import (
 
 	"github.com/codex2api/auth"
 	"github.com/codex2api/internal/oauthgateway/upstream"
+	"github.com/codex2api/proxy"
 )
 
 func TestImportRecoveryPersonalFreeWithoutWorkspace(t *testing.T) {
 	for _, tc := range []struct {
-		name, plan, legacyID   string
-		wantEnabled, wantProbe int
+		name, plan, legacyID, observed string
+		wantEnabled                    int
 	}{
-		{"free", "free", "user-legacy", 1, 0},
-		{"free-organization-id", "free", "org-not-a-workspace", 1, 0},
-		{"unknown", "", "user-legacy", 0, 1},
-		{"unknown-organization-id", "", "org-not-a-workspace", 0, 1},
+		{"free-without-export-plan", "", "user-legacy", "free", 1},
+		{"free-with-legacy-organization", "", "org-not-a-workspace", "free", 1},
+		{"export-hint-is-not-proof", "free", "user-legacy", "", 0},
+		{"team-result-needs-workspace", "free", "user-legacy", "team", 0},
+		{"changed-credentials", "", "user-legacy", "free", 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h, _, store, _ := notesImportFixture(t)
+			var probes int
+			h.queryImportRecoveryUsage = func(ctx context.Context, acc *auth.Account, _ string) (*proxy.WhamUsage, *http.Response, error) {
+				probes++
+				row, err := h.db.GetAccountByID(ctx, acc.ID())
+				state, viewErr := store.View()
+				if err != nil || viewErr != nil || row.GetCredential("refresh_token") != "legacy-rt" || len(state.Recoveries) != 0 || acc.EffectiveAccountID() != "" {
+					t.Error("usage detection must follow durable import but precede enrollment")
+					return nil, nil, errors.New("invalid detection order")
+				}
+				if tc.name == "changed-credentials" {
+					if _, ok, err := h.db.UpdateAccountCredentialsCAS(ctx, acc.ID(), row.CredentialGeneration, map[string]any{"access_token": "rotated-at"}); err != nil || !ok {
+						t.Error("synthetic concurrent credential change failed", err)
+					}
+				}
+				return &proxy.WhamUsage{PlanType: tc.observed, Email: "legacy@example.com", UserID: "user-legacy"}, nil, nil
+			}
 			calls := 0
 			ctx := auth.WithCodexWorkspaceTransport(t.Context(), importWorkspaceTransport(func(*http.Request) (*http.Response, error) {
 				calls++
@@ -36,8 +55,12 @@ func TestImportRecoveryPersonalFreeWithoutWorkspace(t *testing.T) {
 				},
 			}}}
 			w := runWorkspaceFileImport(t, h, ctx, "json", payload, true)
-			if w.Code != http.StatusOK || calls != tc.wantProbe {
-				t.Fatalf("import HTTP %d, metadata calls %d (want %d)", w.Code, calls, tc.wantProbe)
+			if w.Code != http.StatusOK || calls != 0 || probes != 1 {
+				t.Fatalf("import HTTP %d; workspace calls=%d, usage detections=%d", w.Code, calls, probes)
+			}
+			summary := lastImportEvent(t, w.Body.String()).AutoRecovery
+			if summary == nil || summary.Enabled != tc.wantEnabled || summary.Unverified != 1-tc.wantEnabled {
+				t.Fatalf("unexpected recovery counters: %+v", summary)
 			}
 			state, err := store.View()
 			if err != nil || len(state.Recoveries) != tc.wantEnabled {
