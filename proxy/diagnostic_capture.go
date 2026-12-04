@@ -85,7 +85,11 @@ func resolveTracedCodexRequestSession(c *gin.Context, identityBody, inboundBody 
 	if a := upstreamTraceFromContext(c.Request.Context()); a != nil {
 		key := gjson.GetBytes(inboundBody, "prompt_cache_key")
 		a.mu.Lock()
-		a.codexCacheIngress = diagnosticPromptCache{Source: identity.upstreamIDSource, InboundBodyKey: key.Type == gjson.String && strings.TrimSpace(key.Str) != ""}
+		a.codexCacheIngress = diagnosticPromptCache{
+			Source:         identity.upstreamIDSource,
+			InboundBodyKey: key.Type == gjson.String && strings.TrimSpace(key.Str) != "",
+			HeaderName:     identity.upstreamIDHeader,
+		}
 		a.mu.Unlock()
 	}
 	return identity

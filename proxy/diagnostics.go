@@ -24,6 +24,7 @@ type diagnosticPromptCache struct {
 	InboundBodyKey         bool   `json:"inbound_body_key"`
 	OutboundObserved       bool   `json:"outbound_observed"`
 	OutboundKeyFingerprint string `json:"outbound_key_fingerprint,omitempty"`
+	HeaderName             string `json:"header_name,omitempty"`
 }
 
 type diagnosticAttempt struct {

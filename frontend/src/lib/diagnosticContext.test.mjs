@@ -122,10 +122,12 @@ test('only observed account selection is displayed, independently of attempt and
 
 test('prompt cache diagnostics open for successful requests and reject raw identifiers', () => {
   const fingerprint = 'ab'.repeat(12)
-  const cache = { source: 'header', inbound_body_key: false, outbound_observed: true, outbound_key_fingerprint: fingerprint }
-  assert.deepEqual(getPromptCacheDiagnostic({ prompt_cache: cache }), { source: 'header', inboundBodyKey: false, observed: true, fingerprint })
-  assert.deepEqual(getPromptCacheDiagnostic({ attempt: { prompt_cache: { ...cache, source: 'body' } } }), { source: 'body', inboundBodyKey: false, observed: true, fingerprint })
-  assert.deepEqual(getPromptCacheDiagnostic({ prompt_cache: { ...cache, outbound_observed: false } }), { source: 'header', inboundBodyKey: false, observed: false, fingerprint: undefined })
+  const cache = { source: 'header', header_name: 'X-Session-Id', inbound_body_key: false, outbound_observed: true, outbound_key_fingerprint: fingerprint }
+  assert.deepEqual(getPromptCacheDiagnostic({ prompt_cache: cache }), { source: 'header', headerName: 'X-Session-Id', inboundBodyKey: false, observed: true, fingerprint })
+  assert.deepEqual(getPromptCacheDiagnostic({ attempt: { prompt_cache: { ...cache, source: 'body' } } }), { source: 'body', headerName: undefined, inboundBodyKey: false, observed: true, fingerprint })
+  assert.deepEqual(getPromptCacheDiagnostic({ prompt_cache: { ...cache, header_name: undefined, outbound_observed: false } }), { source: 'header', headerName: undefined, inboundBodyKey: false, observed: false, fingerprint: undefined })
+  assert.equal(getPromptCacheDiagnostic({ prompt_cache: { ...cache, header_name: 'Authorization' } }).headerName, undefined)
+  assert.equal(getPromptCacheDiagnostic({ prompt_cache: { ...cache, header_name: 'raw-session-id' } }).headerName, undefined)
   assert.equal(getPromptCacheDiagnostic({ prompt_cache: { ...cache, outbound_key_fingerprint: 'raw-session-id' } }).fingerprint, undefined)
   assert.equal(getPromptCacheDiagnostic({ prompt_cache: { ...cache, source: 'unknown' } }), undefined)
   assert.deepEqual(usageDiagnosticStatus({ status_code: 200, diagnostic_context: JSON.stringify({ prompt_cache: cache }) }), { failed: false, hasPromptCache: true })

@@ -18,18 +18,22 @@ func TestDiagnosticPromptCacheSourceAndOutbound(t *testing.T) {
 		translated                 bool
 		want                       diagnosticPromptCache
 	}{
-		{"header takes precedence", "Session-Id", bodyKey, outbound, false, diagnosticPromptCache{"header", true, true, "key"}},
-		{"alternate session header", "X-Session-Affinity", `{}`, outbound, false, diagnosticPromptCache{"header", false, true, "key"}},
-		{"body key", "", bodyKey, outbound, false, diagnosticPromptCache{"body", true, true, "key"}},
-		{"body key removed by translation", "", bodyKey, outbound, true, diagnosticPromptCache{"gateway", true, true, "key"}},
-		{"local affinity is not upstream identity", downstreamAffinityHeader, `{}`, outbound, false, diagnosticPromptCache{"gateway", false, true, "key"}},
-		{"observed missing key", "", `{}`, `{}`, false, diagnosticPromptCache{"gateway", false, true, ""}},
-		{"unavailable frame", "", `{}`, `invalid`, false, diagnosticPromptCache{"gateway", false, false, ""}},
+		{"header takes precedence", "Session-Id", bodyKey, outbound, false, diagnosticPromptCache{"header", true, true, "key", "Session-Id"}},
+		{"alternate session header", "X-Session-Id", `{}`, outbound, false, diagnosticPromptCache{"header", false, true, "key", "X-Session-Id"}},
+		{"legacy session header", "Session_id", `{}`, outbound, false, diagnosticPromptCache{"header", false, true, "key", "Session_id"}},
+		{"body key", "", bodyKey, outbound, false, diagnosticPromptCache{"body", true, true, "key", ""}},
+		{"body key removed by translation", "", bodyKey, outbound, true, diagnosticPromptCache{"gateway", true, true, "key", ""}},
+		{"local affinity is not upstream identity", downstreamAffinityHeader, `{}`, outbound, false, diagnosticPromptCache{"gateway", false, true, "key", ""}},
+		{"observed missing key", "", `{}`, `{}`, false, diagnosticPromptCache{"gateway", false, true, "", ""}},
+		{"unavailable frame", "", `{}`, `invalid`, false, diagnosticPromptCache{"gateway", false, false, "", ""}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := diagnosticTestContext()
 			if tc.header != "" {
 				c.Request.Header.Set(tc.header, "PRIVATE_SENTINEL_HEADER")
+			}
+			if tc.header == "Session-Id" {
+				c.Request.Header.Set("X-Session-Id", "PRIVATE_SENTINEL_SECONDARY_HEADER")
 			}
 			identityBody := tc.input
 			if tc.translated {

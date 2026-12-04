@@ -270,14 +270,18 @@ export function getWSBusyEvidence(event: DiagnosticRecord) {
   }
 }
 
+const promptCacheSessionHeaders = new Set(['Session-Id', 'Session_id', 'Conversation-Id', 'Conversation_id', 'Idempotency-Key', 'X-Session-Id', 'X-Session-Affinity'])
+
 export function getPromptCacheDiagnostic(event: DiagnosticRecord) {
   const cache = diagnosticRecord(event.prompt_cache) ?? diagnosticRecord(diagnosticRecord(event.attempt)?.prompt_cache)
   const source = cache?.source
   if (source !== 'header' && source !== 'body' && source !== 'gateway') return undefined
+  const header = cache?.header_name
   const fingerprint = cache?.outbound_key_fingerprint
   const observed = cache?.outbound_observed === true
   return {
     source,
+    headerName: source === 'header' && typeof header === 'string' && promptCacheSessionHeaders.has(header) ? header : undefined,
     inboundBodyKey: diagnosticBoolean(cache?.inbound_body_key),
     observed,
     fingerprint: observed && typeof fingerprint === 'string' && /^[0-9a-f]{24}$/.test(fingerprint) ? fingerprint : undefined,
