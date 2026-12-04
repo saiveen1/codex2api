@@ -193,6 +193,26 @@ func (h *Handler) handleOAuthGateway(c *gin.Context) {
 		data, err = app.Quota(ctx)
 	case method == "GET" && path == "groups":
 		data, err = app.Groups(ctx)
+	case method == "POST" && path == "recovery/matches":
+		var input struct {
+			Identifiers []string `json:"identifiers"`
+		}
+		if !decodeOAuthGatewayJSON(c, &input) {
+			return
+		}
+		if len(input.Identifiers) == 0 || len(input.Identifiers) > 100 || slices.ContainsFunc(input.Identifiers, func(id string) bool { return strings.TrimSpace(id) == "" || len(id) > 254 }) {
+			err = oauthGatewayFault(400, "invalid_identifiers", "请提供 1–100 个有效账号标识。")
+			break
+		}
+		var matches map[string]database.OAuthGatewayMatch
+		matches, err = h.db.MatchOAuthGatewayAccounts(ctx, input.Identifiers)
+		for key, match := range matches {
+			if match.Status == "matched" && app.RecoveryEnabled(match.AccountID) {
+				match.Status = "already_enabled"
+				matches[key] = match
+			}
+		}
+		data = matches
 	case method == "GET" && path == "recovery":
 		var entries []service.RecoveryView
 		entries, err = app.Recoveries()

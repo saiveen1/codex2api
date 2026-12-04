@@ -10,6 +10,7 @@ import { api, PROXY_POOL_CHANGED, type ProxyRow, type ProxyTestResult } from '..
 import { ProxyPoolSelect } from '../components/ProxyPoolSelect'
 import { formatProxyDisplayURL, formatProxyIdentity, proxyIsUsable } from '../lib/accountProxyBinding'
 import { createSubmission, parseMaterial, withAccountRuntimeProxies, previewMatches, readPendingRequest, rememberPendingRequest, forgetPendingRequest, type Account, type GatewayInput, type Problem } from '../lib/oauthGateway'
+import { OAuthAccountMatches } from '../components/OAuthAccountMatches'
 import { OAuthJobs, type Job } from '../components/OAuthJobs'
 import { gatewayRequest, GatewayError } from '../lib/oauthGatewayApi'
 import { COMMON_DISPLAY_TIMEZONES } from '../lib/displayTimezone'
@@ -84,6 +85,7 @@ export default function OAuthGateway({ embedded = false, active = true }: { embe
   const [runtimeProxy, setRuntimeProxy] = useState('')
   const [runtimeProxies, setRuntimeProxies] = useState<ProxyRow[] | null>(null)
   const [accountRuntimeProxies, setAccountRuntimeProxies] = useState<Record<string, string>>({})
+  const [matchMode, setMatchMode] = useState(false)
   const [saveCredentials, setSaveCredentials] = useState(false)
   const [pauseAutoDetection, setPauseAutoDetection] = useState(false)
   const [recoveryAccountID, setRecoveryAccountID] = useState('')
@@ -252,6 +254,7 @@ export default function OAuthGateway({ embedded = false, active = true }: { embe
     invalidate()
   }
   const inputProblem = () => {
+    if (matchMode) return tr('Local matching only. No credentials are saved and recovery settings are unchanged.', '仅在本地匹配账号；不保管材料，不变更 401 恢复状态。')
     if (uncertain) return tr('Resolve the original submission below before creating another job.', '先核查下方原请求，结果明确前不能创建新任务。')
     if (!settings) return tr('Load gateway settings first.', '请先读取网关设置；读取失败时使用上方重试。')
     if (!settings.configured) return tr('Save the gateway URL and customer CDK first.', '请先保存网关地址和客户 CDK。')
@@ -481,6 +484,7 @@ export default function OAuthGateway({ embedded = false, active = true }: { embe
           }} />)}
         </div>
         {label(tr('Account material', '账号材料'), <textarea aria-label={tr('Account material', '账号材料')} className={`${fieldClass} min-h-32 font-mono`} value={source} autoComplete="off" autoCorrect="off" spellCheck={false} onChange={e => { setSource(e.target.value); setErrors(old => ({ ...old, material: '' })); invalidate() }} />)}{showError('material')}
+        <fieldset disabled={matchMode} inert={matchMode} className="space-y-4 disabled:opacity-50">
         <section className="space-y-3 border-t border-border pt-4" aria-labelledby="oauth-exit-heading">
         <h3 id="oauth-exit-heading" className="text-sm font-semibold">{tr('OAuth authorization exit', 'OAuth 授权出口')}</h3>
         <p className="text-xs text-muted-foreground">{tr('Used only during authorization. The gateway assigns the dynamic proxy. Country choices come from the gateway; they are not proof of the actual exit.', '仅用于授权。动态代理由 OAuth 网关分配，不是 Codex2API 的运行代理。国家／地区来自网关能力列表，不代表实际出口已验证。')}</p>
@@ -543,8 +547,11 @@ export default function OAuthGateway({ embedded = false, active = true }: { embe
           <label className="flex items-start gap-2 text-sm"><input type="checkbox" className="mt-1" checked={pauseAutoDetection} onChange={e => { setPauseAutoDetection(e.target.checked); invalidate() }} /><span>{tr('Pause automatic intelligence detection after import', '导入后暂停自动降智检测')}</span></label>
           <p className="text-xs text-muted-foreground">{tr('Automatic detection stays paused even when a group rule matches. Resume it under paused detections in the policy; manual detection is unaffected.', '即使匹配分组规则也会暂停自动检测；可在策略的已暂停检测中恢复，不影响手动检测。')}</p>
         </div>
+        </fieldset>
       </fieldset>
       <div className="space-y-3 border-t border-border pt-4">
+        <Button variant="outline" aria-pressed={matchMode} disabled={formLocked || !!retry || !!pending.preview || !settings?.auto_recovery_supported} onClick={() => { invalidate(); setMatchMode(!matchMode) }}>{matchMode ? tr('Exit matching mode', '退出匹配模式') : tr('Match existing accounts', '匹配已有账号')}</Button>
+        {matchMode && <OAuthAccountMatches identifiers={material.accounts.map(a => a.identifier)} error={material.error} zh={zh} />}
         <p id="oauth-submit-reason" role="status" className="break-words text-sm">{submitReason || tr('Preview passed. Create one job to begin authorization.', '预检通过，可以创建授权任务。')}</p>
         <div className="flex flex-wrap gap-2"><Button variant="outline" disabled={!!previewReason} aria-describedby="oauth-submit-reason" onClick={checkPreview}>{pending.preview ? tr('Checking…', '预检中…') : tr('Preview', '预检')}</Button><Button disabled={!!submitReason} aria-describedby="oauth-submit-reason" onClick={submit}>{pending.submit ? tr('Submitting…', '提交中…') : repairing ? tr('Authorize and repair this account', '授权并修复原账号') : tr('Create authorization job', '创建授权任务')}</Button></div>
         {showError('preview')}{showError('submit')}
@@ -552,7 +559,7 @@ export default function OAuthGateway({ embedded = false, active = true }: { embe
         {preview && <div className="space-y-1 rounded-md border border-border p-3 text-sm" role="status"><p>{preview.result.valid ? tr('Preview passed', '预检通过') : tr('Preview failed', '预检未通过')} · {preview.result.count} {tr('accounts', '个账号')} · {preview.result.groups} {tr('batches', '个批次')}</p>{preview.result.rows?.map((row, i) => <p className="break-all" key={i}>{row.line}. {identifier(row)} · {row.proxy_mode}</p>)}{preview.result.errors?.map((row, i) => <p key={i}>{tr('Line', '第')} {row.line} {tr('', '行')}: {row.code}</p>)}</div>}
       </div>
     </CardContent></Card>
-    <OAuthJobs jobs={jobs} groups={groups || []} archived={archived} error={jobsError} maxJobs={archived ? settings?.max_archived_jobs : settings?.max_jobs} busy={pending} batchArchiving={batchArchiving} tr={tr} stateText={stateText} problemText={problemText} onRefresh={() => setReload(n => n + 1)} onView={value => { if (archived !== value) { setJobs(null); setJobsError(''); setArchived(value) } }} onAction={action} onArchivePage={archivePage} actionError={key => errors[key]} onReauthorize={startRetry} reauthorizeDisabled={formLocked || !!pending.preview} />
+    <OAuthJobs jobs={jobs} groups={groups || []} archived={archived} error={jobsError} maxJobs={archived ? settings?.max_archived_jobs : settings?.max_jobs} busy={pending} batchArchiving={batchArchiving} tr={tr} stateText={stateText} problemText={problemText} onRefresh={() => setReload(n => n + 1)} onView={value => { if (archived !== value) { setJobs(null); setJobsError(''); setArchived(value) } }} onAction={action} onArchivePage={archivePage} actionError={key => errors[key]} onReauthorize={startRetry} reauthorizeDisabled={matchMode || formLocked || !!pending.preview} />
     {settings?.auto_recovery_supported && <Card id="oauth-recovery" className="scroll-mt-6"><CardHeader><div className="flex flex-wrap items-center justify-between gap-3"><CardTitle>{tr('Automatic account recovery', '账号自动恢复')}</CardTitle><Button size="sm" variant="outline" onClick={() => setReload(n => n + 1)}>{tr('Refresh recovery status', '刷新恢复状态')}</Button></div></CardHeader><CardContent className="space-y-3">
       <p className="text-sm text-muted-foreground">{tr('Only accounts explicitly enrolled above are listed. Recovery keeps the original ID, proxy and groups; identity changes or unknown results require review.', '这里只列出明确启用的账号。恢复保留原 ID、代理和分组；身份变化或结果未知时必须核查。')}</p>
       {recoveryError && <p role="alert" className="break-words text-sm text-destructive">{recoveryError}</p>}
