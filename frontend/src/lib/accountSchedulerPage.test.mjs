@@ -35,7 +35,8 @@ function editor(t, { apiKeys = [listedKey], ...overrides } = {}) {
   const context = {
     api, saveAccountScheduler, originalAPIKeyIDs: originalKeyIDs,
     editingAccount: { id: 42, allowed_api_key_ids: originalKeyIDs }, editTab: 'scheduler',
-    editSubmitting: false, schedulerEditorRequest: { current: 0 },
+    editSubmitting: false, editOAuthGenerating: false, schedulerEditorRequest: { current: 0 },
+    editSchedulerInputInvalid: false, editCodexUABlocksSave: false,
     apiKeysReady: apiKeys !== null, editAPIKeyDraft: null,
     editCodexUA: '', editCodexSystem: '', editCodexUAInvalid: false,
     editCodexVersionPending: false, editCodexVersionError: false,
@@ -58,7 +59,8 @@ function editor(t, { apiKeys = [listedKey], ...overrides } = {}) {
       context.editSubmitting = value
       submitting.push(value)
     },
-    reload: async () => {}, reloadGroups: async () => {}, closeSchedulerEditor: value => closed.push(value),
+    reload: async () => {}, reloadGroups: async () => {}, refreshDetailAfterEditorSave: async () => {},
+    closeSchedulerEditor: value => closed.push(value),
     ...overrides,
   }
   const save = runInNewContext(`${handlers[1]}\nhandleSaveAccountEditor`, context)

@@ -9538,6 +9538,7 @@ func sanitizeAPIKeyLimits(in database.APIKeyLimits) database.APIKeyLimits {
 		TokenLimitDaily:        maxInt64(in.TokenLimitDaily, 0),
 		DisableImageGeneration: in.DisableImageGeneration,
 		ImageGenerationPolicy:  sanitizeImageGenerationPolicy(in),
+		ChatCompletionsPolicy:  in.ResolveChatCompletionsPolicy(),
 		AutoCompactOnOverflow:  in.AutoCompactOnOverflow,
 		AllowLive:              in.AllowLive,
 		ExternalScheduler:      in.ExternalScheduler,
@@ -9887,6 +9888,7 @@ type settingsResponse struct {
 	CodexOverloadPauseMinutes           int    `json:"codex_overload_pause_minutes"`
 	CodexOverloadWindowMinutes          int    `json:"codex_overload_window_minutes"`
 	OverflowAutoCompactEnabled          bool   `json:"overflow_auto_compact_enabled"`
+	DisableChatCompletions              bool   `json:"disable_chat_completions"`
 	CompactViaResponsesEnabled          bool   `json:"compact_via_responses_enabled"`
 	CodexPreflightSSEPassthroughEnabled bool   `json:"codex_preflight_sse_passthrough_enabled"`
 	FirstTokenExcludesWsAcquire         bool   `json:"first_token_excludes_ws_acquire"`
@@ -10099,6 +10101,7 @@ type updateSettingsReq struct {
 	CodexOverloadPauseMinutes           *int                             `json:"codex_overload_pause_minutes"`
 	CodexOverloadWindowMinutes          *int                             `json:"codex_overload_window_minutes"`
 	OverflowAutoCompactEnabled          *bool                            `json:"overflow_auto_compact_enabled"`
+	DisableChatCompletions              *bool                            `json:"disable_chat_completions"`
 	CompactViaResponsesEnabled          *bool                            `json:"compact_via_responses_enabled"`
 	CodexPreflightSSEPassthroughEnabled *bool                            `json:"codex_preflight_sse_passthrough_enabled"`
 	FirstTokenExcludesWsAcquire         *bool                            `json:"first_token_excludes_ws_acquire"`
@@ -10969,6 +10972,7 @@ func (h *Handler) GetSettings(c *gin.Context) {
 		CodexOverloadPauseMinutes:           runtimeCfg.CodexOverloadPauseMinutes,
 		CodexOverloadWindowMinutes:          runtimeCfg.CodexOverloadWindowMinutes,
 		OverflowAutoCompactEnabled:          h.store.OverflowAutoCompactEnabled(),
+		DisableChatCompletions:              h.store.DisableChatCompletions(),
 		CompactViaResponsesEnabled:          h.store.CompactViaResponsesEnabled(),
 		CodexPreflightSSEPassthroughEnabled: h.store.CodexPreflightSSEPassthroughEnabled(),
 		FirstTokenExcludesWsAcquire:         h.store.FirstTokenExcludesWsAcquire(),
@@ -11956,6 +11960,12 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 		log.Printf("设置已更新: overflow_auto_compact_enabled = %t", *req.OverflowAutoCompactEnabled)
 	}
 
+	if req.DisableChatCompletions != nil {
+		h.store.SetDisableChatCompletions(*req.DisableChatCompletions)
+		runtimeCfg.DisableChatCompletions = *req.DisableChatCompletions
+		log.Printf("设置已更新: disable_chat_completions = %t", *req.DisableChatCompletions)
+	}
+
 	if req.CompactViaResponsesEnabled != nil {
 		h.store.SetCompactViaResponsesEnabled(*req.CompactViaResponsesEnabled)
 		runtimeCfg.CompactViaResponses = *req.CompactViaResponsesEnabled
@@ -12668,6 +12678,7 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 		CodexOverloadPauseMinutes:           runtimeCfg.CodexOverloadPauseMinutes,
 		CodexOverloadWindowMinutes:          runtimeCfg.CodexOverloadWindowMinutes,
 		OverflowAutoCompactEnabled:          h.store.OverflowAutoCompactEnabled(),
+		DisableChatCompletions:              h.store.DisableChatCompletions(),
 		CompactViaResponsesEnabled:          h.store.CompactViaResponsesEnabled(),
 		CodexPreflightSSEPassthroughEnabled: h.store.CodexPreflightSSEPassthroughEnabled(),
 		FirstTokenExcludesWsAcquire:         h.store.FirstTokenExcludesWsAcquire(),
@@ -13087,6 +13098,7 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 		CodexOverloadPauseMinutes:           runtimeCfg.CodexOverloadPauseMinutes,
 		CodexOverloadWindowMinutes:          runtimeCfg.CodexOverloadWindowMinutes,
 		OverflowAutoCompactEnabled:          h.store.OverflowAutoCompactEnabled(),
+		DisableChatCompletions:              h.store.DisableChatCompletions(),
 		CompactViaResponsesEnabled:          h.store.CompactViaResponsesEnabled(),
 		CodexPreflightSSEPassthroughEnabled: h.store.CodexPreflightSSEPassthroughEnabled(),
 		FirstTokenExcludesWsAcquire:         h.store.FirstTokenExcludesWsAcquire(),

@@ -29,7 +29,7 @@ async function submit(original, draft, relay = false, system = '', pending = fal
     scoreMode: 'default', concurrencyMode: 'default', editProxyUrl: '', editTimezone: '',
     accountGroupChanges: () => ({}), editGroupIds: [], allowedAPIKeySelection: [], editTags: [],
     percentThresholdInputToRatio: noop, dispatchCountLimitInputToValue: noop, schedulerPriorityInputToValue: noop,
-    reload: noop, reloadGroups: noop, closeSchedulerEditor: noop,
+    editSchedulerInputInvalid: false, reload: noop, reloadGroups: noop, refreshDetailAfterEditorSave: noop, closeSchedulerEditor: noop,
   }
   for (const key of ['scoreInputInvalid','concurrencyInputInvalid','editAutoPause5hThresholdInvalid','editAutoPause7dThresholdInvalid','editDispatchCountLimitInvalid','editSchedulerPriorityInvalid','skipWarmTier','keepConcurrencyOnDegrade','editAutoPause5hThresholdInput','editAutoPause7dThresholdInput','editAutoPause5hDisabled','editAutoPause7dDisabled','editIgnoreUsageLimitStatusMode','editDispatchCountLimitInput','editSchedulerPriorityInput','editForceFast','editCodexFingerprintMode']) context[key] = false
   await runInNewContext(`${derived}\n${save}\nhandleSaveScheduler()`, context)
@@ -70,7 +70,7 @@ test('version choice previews the selected platform and pins only an exact match
 })
 
 test('screenshot dialog hosts both UA controls, opens from the account, and cancel discards the draft', () => {
-  const section = block('{/* 绑定时区 */}', '{/* 自定义请求头 */}')
+  const section = block('<label htmlFor="account-codex-ua"', '{/* 自定义请求头 */}')
   assert.match(section, /id="account-codex-ua"/)
   assert.ok(section.indexOf('value={editCodexSystem}') < section.indexOf('id="account-codex-ua" className'))
   assert.match(section, /presetSystemOptions\(option.value\)/)
@@ -82,7 +82,7 @@ test('screenshot dialog hosts both UA controls, opens from the account, and canc
   assert.match(section, /setEditCodexUA\(`raw:\$\{event.target.value\}`\)/)
   assert.doesNotMatch(section, /api\.update/)
   assert.match(block('const populateSchedulerEditor =', 'const openSchedulerEditor ='), /setEditCodexUA\(account.codex_user_agent \?\? ""\)/)
-  const context = { editSubmitting: false, emptyModelMappingEntries: () => [], editCodexRequest: { current: 0 }, schedulerEditorRequest: { current: 0 } }
+  const context = { editSubmitting: false, editOAuthGenerating: false, emptyModelMappingEntries: () => [], editCodexRequest: { current: 0 }, schedulerEditorRequest: { current: 0 } }
   for (const [, setter] of close.matchAll(/\b(set[A-Z]\w+)\(/g)) context[setter] = noop
   let draft = 'raw:unsaved'
   context.setEditCodexUA = value => { draft = value }
