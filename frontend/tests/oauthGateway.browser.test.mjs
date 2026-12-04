@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { after, before, test } from 'node:test'
 import { fileURLToPath } from 'node:url'
-import { mkdir, mkdtemp } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { build } from 'vite'
@@ -236,6 +236,98 @@ for (const failure of ['network', 'server', 'unknown']) test(`enrollment ${failu
   assert.equal(await button.isDisabled(), true)
   assert.equal(state.enrollInputs.length, 1)
   assert.equal(await page.getByText(/已启用 \d+ 个，其中/).count(), 0)
+})
+
+for (const partial of [false, true]) test(`unmatched TXT export survives ${partial ? 'partial' : 'successful'} enrollment and excludes existing exceptions`, async t => {
+  const newLine = 'new@example.invalid----  new-password  ----JBSWY3DPEHPK3PXP'
+  const rest = [newLine, 'conflict@example.invalid----conflict-pass----JBSWY3DPEHPK3PXP', 'disabled@example.invalid----disabled-pass----JBSWY3DPEHPK3PXP', 'unsupported@example.invalid----unsupported-pass----JBSWY3DPEHPK3PXP', 'enabled@example.invalid----enabled-pass----JBSWY3DPEHPK3PXP', 'unknown@example.invalid----unknown-pass----JBSWY3DPEHPK3PXP', ...(partial ? ['failed@example.invalid----failed-pass----JBSWY3DPEHPK3PXP'] : [])]
+  const { page, state } = await fixture(t, {
+    matches: {
+      'fixture@example.invalid': { status: 'matched', account_id: 42, credential_version: 'v1', recovery_epoch: 0 },
+      'new@example.invalid': { status: 'not_found' },
+      'conflict@example.invalid': { status: 'ambiguous' },
+      'disabled@example.invalid': { status: 'disabled', account_id: 44 },
+      'unsupported@example.invalid': { status: 'unsupported', account_id: 45 },
+      'enabled@example.invalid': { status: 'already_enabled', account_id: 46 },
+      'failed@example.invalid': { status: 'matched', account_id: 43, credential_version: 'v2', recovery_epoch: 0 },
+    },
+    enrollResult: { enabled: 1, queued: 0, already_enabled: 0, skipped: partial ? 1 : 0, rows: [{ account_id: 42, identifier: 'fixture@example.invalid', status: 'enabled' }, ...(partial ? [{ account_id: 43, identifier: 'failed@example.invalid', status: 'account_changed' }] : [])] },
+  })
+  await matching(page)
+  await page.getByLabel('账号材料', { exact: true }).fill([material, ...rest].join('\n'))
+  const section = page.getByRole('region', { name: '未匹配账号', exact: true })
+  await section.getByText('未匹配 1 个账号', { exact: true }).waitFor()
+  assert.equal(await section.getByRole('listitem').allTextContents().then(items => items.join(',')), 'new@example.invalid')
+  assert.equal((await section.innerText()).includes('new-password'), false)
+  await page.evaluate(() => Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: async text => { window.__copiedMaterial = text } } }))
+  await section.getByRole('button', { name: '复制未匹配材料' }).click()
+  await section.getByText('未匹配材料已复制。').waitFor()
+  assert.equal(await page.evaluate(() => window.__copiedMaterial), newLine + '\n')
+  await page.getByRole('button', { name: '补材料并启用 401 恢复' }).click()
+  await page.getByText(/已启用 1 个，其中 0 个进入恢复队列/).waitFor()
+  assert.equal(await page.getByLabel('账号材料', { exact: true }).inputValue(), rest.join('\n'))
+  await section.getByText('未匹配 1 个账号', { exact: true }).waitFor()
+  const downloadPromise = page.waitForEvent('download')
+  await section.getByRole('button', { name: '导出未匹配材料 (TXT)' }).click()
+  const download = await downloadPromise
+  assert.equal(download.suggestedFilename(), 'oauth-unmatched.txt')
+  assert.equal(await readFile(await download.path(), 'utf8'), newLine + '\n')
+  assert.equal(state.submissions, 0)
+  assert.equal(state.enrollInputs[0].accounts.length, partial ? 2 : 1)
+})
+
+test('unmatched JSON export preserves original objects and fields after enrollment', async t => {
+  const { page, state } = await fixture(t, { matches: { 'fixture@example.invalid': { status: 'matched', account_id: 42, credential_version: 'v1', recovery_epoch: 0 }, 'new@example.invalid': { status: 'not_found' }, 'other@example.invalid': { status: 'not_found' } } })
+  await ready(page)
+  await page.getByLabel('输入格式', { exact: true }).click()
+  await page.getByRole('option', { name: 'JSON', exact: true }).click()
+  await page.getByRole('button', { name: '匹配已有账号', exact: true }).click()
+  const kept = [
+    { identifier: ' New@example.invalid ', password: ' keep----spaces ', totp_secret: 'JBSWY3DPEHPK3PXP', proxy: null, runtime_proxy: '' },
+    { identifier: 'other@example.invalid', password: 'second', totp_secret: 'JBSWY3DPEHPK3PXP', proxy: { scheme: 'http', host: 'proxy.invalid', port: 8080, username: 'fixture', password: 'synthetic' }, runtime_proxy: 'http://runtime.invalid:80' },
+  ]
+  await page.getByLabel('账号材料', { exact: true }).fill(JSON.stringify([{ identifier: 'fixture@example.invalid', password: 'done', totp_secret: 'JBSWY3DPEHPK3PXP' }, ...kept]))
+  await page.getByText('未匹配 2 个账号', { exact: true }).waitFor()
+  await page.getByRole('button', { name: '补材料并启用 401 恢复' }).click()
+  await page.getByText(/已启用 1 个，其中/).waitFor()
+  assert.deepEqual(JSON.parse(await page.getByLabel('账号材料', { exact: true }).inputValue()), kept)
+  await page.getByText('未匹配 2 个账号', { exact: true }).waitFor()
+  const downloadPromise = page.waitForEvent('download')
+  await page.getByRole('button', { name: '导出未匹配材料 (JSON)' }).click()
+  const download = await downloadPromise
+  assert.equal(download.suggestedFilename(), 'oauth-unmatched.json')
+  assert.deepEqual(JSON.parse(await readFile(await download.path(), 'utf8')), kept)
+  assert.equal(state.submissions, 0)
+})
+
+test('unmatched actions reject stale or failed matches and clipboard failure retains material', async t => {
+  const { page, state } = await fixture(t, { matches: { 'fixture@example.invalid': { status: 'not_found' } } })
+  await ready(page)
+  await page.getByRole('button', { name: '匹配已有账号', exact: true }).click()
+  await page.getByLabel('账号材料', { exact: true }).fill(material)
+  await page.getByText('未匹配 1 个账号', { exact: true }).waitFor()
+  assert.equal(await page.getByRole('button', { name: '补材料并启用 401 恢复' }).isDisabled(), true)
+  await page.evaluate(() => Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: async () => { throw new Error('denied') } } }))
+  await page.getByRole('button', { name: '复制未匹配材料' }).click()
+  await page.getByText('复制失败，请使用导出；材料仍保留。').waitFor()
+  assert.equal(await page.getByLabel('账号材料', { exact: true }).inputValue(), material)
+  state.failures['recovery/matches'] = 1
+  await page.getByRole('button', { name: '刷新匹配' }).click()
+  await page.getByText('匹配失败，请刷新匹配。').waitFor()
+  assert.equal(await page.getByRole('button', { name: '复制未匹配材料' }).count(), 0)
+  await page.getByLabel('账号材料', { exact: true }).fill('invalid material')
+  assert.equal(await page.getByRole('button', { name: /导出未匹配材料/ }).count(), 0)
+  assert.equal(state.submissions, 0)
+})
+
+test('unmatched material is retained on an incomplete enrollment receipt', async t => {
+  const { page } = await fixture(t, { enrollResult: { enabled: 1, queued: 0, already_enabled: 0, skipped: 0, rows: [] } })
+  await matching(page)
+  await page.getByRole('button', { name: '复制未匹配材料' }).waitFor()
+  assert.equal(await page.getByRole('button', { name: '复制未匹配材料' }).isDisabled(), true)
+  await page.getByRole('button', { name: '补材料并启用 401 恢复' }).click()
+  await page.getByText(/提交失败或结果未知/).waitFor()
+  assert.equal(await page.getByLabel('账号材料', { exact: true }).inputValue(), material)
 })
 
 test('initial load, full identifiers, preview invalidation, terminal reasons and archive', async t => {

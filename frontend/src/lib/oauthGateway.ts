@@ -27,6 +27,17 @@ export function parseMaterial(source: string, format: 'txt' | 'json'): Account[]
   if (!accounts.length || accounts.length > 100) throw new Error('Provide 1–100 accounts')
   return accounts
 }
+// Select from the original material, not parsed accounts that omit empty fields.
+export function filterMaterial(source: string, format: 'txt' | 'json', keep: (identifier: string) => boolean): string {
+  const accounts = parseMaterial(source, format)
+  const text = source.replace(/^\uFEFF/, '')
+  if (format === 'json') {
+    const rows = (JSON.parse(text) as unknown[]).filter((_, i) => keep(accounts[i].identifier.trim().toLowerCase()))
+    return rows.length ? JSON.stringify(rows, null, 2) : ''
+  }
+  return text.split(/(?<=\n)/).filter(line => line.trim() && keep(line.split('----')[0].trim().toLowerCase())).join('')
+}
+
 export function previewMatches(preview: { revision: number } | null, revision: number): boolean {
   return preview !== null && preview.revision === revision
 }

@@ -9,7 +9,7 @@ import { Select } from '../components/ui/select'
 import { api, PROXY_POOL_CHANGED, type ProxyRow, type ProxyTestResult } from '../api'
 import { ProxyPoolSelect } from '../components/ProxyPoolSelect'
 import { formatProxyDisplayURL, formatProxyIdentity, proxyIsUsable } from '../lib/accountProxyBinding'
-import { createSubmission, parseMaterial, withAccountRuntimeProxies, previewMatches, readPendingRequest, rememberPendingRequest, forgetPendingRequest, type Account, type GatewayInput, type Problem } from '../lib/oauthGateway'
+import { createSubmission, filterMaterial, parseMaterial, withAccountRuntimeProxies, previewMatches, readPendingRequest, rememberPendingRequest, forgetPendingRequest, type Account, type GatewayInput, type Problem } from '../lib/oauthGateway'
 import { OAuthAccountMatches, type EnrollResult } from '../components/OAuthAccountMatches'
 import { OAuthJobs, type Job } from '../components/OAuthJobs'
 import { gatewayRequest, GatewayError } from '../lib/oauthGatewayApi'
@@ -166,6 +166,13 @@ export default function OAuthGateway({ embedded = false, active = true }: { embe
     setRetry(null)
     if (fileRef.current) fileRef.current.value = ''
     invalidate(); hadPreview.current = false; setPreviewChanged(false)
+  }
+  const applyEnrollmentResult = (result: EnrollResult) => {
+    const completed = new Set(result.rows.filter(row => row.status === 'enabled' || row.status === 'queued').map(row => row.identifier.trim().toLowerCase()))
+    const remaining = filterMaterial(source, format, id => !completed.has(id))
+    if (!remaining) clearMaterial()
+    else { setSource(remaining); if (fileRef.current) fileRef.current.value = ''; invalidate() }
+    setEnrollResult(result); setArchived(false); setReload(n => n + 1)
   }
   const run = async (name: string, fn: (signal: AbortSignal) => Promise<void>) => {
     const owner = controller.current
@@ -554,7 +561,7 @@ export default function OAuthGateway({ embedded = false, active = true }: { embe
       </fieldset>
       <div className="space-y-3 border-t border-border pt-4">
         <Button variant="outline" aria-pressed={matchMode} disabled={formLocked || !!retry || !!pending.preview || !settings?.auto_recovery_supported} onClick={() => { invalidate(); setMatchMode(!matchMode) }}>{matchMode ? tr('Exit matching mode', '退出匹配模式') : tr('Match existing accounts', '匹配已有账号')}</Button>
-        {matchMode && <OAuthAccountMatches accounts={material.accounts} error={material.error || errors.material || ''} zh={zh} revision={revision} locked={formLocked || setupBusy || settingsDirty || !settings?.configured || !!pending.preview} onBusy={setEnrollBusy} onSuccess={result => { if (result.skipped === 0) clearMaterial(); else invalidate(); setEnrollResult(result); setArchived(false); setReload(n => n + 1) }} />}
+        {matchMode && <OAuthAccountMatches source={source} format={format} accounts={material.accounts} error={material.error || errors.material || ''} zh={zh} revision={revision} locked={formLocked || setupBusy || settingsDirty || !settings?.configured || !!pending.preview} onBusy={setEnrollBusy} onSuccess={applyEnrollmentResult} />}
         {matchMode && enrollResult && <div role="status" className="space-y-1 rounded-md border border-border p-3 text-sm"><p>{tr(`Enabled ${enrollResult.enabled}, including ${enrollResult.queued} queued for recovery · Already enabled ${enrollResult.already_enabled} · Skipped ${enrollResult.skipped}`, `已启用 ${enrollResult.enabled} 个，其中 ${enrollResult.queued} 个进入恢复队列 · 原已启用 ${enrollResult.already_enabled} 个 · 跳过 ${enrollResult.skipped} 个`)}</p>{enrollResult.rows.filter(row => !['enabled', 'queued', 'already_enabled'].includes(row.status)).map((row, i) => <p className="break-all" key={i}>#{row.account_id} · {row.identifier} · {row.status}</p>)}</div>}
         <p id="oauth-submit-reason" role="status" className="break-words text-sm">{submitReason || tr('Preview passed. Create one job to begin authorization.', '预检通过，可以创建授权任务。')}</p>
         <div className="flex flex-wrap gap-2"><Button variant="outline" disabled={!!previewReason} aria-describedby="oauth-submit-reason" onClick={checkPreview}>{pending.preview ? tr('Checking…', '预检中…') : tr('Preview', '预检')}</Button><Button disabled={!!submitReason} aria-describedby="oauth-submit-reason" onClick={submit}>{pending.submit ? tr('Submitting…', '提交中…') : repairing ? tr('Authorize and repair this account', '授权并修复原账号') : tr('Create authorization job', '创建授权任务')}</Button></div>

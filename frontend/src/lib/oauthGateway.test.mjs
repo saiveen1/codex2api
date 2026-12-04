@@ -1,6 +1,29 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { parseMaterial, withAccountRuntimeProxies, previewMatches, createSubmission, readPendingRequest, rememberPendingRequest, forgetPendingRequest, pendingRequestStorageKey } from './oauthGateway.ts'
+import { filterMaterial, parseMaterial, withAccountRuntimeProxies, previewMatches, createSubmission, readPendingRequest, rememberPendingRequest, forgetPendingRequest, pendingRequestStorageKey } from './oauthGateway.ts'
+
+test('material filtering preserves original TXT rows, CRLF, order and password whitespace', () => {
+  const kept = ' New@Example.invalid ---- pass  ----secret\r\n'
+  const last = 'last@example.invalid----last-pass----secret'
+  const source = '\uFEFFold@example.invalid----old----secret\r\n\r\n' + kept + last
+  assert.equal(filterMaterial(source, 'txt', id => id === 'new@example.invalid'), kept)
+  assert.equal(filterMaterial(source, 'txt', id => id !== 'old@example.invalid'), kept + last)
+  assert.equal(filterMaterial(source, 'txt', () => false), '')
+  assert.throws(() => filterMaterial('bad----extra----delimiter----secret', 'txt', () => true))
+})
+
+test('material filtering preserves original JSON objects including empty proxy fields and delimiter passwords', () => {
+  const rows = [
+    { identifier: 'done@example.invalid', password: 'done', totp_secret: 'secret' },
+    { identifier: ' New@example.invalid ', password: ' pass----word ', totp_secret: 'lowercase', proxy: null, runtime_proxy: '' },
+    { identifier: 'blocked@example.invalid', password: 'blocked', totp_secret: 'secret', proxy: { scheme: 'http', host: 'proxy.invalid', username: 'fixture', password: 'synthetic' } },
+  ]
+  const source = '\uFEFF' + JSON.stringify(rows)
+  assert.deepEqual(JSON.parse(filterMaterial(source, 'json', id => id === 'new@example.invalid')), [rows[1]])
+  assert.deepEqual(JSON.parse(filterMaterial(source, 'json', id => id !== 'done@example.invalid')), rows.slice(1))
+  assert.equal(filterMaterial(source, 'json', () => false), '')
+  assert.throws(() => filterMaterial('{', 'json', () => true))
+})
 
 test('TXT preserves password whitespace and rejects ambiguous delimiters', () => {
   assert.deepEqual(parseMaterial('user---- pass ----totp\n', 'txt'), [{ identifier: 'user', password: ' pass ', totp_secret: 'totp' }])
