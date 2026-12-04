@@ -81,7 +81,7 @@ func (s *State) AccountRecoveryStatuses(ids map[int64]struct{}) map[int64]Accoun
 	var out map[int64]AccountRecoveryStatus
 	for _, r := range s.Recoveries {
 		id := r.Snapshot.AccountID
-		if _, ok := ids[id]; !ok || !r.Enabled || (r.State == "ready" && r.LastOutcome == "") {
+		if _, ok := ids[id]; !ok || !r.Enabled {
 			continue
 		}
 		status := AccountRecoveryStatus{State: r.State, Generation: r.Snapshot.Generation, Family: r.Snapshot.Family}

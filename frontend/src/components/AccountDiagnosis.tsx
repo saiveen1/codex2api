@@ -9,7 +9,9 @@ export default function AccountDiagnosis({ account, compact = false }: { account
   const diagnosis = getAccountFailure(account)
   const failure = compact && account.enabled !== false && (account.status === 'error' || account.status === 'unauthorized')
     ? null : diagnosis
-  const recovery = account.oauth_recovery
+  // Standby without an outcome is an enrollment badge, not a diagnosis.
+  const current = account.oauth_recovery
+  const recovery = current?.state === 'ready' && !current.outcome ? undefined : current
   const reason = (code: string) => t(`accounts.diagnosis.reason.${code}`, { defaultValue: code })
   const failureText = failure && (failure.code
     ? t(`accounts.diagnosis.reason.${failure.code}`, {

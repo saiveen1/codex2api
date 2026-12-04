@@ -527,6 +527,7 @@
     }
   },
   "accounts": {
+    "autoOAuthEnabled": "自動 OAuth 已啟用",
     "allowedAPIKeysUnavailable": "尚未讀取到 API Key 清單，暫時無法變更白名單。",
     "batchAutoPauseDesc": "只修改勾選的欄位（{{count}} 個帳號），其餘保持原值。勾選門檻後留白或填 0 會清除該門檻。",
     "batchKeep": "保持不變",

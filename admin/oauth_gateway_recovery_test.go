@@ -113,6 +113,17 @@ func TestAccountOAuthRecoveryDiagnosisEndpoints(t *testing.T) {
 			}
 			return rec.Body.String()
 		}
+		for _, enabled := range []bool{true, false} {
+			if err := state.Update(func(s *service.State) error {
+				s.Recoveries = []service.Recovery{{Snapshot: snap, State: "ready", Enabled: enabled}}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if body := get(); strings.Contains(body, `"oauth_recovery":{"state":"ready"}`) != enabled {
+				t.Fatalf("%s: standby enrollment not reflected, enabled=%t", path, enabled)
+			}
+		}
 		writeRecovery(snap.Generation, false)
 		if body := get(); !strings.Contains(body, `"cause":"account_deactivated"`) || !strings.Contains(body, `"error_message":"synthetic 401"`) || strings.Contains(body, "fixture-private-password") {
 			t.Fatalf("%s: missing safe diagnosis: %s", path, body)

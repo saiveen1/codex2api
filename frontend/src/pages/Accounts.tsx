@@ -1331,6 +1331,7 @@ const AccountTableRow = memo(function AccountTableRow({
                                   )}
                                   <div className="flex flex-wrap items-center gap-1">
                                     <AccountTrainingOptOutBadge account={account} />
+                                    {account.oauth_recovery && <AutoOAuthBadge />}
                                     {showEmailDomainTags &&
                                       getAccountEmailDomain(account) && (
                                         <EmailDomainBadge
@@ -13860,6 +13861,11 @@ function ChipList({
   );
 }
 
+function AutoOAuthBadge() {
+  const { t } = useTranslation();
+  return <span className="inline-flex w-fit items-center rounded-md bg-emerald-500/10 px-1.5 py-0.5 text-[10px] font-medium leading-tight text-emerald-700 dark:text-emerald-300">{t("accounts.autoOAuthEnabled")}</span>;
+}
+
 function EmailDomainBadge({
   domain,
   t,
@@ -14154,6 +14160,7 @@ function AccountMobileCard({
             </div>
             <AccountUAStatus display={account.codex_ua_display} />
             <AccountTrainingOptOutBadge account={account} />
+            {account.oauth_recovery && <AutoOAuthBadge />}
             {chatgptAccountId && (
               <div
                 className="codex-account-card__chatgpt-id"

@@ -1071,6 +1071,7 @@
     "heroChannelTitle": "{{channel}}：可用账号 {{available}}/{{total}} · 今日请求 {{requests}}"
   },
   "accounts": {
+    "autoOAuthEnabled": "自动 OAuth 已启用",
     "uaDisplay": {
       "system": "系统：{{value}}", "client": "客户端：{{value}}", "saved": "当前配置结果", "full": "查看完整 User-Agent",
       "oauth": "{{value}}（OAuth 匹配）", "pool": "跟随全局（号池当前分配：{{value}}）", "global": "{{value}}（全局设置）",
