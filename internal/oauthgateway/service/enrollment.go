@@ -115,7 +115,7 @@ func (a *App) EnrollRecovery(ctx context.Context, in EnrollmentInput) (Enrollmen
 	if err != nil {
 		return result, err
 	}
-	if err = checkRecoveryCapability(cap); err != nil {
+	if err = compatible(cap); err != nil {
 		return result, err
 	}
 
@@ -154,6 +154,8 @@ func (a *App) EnrollRecovery(ctx context.Context, in EnrollmentInput) (Enrollmen
 			case old.Epoch != item.RecoveryEpoch:
 				// A response lost before a subsequent disable cannot re-enroll it.
 				row.Status = "account_changed"
+			case checkRecoveryCapability(cap, snap) != nil:
+				row.Status = "unavailable"
 			default:
 				busy := false
 				for _, j := range s.Jobs {
@@ -166,7 +168,7 @@ func (a *App) EnrollRecovery(ctx context.Context, in EnrollmentInput) (Enrollmen
 					row.Status = "account_busy"
 					break
 				}
-				material.ExpectedIdentity = &snap.Identity
+				material.ExpectedIdentity = snap.expectedIdentity()
 				r := Recovery{Snapshot: snap, Material: material, Options: options, Settings: settings, Enabled: true, Epoch: old.Epoch + 1, State: "ready"}
 				row.Status = "enabled"
 				if candidate.NeedsRecovery {

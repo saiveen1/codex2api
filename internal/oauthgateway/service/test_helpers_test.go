@@ -110,6 +110,7 @@ func capabilities() upstream.Capabilities {
 	c.Protocol.Revision = 3
 	c.OAuthMethods = []string{"password_totp"}
 	c.Features = map[string]bool{"result_item_mapping": true, "request_id_lookup": true, "proxy_check": true, "expected_identity_guard": true}
+	c.Recovery.ReturnResultPolicy = upstream.ReturnResultIdentityPolicy
 	c.Countries = []string{"US"}
 	c.Environments = []string{"chrome_windows"}
 	c.ProxyModes = []string{"system", "custom"}

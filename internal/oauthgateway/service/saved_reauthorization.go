@@ -96,12 +96,13 @@ func (a *App) ReauthorizeSaved(ctx context.Context, id int64, requestID string) 
 		if err != nil {
 			return fault(409, "recovery_account_unavailable", "无法读取可恢复的原账号身份，未发起重新授权。")
 		}
-		if snap.Identity != r.Snapshot.Identity || snap.Family != r.Snapshot.Family || !strings.EqualFold(snap.Identifier, r.Snapshot.Identifier) || !strings.EqualFold(material.Identifier, snap.Identifier) || snap.Generation < r.Snapshot.Generation || snap.Identity.ChatGPTUserID == "" || snap.Identity.ChatGPTAccountID == "" || snap.CredentialVersion == "" {
+		if !snap.SameBinding(r.Snapshot) || !strings.EqualFold(material.Identifier, snap.Identifier) || snap.Generation < r.Snapshot.Generation || snap.Identity.ChatGPTUserID == "" || (!snap.PersonalFree && snap.Identity.ChatGPTAccountID == "") || snap.CredentialVersion == "" {
 			return fault(409, "recovery_identity_mismatch", "原主体、工作区或凭据版本变化，未发起重新授权。")
 		}
-		material.ExpectedIdentity = &snap.Identity
+		request := upstream.SubmitRequest{RequestID: "bridge_" + hex.EncodeToString(nonce[:]), Accounts: []upstream.Account{material}, Options: r.Options}
+		snap.bindRequest(&request)
 		job := Job{ID: requestID, Fingerprint: fp, Settings: r.Settings, Recovery: &snap, RecoveryEpoch: r.Epoch, SaveCredentials: true, CreatedAt: now, UpdatedAt: now,
-			Groups: []Group{{Request: upstream.SubmitRequest{RequestID: "bridge_" + hex.EncodeToString(nonce[:]), Accounts: []upstream.Account{material}, Options: r.Options}, Lines: []int{1}, Masks: []string{mask(material.Identifier)}, Stage: "queued", Deliveries: []Delivery{}}}}
+			Groups: []Group{{Request: request, Lines: []int{1}, Masks: []string{mask(material.Identifier)}, Stage: "queued", Deliveries: []Delivery{}}}}
 		r.State, r.JobID, r.Error = "recovering", requestID, nil
 		r.PendingGeneration = snap.Generation
 		r.Attempts++

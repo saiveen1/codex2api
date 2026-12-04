@@ -231,16 +231,16 @@ func TestOAuthRecoveryRefreshBeforePasswordAndCapabilityGuard(t *testing.T) {
 	}
 	cap := capabilities()
 	cap.Features["automatic_reauthorization"] = false
-	if err := checkRecoveryCapability(cap); err != nil {
+	if err := checkRecoveryCapability(cap, target.snapshot); err != nil {
 		t.Fatal("ordinary guarded password_totp wrongly disabled")
 	}
 	delete(cap.Features, "expected_identity_guard")
-	if checkRecoveryCapability(cap) == nil {
+	if checkRecoveryCapability(cap, target.snapshot) == nil {
 		t.Fatal("unguarded recovery allowed")
 	}
 	cap = capabilities()
 	cap.OAuthMethods = nil
-	if checkRecoveryCapability(cap) == nil {
+	if checkRecoveryCapability(cap, target.snapshot) == nil {
 		t.Fatal("missing password_totp allowed")
 	}
 }

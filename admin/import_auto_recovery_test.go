@@ -89,7 +89,7 @@ func notesImportFixture(t *testing.T) (*Handler, *gin.Engine, *oauthGatewayMemor
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"ok":true,"data":{"protocol":{"name":"codex-account-gateway.oauth","version":1,"revision":3},"oauth_methods":["password_totp"],"features":{"expected_identity_guard":true,"result_item_mapping":true,"request_id_lookup":true},"countries":["auto"],"environments":["auto"],"proxy_modes":["system"],"workspace_policies":["team_preferred"],"max_batch_size":100,"max_upload_bytes":1048576}}`))
+		_, _ = w.Write([]byte(`{"ok":true,"data":{"protocol":{"name":"codex-account-gateway.oauth","version":1,"revision":3},"oauth_methods":["password_totp"],"features":{"expected_identity_guard":true,"result_item_mapping":true,"request_id_lookup":true},"recovery":{"return_result_policy":"return_result"},"countries":["auto"],"environments":["auto"],"proxy_modes":["system"],"workspace_policies":["team_preferred"],"max_batch_size":100,"max_upload_bytes":1048576}}`))
 	}))
 	t.Cleanup(remote.Close)
 	if err := store.Update(func(s *service.State) error {

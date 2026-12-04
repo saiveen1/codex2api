@@ -24,15 +24,19 @@ func OAuthRecoverySnapshot(row *AccountRow) (service.RecoverySnapshot, error) {
 		return service.RecoverySnapshot{}, service.LocalImportError("recovery_account_unavailable")
 	}
 	user := strings.TrimSpace(row.GetCredential("user_id"))
+	personalFree := openaiidentity.PersonalFree(row.GetCredential("plan_type"), row.GetCredentialStringMap("custom_headers"))
 	workspace := openaiidentity.NormalizeWorkspaceID(row.GetCredential("workspace_id"))
-	if workspace == "" {
+	if workspace == "" && row.GetCredential("codex_workspace_error") == "" {
 		workspace = openaiidentity.NormalizeWorkspaceID(row.GetCredential("account_id"))
+	}
+	if !openaiidentity.ValidWebWorkspaceID(workspace) {
+		workspace = ""
 	}
 	identifier := strings.ToLower(strings.TrimSpace(row.GetCredential("email")))
 	if identifier == "" {
 		identifier = strings.TrimSpace(row.GetCredential("phone_number"))
 	}
-	if user == "" || !openaiidentity.ValidWebWorkspaceID(workspace) || identifier == "" || row.CredentialGeneration <= 0 || row.CredentialFamilyID == "" {
+	if user == "" || (!personalFree && workspace == "") || identifier == "" || row.CredentialGeneration <= 0 || row.CredentialFamilyID == "" {
 		return service.RecoverySnapshot{}, service.LocalImportError("recovery_identity_unverified")
 	}
 	// Metadata and cooldown writes do not invalidate an otherwise unchanged token.
@@ -42,7 +46,7 @@ func OAuthRecoverySnapshot(row *AccountRow) (service.RecoverySnapshot, error) {
 	}
 	raw, _ := json.Marshal(version)
 	digest := sha256.Sum256(raw)
-	return service.RecoverySnapshot{AccountID: row.ID, Identifier: identifier, Identity: upstream.Identity{ChatGPTUserID: user, ChatGPTAccountID: workspace}, Generation: row.CredentialGeneration, Family: row.CredentialFamilyID, CredentialVersion: hex.EncodeToString(digest[:])}, nil
+	return service.RecoverySnapshot{AccountID: row.ID, Identifier: identifier, Identity: upstream.Identity{ChatGPTUserID: user, ChatGPTAccountID: workspace}, Generation: row.CredentialGeneration, Family: row.CredentialFamilyID, CredentialVersion: hex.EncodeToString(digest[:]), PersonalFree: personalFree}, nil
 }
 
 // RecoverOAuthGatewayAccount uses the existing Codex generation/family fence.
@@ -72,10 +76,15 @@ func (db *DB) RecoverOAuthGatewayAccount(ctx context.Context, expected service.R
 		if err != nil {
 			return err
 		}
-		if current != expected {
+		if !current.SameCredentialVersion(expected) {
 			return service.LocalImportError("recovery_credentials_changed")
 		}
-		if credentialStringFromMap(updates, "user_id") != expected.Identity.ChatGPTUserID || credentialStringFromMap(updates, "workspace_id") != expected.Identity.ChatGPTAccountID {
+		workspace := credentialStringFromMap(updates, "workspace_id")
+		workspaceMatches := workspace == expected.Identity.ChatGPTAccountID
+		if expected.PersonalFree {
+			workspaceMatches = (workspace == "" || openaiidentity.ValidWebWorkspaceID(workspace)) && credentialStringFromMap(updates, "account_id") == workspace && credentialStringFromMap(updates, "plan_type") == "free"
+		}
+		if credentialStringFromMap(updates, "user_id") != expected.Identity.ChatGPTUserID || !workspaceMatches {
 			return service.LocalImportError("recovery_identity_mismatch")
 		}
 		merged := mergeCredentialMaps(row.Credentials, updates)
@@ -123,7 +132,7 @@ func (db *DB) CompleteOAuthRecoveryRefresh(ctx context.Context, original service
 		if err != nil {
 			return err
 		}
-		if current.Identity != original.Identity || current.Family != original.Family || current.Identifier != original.Identifier || current.Generation != original.Generation+1 || attemptID == "" || row.GetCredential("codex_refresh_attempt_id") != attemptID || row.GetCredential("access_token") != accessToken || row.GetCredential("refresh_token") != refreshToken {
+		if !current.SameBinding(original) || current.Generation != original.Generation+1 || attemptID == "" || row.GetCredential("codex_refresh_attempt_id") != attemptID || row.GetCredential("access_token") != accessToken || row.GetCredential("refresh_token") != refreshToken {
 			return ErrCodexCredentialsChanged
 		}
 		if row.CooldownReason == "unauthorized" {

@@ -53,7 +53,7 @@ func (t oauthGatewayTarget) RefreshBeforeRecovery(ctx context.Context, snap serv
 	if err != nil {
 		return false, err
 	}
-	if current != snap {
+	if !current.SameCredentialVersion(snap) {
 		return false, service.LocalImportError("recovery_credentials_changed")
 	}
 	err = t.h.store.RefreshOAuthRecoveryAccount(ctx, snap)
@@ -83,7 +83,8 @@ func (t oauthGatewayTarget) Recover(ctx context.Context, snap service.RecoverySn
 	if c.AuthMode != "" || c.AgentIdentity != nil || c.AgentPrivateKey != "" || c.AgentRuntimeID != "" || strings.TrimSpace(c.RefreshToken) == "" || strings.TrimSpace(c.AccessToken) == "" {
 		return oauthGatewayImportFailure("invalid_gateway_account")
 	}
-	if strings.TrimSpace(c.ChatGPTUserID) != snap.Identity.ChatGPTUserID || openaiidentity.NormalizeWorkspaceID(c.ChatGPTAccountID) != snap.Identity.ChatGPTAccountID {
+	returnedWorkspace := openaiidentity.NormalizeWorkspaceID(c.ChatGPTAccountID)
+	if strings.TrimSpace(c.ChatGPTUserID) != snap.Identity.ChatGPTUserID || (!snap.PersonalFree && returnedWorkspace != snap.Identity.ChatGPTAccountID) {
 		return oauthGatewayImportFailure("recovery_identity_mismatch")
 	}
 	tokens := sub2apiAccountEntryToTokens(result.sub2apiAccountEntry)
@@ -94,24 +95,51 @@ func (t oauthGatewayTarget) Recover(ctx context.Context, snap service.RecoverySn
 	if !strings.EqualFold(seed.email, snap.Identifier) {
 		return oauthGatewayImportFailure("recovery_identity_mismatch")
 	}
-	mismatch := func(user, workspace, email string) bool {
-		return (user != "" && user != snap.Identity.ChatGPTUserID) || (workspace != "" && openaiidentity.NormalizeWorkspaceID(workspace) != snap.Identity.ChatGPTAccountID) || (email != "" && !strings.EqualFold(email, snap.Identifier))
+	workspace := snap.Identity.ChatGPTAccountID
+	if snap.PersonalFree {
+		if !strings.EqualFold(seed.planType, "free") {
+			return oauthGatewayImportFailure("recovery_identity_mismatch")
+		}
+		seed.planType = "free"
+		workspace = firstNonEmpty(returnedWorkspace, seed.workspaceID)
+		if workspace != "" && !openaiidentity.ValidWebWorkspaceID(workspace) {
+			return oauthGatewayImportFailure("recovery_identity_mismatch")
+		}
 	}
-	if info := auth.ParseIDToken(c.IDToken); info != nil && mismatch(info.UserID, info.ChatGPTAccountID, info.Email) {
+	loginProven := false
+	mismatch := func(user, tokenWorkspace, email, plan string) bool {
+		if user == snap.Identity.ChatGPTUserID && strings.EqualFold(email, snap.Identifier) {
+			loginProven = true
+		}
+		id := openaiidentity.NormalizeWorkspaceID(tokenWorkspace)
+		return (user != "" && user != snap.Identity.ChatGPTUserID) || (tokenWorkspace != "" && id != workspace) ||
+			(email != "" && !strings.EqualFold(email, snap.Identifier)) || (snap.PersonalFree && plan != "" && !strings.EqualFold(plan, "free"))
+	}
+	if info := auth.ParseIDToken(seed.idToken); info != nil && mismatch(info.UserID, info.ChatGPTAccountID, info.Email, info.PlanType) {
 		return oauthGatewayImportFailure("recovery_identity_mismatch")
 	}
-	if info := auth.ParseAccessToken(c.AccessToken); info != nil && mismatch(info.UserID, info.ChatGPTAccountID, info.Email) {
+	if info := auth.ParseAccessToken(seed.accessToken); info != nil && mismatch(info.UserID, info.ChatGPTAccountID, info.Email, info.PlanType) {
 		return oauthGatewayImportFailure("recovery_identity_mismatch")
 	}
-	seed.accountID, seed.workspaceID, seed.userID = snap.Identity.ChatGPTAccountID, snap.Identity.ChatGPTAccountID, snap.Identity.ChatGPTUserID
+	// The gateway does not assert the old identity in return_result mode.
+	if snap.PersonalFree && !loginProven {
+		return oauthGatewayImportFailure("recovery_identity_unverified")
+	}
+	seed.accountID, seed.workspaceID, seed.userID = workspace, workspace, snap.Identity.ChatGPTUserID
 	parsed := tokenCredentialMap(seed)
-	updates := map[string]any{"user_id": snap.Identity.ChatGPTUserID, "workspace_id": snap.Identity.ChatGPTAccountID, "account_id": snap.Identity.ChatGPTAccountID, "session_token": ""}
+	updates := map[string]any{"user_id": snap.Identity.ChatGPTUserID, "workspace_id": workspace, "account_id": workspace, "session_token": ""}
+	if snap.PersonalFree {
+		updates["id_token"] = ""
+		if workspace != snap.Identity.ChatGPTAccountID {
+			updates["workspace_name"] = ""
+		}
+	}
 	for _, key := range []string{"access_token", "refresh_token", "id_token", "expires_at", "access_token_type", "plan_type"} {
 		if value, ok := parsed[key]; ok {
 			updates[key] = value
 		}
 	}
-	if name := oauthGatewayWorkspaceName(raw, snap.Identity.ChatGPTAccountID); name != "" {
+	if name := oauthGatewayWorkspaceName(raw, workspace); name != "" {
 		updates["workspace_name"] = name
 	}
 	setOAuthGatewayEnvironment(updates, raw)

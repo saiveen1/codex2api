@@ -281,10 +281,11 @@ func (a *App) Preview(ctx context.Context, in Input) (Preview, error) {
 		return p, e
 	}
 	if in.RecoveryAccountID > 0 {
-		if _, e = a.bindRecovery(ctx, in, groups); e != nil {
-			return p, e
+		snap, err := a.bindRecovery(ctx, in, groups)
+		if err != nil {
+			return p, err
 		}
-		if e = checkRecoveryCapability(cap); e != nil {
+		if e = checkRecoveryCapability(cap, *snap); e != nil {
 			return p, e
 		}
 	}

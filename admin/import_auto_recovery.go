@@ -125,7 +125,7 @@ func (h *Handler) preserveImportRecoveryFailure(row *database.AccountRow, token 
 	if workspace == "" {
 		workspace = openaiidentity.NormalizeWorkspaceID(seed.accountID)
 	}
-	if !strings.EqualFold(seed.email, snap.Identifier) || seed.userID != snap.Identity.ChatGPTUserID || workspace != snap.Identity.ChatGPTAccountID {
+	if !strings.EqualFold(seed.email, snap.Identifier) || seed.userID != snap.Identity.ChatGPTUserID || (!snap.PersonalFree && workspace != snap.Identity.ChatGPTAccountID) {
 		return false
 	}
 	status, cooldown, diagnostic := row.Status, row.CooldownReason, row.ErrorMessage+" "+row.GetCredential("codex_refresh_error")
@@ -175,7 +175,7 @@ func (h *Handler) finishImportedRecovery(c *importRecoveryCollector) *importReco
 			continue
 		}
 		snap, err := database.OAuthRecoverySnapshot(row)
-		if err != nil || entry.identifier == "" || entry.user == "" || entry.workspace == "" || snap.Identifier != entry.identifier || snap.Identity.ChatGPTUserID != entry.user || snap.Identity.ChatGPTAccountID != entry.workspace {
+		if err != nil || entry.identifier == "" || entry.user == "" || snap.Identifier != entry.identifier || snap.Identity.ChatGPTUserID != entry.user || (!snap.PersonalFree && snap.Identity.ChatGPTAccountID != entry.workspace) {
 			continue
 		}
 		inputs = append(inputs, service.EnrollmentAccount{AccountID: id, CredentialVersion: service.RecoveryEnrollmentVersion(snap), Identifier: entry.identifier, Password: entry.material.password, TOTPSecret: entry.material.totp})

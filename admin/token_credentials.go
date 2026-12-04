@@ -524,9 +524,17 @@ func (h *Handler) prepareImportedTokenSeeds(ctx context.Context, tokens []import
 			return errors.New("import identity: invalid custom headers")
 		}
 		seed.customHeaders = headers
-		seed, err = h.prepareTokenCredentialSeed(ctx, seed, settings.proxyForToken(tokens[i]), 0, plannedProxies...)
-		if err != nil {
-			return err
+		// Personal Free recovery can bind to the login without probing for a missing workspace.
+		if !seed.invalidWorkspace && seed.workspaceID == "" && (seed.accountID == "" || strings.HasPrefix(strings.ToLower(seed.accountID), "org-")) && seed.userID != "" && seed.email != "" && seed.refreshToken != "" &&
+			settings.autoRecovery && tokens[i].recoveryMaterial != nil && openaiidentity.PersonalFree(seed.planType, headers) {
+			// An outside-the-token organization ID is not evidence of a workspace.
+			seed.accountID = ""
+			seed.identityPrepared = true
+		} else {
+			seed, err = h.prepareTokenCredentialSeed(ctx, seed, settings.proxyForToken(tokens[i]), 0, plannedProxies...)
+			if err != nil {
+				return err
+			}
 		}
 		tokens[i].preparedSeed = &seed
 	}

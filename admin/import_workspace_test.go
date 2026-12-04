@@ -55,11 +55,14 @@ func importWorkspaceContext(t *testing.T, email, target string, calls *int) cont
 	}))
 }
 
-func runWorkspaceFileImport(t *testing.T, h *Handler, ctx context.Context, format string, payload any) *httptest.ResponseRecorder {
+func runWorkspaceFileImport(t *testing.T, h *Handler, ctx context.Context, format string, payload any, enableRecovery ...bool) *httptest.ResponseRecorder {
 	t.Helper()
 	var body bytes.Buffer
 	writer := multipart.NewWriter(&body)
 	_ = writer.WriteField("format", format)
+	if len(enableRecovery) == 1 && enableRecovery[0] {
+		_ = writer.WriteField("enable_auto_recovery", "true")
+	}
 	part, err := writer.CreateFormFile("file", "credentials.json")
 	if err != nil {
 		t.Fatal(err)

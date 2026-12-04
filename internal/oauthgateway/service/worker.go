@@ -335,7 +335,7 @@ func (a *App) prepare(ctx context.Context, o *upstream.OAuthClient, c Target, jo
 		return stop(err)
 	}
 	if job.Recovery != nil {
-		if err = checkRecoveryCapability(cap); err != nil {
+		if err = checkRecoveryCapability(cap, *job.Recovery); err != nil {
 			return a.failGroup(job.ID, index, "needs_review", publicError(err))
 		}
 		if err = a.checkRecoveryJob(ctx, job); err != nil {

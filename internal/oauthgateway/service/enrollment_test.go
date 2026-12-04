@@ -7,6 +7,8 @@ import (
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/codex2api/internal/oauthgateway/upstream"
 )
 
 type enrollmentTestTarget struct {
@@ -73,6 +75,43 @@ func TestEnrollRecoveryStandbyAndIdempotency(t *testing.T) {
 	if strings.Contains(string(raw), in.Accounts[0].Password) || strings.Contains(string(raw), "JBSWY") {
 		t.Fatal("material leaked in result")
 	}
+}
+
+func TestEnrollRecoveryPersonalFreeUsesReturnResult(t *testing.T) {
+	a, store, target, in := enrollmentFixture(t, true)
+	strict := target.snapshot
+	target.snapshot.PersonalFree = true
+	if !target.snapshot.SameCredentialVersion(strict) || strict.SameCredentialVersion(target.snapshot) {
+		t.Fatal("queued strict jobs must stay strict, and Free jobs must retain their Free eligibility")
+	}
+	target.snapshot.Identity.ChatGPTAccountID = ""
+	in.Accounts[0].CredentialVersion = RecoveryEnrollmentVersion(target.snapshot)
+	cap := capabilities()
+	cap.Recovery.ReturnResultPolicy = ""
+	if checkRecoveryCapability(cap, target.snapshot) == nil {
+		t.Fatal("accepted a gateway without return_result capability")
+	}
+	result, err := a.EnrollRecovery(t.Context(), in)
+	if err != nil || result.Queued != 1 {
+		t.Fatalf("Free enrollment not queued: %+v %v", result, err)
+	}
+	if _, err := a.Step(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	state, _ := store.View()
+	if len(state.Jobs) != 1 {
+		t.Fatal("Free recovery job missing")
+	}
+	view := drive(t, a, state.Jobs[0].ID)
+	if view.Imported != 1 || target.recovered != 1 || target.submits != 1 || target.imports != 0 {
+		t.Fatalf("Free recovery did not update the existing account: %+v", view.JobSummary)
+	}
+	for _, request := range target.requests {
+		if request.RequestID == state.Jobs[0].ID && request.IdentityPolicy == upstream.ReturnResultIdentityPolicy && request.Accounts[0].ExpectedIdentity == nil {
+			return
+		}
+	}
+	t.Fatal("worker did not submit the declared return_result policy")
 }
 
 func TestEnrollRecoveryInvalidAccountReauthorizesAfterRestart(t *testing.T) {

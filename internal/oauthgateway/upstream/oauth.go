@@ -33,11 +33,15 @@ type Options struct {
 	Timezone        string          `json:"timezone,omitempty"`
 	WorkspacePolicy string          `json:"workspace_policy,omitempty"`
 }
+
+const ReturnResultIdentityPolicy = "return_result"
+
 type SubmitRequest struct {
-	RequestID  string    `json:"request_id,omitempty"`
-	Accounts   []Account `json:"accounts,omitempty"`
-	SourceText string    `json:"source_text,omitempty"`
-	Options    Options   `json:"options"`
+	RequestID      string    `json:"request_id,omitempty"`
+	Accounts       []Account `json:"accounts,omitempty"`
+	SourceText     string    `json:"source_text,omitempty"`
+	Options        Options   `json:"options"`
+	IdentityPolicy string    `json:"identity_policy,omitempty"`
 }
 type Capabilities struct {
 	Protocol struct {
@@ -53,6 +57,9 @@ type Capabilities struct {
 	WorkspacePolicies []string        `json:"workspace_policies"`
 	MaxBatchSize      int             `json:"max_batch_size"`
 	MaxUploadBytes    int             `json:"max_upload_bytes"`
+	Recovery          struct {
+		ReturnResultPolicy string `json:"return_result_policy"`
+	} `json:"recovery"`
 }
 type Quota struct {
 	Total     int64    `json:"total"`

@@ -18,6 +18,12 @@ func ValidWebWorkspaceID(value string) bool {
 	return true
 }
 
+// PersonalFree keeps explicit workspace routes on strict recovery, even for Free accounts.
+func PersonalFree(plan string, headers map[string]string) bool {
+	override, err := WorkspaceOverrideFromHeadersChecked(headers)
+	return err == nil && override == "" && strings.EqualFold(strings.TrimSpace(plan), "free")
+}
+
 // RequestedWebWorkspace preserves explicit routing. Only an absent/legacy login
 // identity may request authenticated upstream default discovery.
 func RequestedWebWorkspace(legacy string, headers map[string]string) (string, error) {

@@ -31,6 +31,36 @@ type RecoverySnapshot struct {
 	Generation        int64             `json:"generation"`
 	Family            string            `json:"family"`
 	CredentialVersion string            `json:"credential_version"`
+	PersonalFree      bool              `json:"personal_free,omitempty"`
+}
+
+// SameBinding compares the stable account binding across ordinary token refreshes.
+func (s RecoverySnapshot) SameBinding(original RecoverySnapshot) bool {
+	return s.AccountID == original.AccountID && s.Family == original.Family && strings.EqualFold(s.Identifier, original.Identifier) &&
+		s.Identity.ChatGPTUserID == original.Identity.ChatGPTUserID &&
+		(s.PersonalFree && original.PersonalFree || !original.PersonalFree && s.Identity.ChatGPTAccountID == original.Identity.ChatGPTAccountID)
+}
+
+// SameCredentialVersion keeps old strict jobs strict when an account is now recognized as Free.
+func (s RecoverySnapshot) SameCredentialVersion(original RecoverySnapshot) bool {
+	if !original.PersonalFree {
+		s.PersonalFree = false
+	}
+	return s == original
+}
+
+func (s RecoverySnapshot) expectedIdentity() *upstream.Identity {
+	if s.PersonalFree {
+		return nil
+	}
+	return &s.Identity
+}
+
+func (s RecoverySnapshot) bindRequest(req *upstream.SubmitRequest) {
+	req.Accounts[0].ExpectedIdentity = s.expectedIdentity()
+	if s.PersonalFree {
+		req.IdentityPolicy = upstream.ReturnResultIdentityPolicy
+	}
 }
 
 type Recovery struct {
@@ -253,16 +283,22 @@ func (a *App) bindRecovery(ctx context.Context, in Input, groups []Group) (*Reco
 	if len(groups) != 1 || len(groups[0].Request.Accounts) != 1 || !strings.EqualFold(groups[0].Request.Accounts[0].Identifier, snap.Identifier) {
 		return nil, fault(409, "recovery_identity_mismatch", "材料标识与原账号不符，不能替换其他主体。")
 	}
-	if snap.Identity.ChatGPTUserID == "" || snap.Identity.ChatGPTAccountID == "" || snap.Generation <= 0 || snap.CredentialVersion == "" {
+	if snap.Identity.ChatGPTUserID == "" || (!snap.PersonalFree && snap.Identity.ChatGPTAccountID == "") || snap.Generation <= 0 || snap.CredentialVersion == "" {
 		return nil, fault(409, "recovery_identity_unverified", "无法证明原账号主体或工作区，需人工核验（manual_review）。")
 	}
-	groups[0].Request.Accounts[0].ExpectedIdentity = &snap.Identity
+	snap.bindRequest(&groups[0].Request)
 	return &snap, nil
 }
 
-func checkRecoveryCapability(cap upstream.Capabilities) error {
+func checkRecoveryCapability(cap upstream.Capabilities, snap RecoverySnapshot) error {
 	if err := compatible(cap); err != nil {
 		return err
+	}
+	if snap.PersonalFree {
+		if cap.Recovery.ReturnResultPolicy != upstream.ReturnResultIdentityPolicy {
+			return fault(409, "recovery_result_policy_unsupported", "网关不支持 Free 账号所需的授权结果交付模式；未发起授权。")
+		}
+		return nil
 	}
 	if !cap.Features["expected_identity_guard"] {
 		return fault(409, "recovery_identity_guard_required", "网关未声明原主体/工作区身份锁，需人工核验（manual_review），不能以 team_preferred 替代。")
@@ -302,7 +338,7 @@ func (a *App) checkRecoveryJob(ctx context.Context, job Job) error {
 	if err != nil {
 		return err
 	}
-	if current != *job.Recovery {
+	if !current.SameCredentialVersion(*job.Recovery) {
 		return LocalImportError("recovery_credentials_changed")
 	}
 	return nil
@@ -441,7 +477,7 @@ func (a *App) startRecovery(ctx context.Context, target RecoveryTarget, r Recove
 		return a.recoveryReview(r, err)
 	}
 	// Routine refresh may advance the generation, but not the original identity.
-	if snap.Identity != r.Snapshot.Identity || snap.Family != r.Snapshot.Family || !strings.EqualFold(snap.Identifier, r.Snapshot.Identifier) {
+	if !snap.SameBinding(r.Snapshot) {
 		return a.recoveryReview(r, LocalImportError("recovery_identity_mismatch"))
 	}
 	if r.PendingGeneration > 0 && snap.Generation != r.PendingGeneration {
@@ -471,7 +507,7 @@ func (a *App) startRecovery(ctx context.Context, target RecoveryTarget, r Recove
 		if err != nil {
 			return a.recoveryReview(r, err)
 		}
-		if snap.Identity != r.Snapshot.Identity || snap.Family != r.Snapshot.Family {
+		if !snap.SameBinding(r.Snapshot) {
 			return a.recoveryReview(r, LocalImportError("recovery_identity_mismatch"))
 		}
 		if r.PendingGeneration > 0 && snap.Generation != r.PendingGeneration {
@@ -487,7 +523,8 @@ func (a *App) startRecovery(ctx context.Context, target RecoveryTarget, r Recove
 	}
 	jobID := "recovery_" + hex.EncodeToString(nonce[:])
 	material := r.Material
-	material.ExpectedIdentity = &snap.Identity
+	request := upstream.SubmitRequest{RequestID: jobID, Accounts: []upstream.Account{material}, Options: r.Options}
+	snap.bindRequest(&request)
 	now := time.Now().UTC()
 	return a.store.Update(func(s *State) error {
 		for _, j := range s.Jobs {
@@ -521,7 +558,7 @@ func (a *App) startRecovery(ctx context.Context, target RecoveryTarget, r Recove
 			rr.Error = nil
 			rr.NextAttemptAt = now.Add(15 * time.Minute)
 			j := Job{ID: jobID, Settings: r.Settings, CreatedAt: now, UpdatedAt: now, Recovery: &snap, RecoveryEpoch: rr.Epoch, AutoRecovery: true, SaveCredentials: true,
-				Groups: []Group{{Request: upstream.SubmitRequest{RequestID: jobID, Accounts: []upstream.Account{material}, Options: r.Options}, Lines: []int{1}, Masks: []string{mask(material.Identifier)}, Stage: "queued", Deliveries: []Delivery{}}}}
+				Groups: []Group{{Request: request, Lines: []int{1}, Masks: []string{mask(material.Identifier)}, Stage: "queued", Deliveries: []Delivery{}}}}
 			s.Jobs = append(s.Jobs, j)
 			return nil
 		}
@@ -553,10 +590,10 @@ func (a *App) retainRecovery(ctx context.Context, job Job, index int, delivery D
 		return next
 	}
 	next.Snapshot = snap
-	if !strings.EqualFold(material.Identifier, snap.Identifier) || snap.Identity.ChatGPTUserID == "" || snap.Identity.ChatGPTAccountID == "" {
+	if !strings.EqualFold(material.Identifier, snap.Identifier) || snap.Identity.ChatGPTUserID == "" || (!snap.PersonalFree && snap.Identity.ChatGPTAccountID == "") {
 		return next
 	}
-	next.Material.ExpectedIdentity = &snap.Identity
+	next.Material.ExpectedIdentity = snap.expectedIdentity()
 	next.State, next.Error = "ready", nil
 	return next
 }
