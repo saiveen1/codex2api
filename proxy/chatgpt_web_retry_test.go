@@ -86,7 +86,7 @@ func TestChatGPTWebSafeFailureSwitchesAccountOnce(t *testing.T) {
 			})
 			other := readyWebSchedulingAccount(t, f, webAdmissionGroup(t, f, "retry reserve"), nil)
 			limits := f.key.Limits
-			limits.ModelRequestLimits = []database.APIKeyModelRequestLimit{{ID: "web-image", Model: "gpt-image-2", Window: "weekly", MaxRequests: 1, Timezone: "UTC", ResetWeekday: 1, ResetTime: "00:00"}}
+			limits.ModelRequestLimits = []database.APIKeyModelRequestLimit{{ID: "web-image", Model: "gpt-image-2", Window: "week", MaxRequests: 1, Timezone: "UTC", ResetWeekday: 1, ResetTime: "00:00"}}
 			webAdmissionKey(t, f, nil, limits)
 			const body = `{"model":"gpt-image-2","prompt":"square","stream":true}`
 			r := f.request(t, "/v1/images/generations", body, "same-request")
