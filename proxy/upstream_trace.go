@@ -17,6 +17,7 @@ type upstreamTraceContextKey struct{}
 type upstreamTraceAttempt struct {
 	round             upstreamRoundTiming
 	accountID         int64
+	selection         *codexSelectionAttempt
 	requestID         string
 	imagegenRequestID string
 	proxy             auth.ProxyAuditLabel
@@ -39,6 +40,10 @@ type upstreamTraceSnapshot struct {
 }
 
 func snapshotUpstreamTrace(ctx context.Context) upstreamTraceSnapshot {
+	return snapshotUpstreamTraceForSelection(ctx, nil)
+}
+
+func snapshotUpstreamTraceForSelection(ctx context.Context, selection *codexSelectionAttempt) upstreamTraceSnapshot {
 	a := upstreamTraceFromContext(ctx)
 	if a == nil {
 		return upstreamTraceSnapshot{}
@@ -46,16 +51,20 @@ func snapshotUpstreamTrace(ctx context.Context) upstreamTraceSnapshot {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	result := upstreamTraceSnapshot{RequestID: a.requestID, ParentRequestID: a.parentRequestID}
-	if a.current != nil {
-		result.accountID = a.current.accountID
-		result.round = a.current.round
-		result.UpstreamRequestID = a.current.requestID
-		result.ImagegenRequestID = a.current.imagegenRequestID
-		result.Proxy = a.current.proxy
-		result.UpstreamTurnState = a.current.upstreamTurnState
-		result.Diagnostic = a.current.diagnostic
+	if current := a.current; current != nil && (selection == nil || current.belongsToSelection(selection)) {
+		result.accountID = current.accountID
+		result.round = current.round
+		result.UpstreamRequestID = current.requestID
+		result.ImagegenRequestID = current.imagegenRequestID
+		result.Proxy = current.proxy
+		result.UpstreamTurnState = current.upstreamTurnState
+		result.Diagnostic = current.diagnostic
 	}
 	return result
+}
+
+func (a *upstreamTraceAttempt) belongsToSelection(selection *codexSelectionAttempt) bool {
+	return a.selection == selection && a.accountID == selection.accountID && a.round.codex
 }
 
 func (s upstreamTraceSnapshot) apply(input *database.UsageLogInput) {
@@ -140,10 +149,15 @@ func resetUpstreamAttemptTrace(ctx context.Context) {
 }
 
 func beginUpstreamTrace(ctx context.Context, account *auth.Account, proxyURL string, ws bool) func(*http.Response) {
+	_, record := beginUpstreamTraceRound(ctx, account, proxyURL, ws)
+	return record
+}
+
+func beginUpstreamTraceRound(ctx context.Context, account *auth.Account, proxyURL string, ws bool) (*upstreamTraceAttempt, func(*http.Response)) {
 	recordUpstreamAttempt(ctx)
 	a := upstreamTraceFromContext(ctx)
 	if a == nil || account == nil {
-		return func(*http.Response) {}
+		return nil, func(*http.Response) {}
 	}
 	boundProxy, accountBound := AccountBoundEgress(ctx)
 	if accountBound {
@@ -157,7 +171,8 @@ func beginUpstreamTrace(ctx context.Context, account *auth.Account, proxyURL str
 		label = auth.ProxyAuditLabel{Name: "resin"}
 	}
 	label.Name = security.MaskSensitiveData(label.Name)
-	attempt := &upstreamTraceAttempt{accountID: account.ID(), proxy: label}
+	selection, _ := ctx.Value(codexSelectionTraceKey{}).(*codexSelectionAttempt)
+	attempt := &upstreamTraceAttempt{accountID: account.ID(), selection: selection, proxy: label}
 	attempt.round.codex = !account.IsRelayStyle()
 	if ws {
 		attempt.round.started = time.Now()
@@ -176,7 +191,7 @@ func beginUpstreamTrace(ctx context.Context, account *auth.Account, proxyURL str
 	a.current = attempt
 	a.mu.Unlock()
 	header := account.GetUpstreamRequestIDHeader()
-	return func(resp *http.Response) {
+	return attempt, func(resp *http.Response) {
 		if resp != nil {
 			a.mu.Lock()
 			attempt.diagnostic.HTTPStatus = resp.StatusCode
@@ -225,14 +240,17 @@ func noteUpstreamTurnState(ctx context.Context, state string) {
 }
 
 func doTracedUpstreamRequest(client *http.Client, req *http.Request, account *auth.Account, proxyURL string) (*http.Response, error) {
-	record := beginUpstreamTrace(req.Context(), account, proxyURL, false)
-	noteDiagnosticHTTPRequest(req)
+	round, record := beginUpstreamTraceRound(req.Context(), account, proxyURL, false)
+	if round != nil {
+		captureCtx := context.WithValue(req.Context(), diagnosticBoundAttemptKey{}, round)
+		noteDiagnosticHTTPRequest(req.WithContext(captureCtx))
+	}
 	if account != nil && (!account.IsRelayStyle() || account.IsOpenAIResponsesAPI()) {
 		startUpstreamRound(req.Context())
 	}
 	resp, err := client.Do(req)
 	record(resp)
-	noteDiagnosticHTTPDispatch(req, resp, err)
+	noteDiagnosticDispatch(req.Context(), resp, err, req.ContentLength, nil)
 	return resp, err
 }
 
@@ -247,10 +265,17 @@ func populateUpstreamTrace(c *gin.Context, input *database.UsageLogInput) {
 	if a == nil {
 		return
 	}
+	selection := currentCodexSelectionAttempt(c)
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	input.RequestID = a.requestID
 	if current := a.current; current != nil && current.accountID == input.AccountID {
+		if selection.matchesUsage(input) && codexSelectionUsageFailed(input) {
+			if selection.hiddenContinuation || !current.belongsToSelection(selection) || (selection.failure.OutcomeStatus == input.StatusCode &&
+				selection.failure.Attempt.Index != 0 && selection.failure.Attempt.Index != current.diagnostic.Index) {
+				return
+			}
+		}
 		input.UpstreamRequestID = current.requestID
 		input.ImagegenRequestID = current.imagegenRequestID
 		input.UpstreamProxyID = current.proxy.ID

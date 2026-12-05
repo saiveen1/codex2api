@@ -1463,6 +1463,7 @@ func (h *Handler) RegisterRoutes(r *gin.Engine) {
 	api.GET("/prompt-filter/requests/key-exclusions", h.GetPromptRequestKeyExclusions)
 	api.PUT("/prompt-filter/requests/key-exclusions", h.UpdatePromptRequestKeyExclusions)
 	api.GET("/prompt-filter/requests/:id", h.GetPromptRequest)
+	api.GET(promptRequestDiagnosticInputRoute, h.GetPromptRequestDiagnosticInput)
 	api.GET("/prompt-filter/requests/:id/images/:image", h.GetPromptRequestImage)
 	api.GET("/prompt-filter/logs/match", h.MatchPromptFilterLog)
 	api.DELETE("/prompt-filter/logs", h.ClearPromptFilterLogs)
@@ -1578,6 +1579,11 @@ func (h *Handler) RegisterRoutes(r *gin.Engine) {
 //     设置初始密钥，或者在 .env 中显式设置 ADMIN_SECRET 后重启。
 func (h *Handler) adminAuthMiddleware() gin.HandlerFunc {
 	return func(c *gin.Context) {
+		if c.FullPath() == "/api/admin"+promptRequestDiagnosticInputRoute {
+			// Set before auth so even rejected or throttled diagnostics are not cached.
+			c.Header("Cache-Control", "no-store")
+			c.Header("Pragma", "no-cache")
+		}
 		adminSecret, source := h.resolveAdminSecret(c.Request.Context())
 		if adminSecret == "" {
 			// fail-closed：拒绝并提示用户配置 ADMIN_SECRET

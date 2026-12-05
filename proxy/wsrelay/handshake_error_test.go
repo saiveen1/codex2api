@@ -11,6 +11,30 @@ import (
 	"github.com/gorilla/websocket"
 )
 
+func TestPromptArchiveHandshakePreservesDialerBytes(t *testing.T) {
+	raw := " \n{\"extra\": 2, \"message\": \"test\"}\n"
+	for _, size := range []int64{int64(len(raw)), int64(len(raw) + 300)} {
+		err := formatDialHandshakeError(websocket.ErrBadHandshake, &http.Response{StatusCode: 429, ContentLength: size, Body: io.NopCloser(strings.NewReader(raw))})
+		var typed *HandshakeHTTPError
+		if !errors.As(err, &typed) {
+			t.Fatal(err)
+		}
+		got, full := typed.UpstreamHandshakeBody()
+		if string(got) != raw || full != (int64(len(raw)) == size) {
+			t.Fatal("changed bytes or mislabeled truncated input")
+		}
+		resp, ok := handshakeAccountErrorHTTPResponse(err)
+		if !ok {
+			t.Fatal("missing 429")
+		}
+		reader := resp.Body.(*handshakeResponseReader)
+		got, _ = reader.UpstreamHandshakeBody()
+		if string(got) != raw {
+			t.Fatal("converted response lost original bytes")
+		}
+	}
+}
+
 func TestFormatDialHandshakeErrorIncludesStatusAndJSONBody(t *testing.T) {
 	body := `{"error":{"message":"Your account has been deactivated","type":"invalid_request_error","code":"account_deactivated"}}`
 	resp := &http.Response{

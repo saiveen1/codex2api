@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log"
 	"net/http"
 	"strings"
@@ -98,6 +97,7 @@ type responsesWSCloseError struct {
 }
 
 type responsesWSForwardOptions struct {
+	clientFrame          []byte // Before protocol adaptation or removal of correlation metadata.
 	auditEndpoint        string
 	transformClientEvent func([]byte) []byte
 	onResponseCompleted  func([]byte)
@@ -316,8 +316,9 @@ func (h *Handler) forwardResponsesWebSocketTurn(c *gin.Context, conn *websocket.
 	resetUpstreamRequestTrace(c)
 	// The lane's parent context belongs to the connection; each turn owns a fresh budget.
 	c.Request = c.Request.WithContext(withNewWSBusyWaitBudget(c.Request.Context()))
-	defer finishRequestDiagnostic(c, nil, false)
+	c.Set(promptArchiveReceiptKey, nil)
 	defer releasePromptRequestFrameBody(c)
+	defer finishRequestDiagnostic(c, nil, false)
 	reservation, admitted := security.TryAcquireRequestMemory(int64(len(rawPayload)))
 	if !admitted {
 		apiErr := api.NewAPIError(api.ErrCodeServiceUnavailable, "Request memory capacity exhausted, please retry later", api.ErrorTypeServer)
@@ -335,8 +336,12 @@ func (h *Handler) forwardResponsesWebSocketTurn(c *gin.Context, conn *websocket.
 	// prior frame's config or body digest.
 	resetPromptRequestSecurityFrame(c)
 	resetPromptPolicyRequestCorrelationID(c)
-	if h.promptRequestRecordingEnabled() {
-		finish := h.beginPromptRequest(c, rawPayload, "application/json", "websocket")
+	ingressFrame := rawPayload
+	if options != nil && options.clientFrame != nil {
+		ingressFrame = options.clientFrame
+	}
+	if h.preparePromptArchive(c, ingressFrame) {
+		finish := h.beginPromptRequest(c, ingressFrame, "application/json", "websocket")
 		defer func() {
 			if returnErr != nil && c.GetString(promptRequestAction) != "block" {
 				markPromptRequestAction(c, "error")
@@ -982,7 +987,7 @@ func (h *Handler) forwardResponsesWebSocketTurn(c *gin.Context, conn *websocket.
 			if wsHTTPFallback.ForceHTTP() && !useWebsocket {
 				wsHTTPFallback.LogHTTPAttemptCompletion("/v1/responses", account.ID(), attempt+1, durationMs, 0, resp.StatusCode)
 			}
-			errBody, errorReadErr := io.ReadAll(io.LimitReader(resp.Body, maxUpstreamErrorBodyBytes))
+			errBody, errorReadErr := readUpstreamErrorBody(c.Request.Context(), resp.Body)
 			noteCodexSelectionHTTPFailure(c, resp.StatusCode, errBody, errorReadErr, codexSelectionUsesWebsocket(account, useWebsocket))
 			rememberContinuousRetryHTTPFailure(c.Request.Context(), resp, errBody)
 			resp.Body.Close()

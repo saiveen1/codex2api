@@ -12,6 +12,8 @@ const diagnosticItemLimit = 20000
 
 // Only schema names and fixed enums leave this parser, never arbitrary JSON values.
 type diagnosticRequestShape struct {
+	ArchiveDigest          string                 `json:"archive_digest,omitempty"`
+	ArchiveStatus          string                 `json:"archive_status,omitempty"`
 	Bytes                  int                    `json:"bytes"`
 	Inspection             string                 `json:"inspection"`
 	Fingerprint            string                 `json:"fingerprint,omitempty"`

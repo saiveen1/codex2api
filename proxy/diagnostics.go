@@ -313,8 +313,12 @@ func noteDiagnosticErrorBody(ctx context.Context, body []byte) {
 }
 
 func diagnosticIngress(c *gin.Context) *diagnosticRequestShape {
-	body, _ := rawRequestBodyFromContext(c)
-	body = ingressRequestBody(c, body)
+	body := diagnosticAdmittedBody(c)
+	if body == nil && c.FullPath() == "" {
+		// Early errors can precede route-level admission. Do not substitute a
+		// mutable model adapter body for an unavailable client request.
+		body, _ = rawRequestBodyFromContext(c)
+	}
 	if body != nil {
 		return summarizeDiagnosticRequest(body)
 	}
@@ -432,6 +436,7 @@ type diagnosticResponseWriter struct {
 	gin.ResponseWriter
 	errorBody []byte
 	overflow  bool
+	request   *gin.Context
 }
 
 func (w *diagnosticResponseWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
@@ -440,7 +445,7 @@ func (w *diagnosticResponseWriter) capture(p []byte) {
 	if w.Status() < 400 || w.overflow {
 		return
 	}
-	if len(w.errorBody)+len(p) > diagnosticErrorLimit {
+	if len(w.errorBody)+len(p) > diagnosticErrorLimit && (w.request == nil || promptArchiveFromContext(w.request.Request.Context()) == nil) {
 		w.errorBody = nil
 		w.overflow = true
 		return
@@ -488,7 +493,7 @@ func beginRequestDiagnostic(c *gin.Context) func() {
 		return func() {}
 	}
 	c.Set("diagnostic_active", true)
-	writer := &diagnosticResponseWriter{ResponseWriter: c.Writer}
+	writer := &diagnosticResponseWriter{ResponseWriter: c.Writer, request: c}
 	c.Writer = writer
 	return func() {
 		if recovered := recover(); recovered != nil {
@@ -541,6 +546,8 @@ func finishRequestDiagnostic(c *gin.Context, errorBody []byte, overflow bool) {
 	e.Websocket = e.Attempt.Protocol == "websocket"
 	if e.Attempt.Error.Source != "" {
 		e.Error = e.Attempt.Error
+	} else if status >= 400 && !overflow && errorBody != nil {
+		e.Error.ArchiveDigest, e.Error.ArchiveStatus = archivePromptBody(c.Request.Context(), "error_raw", errorBody)
 	}
 	if overflow && e.Error.Source == "downstream_response" {
 		e.Error.Detail = "size_limit"

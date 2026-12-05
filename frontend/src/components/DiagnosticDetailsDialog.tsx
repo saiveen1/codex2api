@@ -1,6 +1,7 @@
-import { useMemo, useState, type ReactElement, type ReactNode } from 'react'
+import { useState, type ReactElement, type ReactNode } from 'react'
 import { Link } from 'react-router-dom'
 import { useTranslation } from 'react-i18next'
+import { DiagnosticArchiveError, DiagnosticArchiveExport, DiagnosticArchiveInput, DiagnosticArchiveLifetime, DiagnosticArchiveSubmitted } from './DiagnosticArchiveInput'
 import { CandidateEvidence } from './ModelDiagnosticsDialog'
 import { Check, ChevronDown, Copy, Fingerprint, Info, Network, ShieldAlert } from 'lucide-react'
 import type { UsageLog } from '../types'
@@ -9,7 +10,6 @@ import {
   diagnosticBoolean,
   diagnosticCaptureExplanation,
   diagnosticErrorNotes,
-  diagnosticEventSummary,
   diagnosticContextSummary,
   diagnosticIDs,
   diagnosticNumber,
@@ -17,6 +17,9 @@ import {
   diagnosticString,
   diagnosticStringArray,
   getDiagnosticError,
+  getDiagnosticFailureEvidence,
+  getDiagnosticPromptArchive,
+  getDiagnosticRequestComparison,
   getDiagnosticRequestScopes,
   getDispatchDecision,
   getErrorAttempt,
@@ -27,6 +30,7 @@ import {
   parseDiagnosticContext,
   type DiagnosticContextParseResult,
   type DiagnosticRecord,
+  type PromptArchiveState,
 } from '../lib/diagnosticContext'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
@@ -305,6 +309,26 @@ function RequestShapeSection({ title, description, shape }: { title: string; des
   )
 }
 
+const requestEvidenceNotices = {
+  absent: '未记录请求形状；不能判断参数是否存在。',
+  incomplete: '请求形状采集不完整或未确认；不能比较参数。',
+  adapter_input: '仅采集适配器输入；不代表实际发送的参数。',
+}
+
+type RequestComparison = ReturnType<typeof getDiagnosticRequestComparison>
+
+function RequestComparisonSide({ label, evidence }: { label: string; evidence: RequestComparison['ingress'] }) {
+  return <div className="min-w-0 space-y-1">
+    <h4 className="text-xs font-medium">{label}</h4>
+    {evidence.state === 'observed' ? (
+      <div className="space-y-1 text-xs text-muted-foreground [overflow-wrap:anywhere]">
+        <p>推理强度：{evidence.reasoningEffort ? <code className="text-foreground">{evidence.reasoningEffort}</code> : '未见 reasoning.effort 值'}</p>
+        <p>工具类型：{evidence.toolTypes.length ? <code className="text-foreground">{evidence.toolTypes.map(([type, count]) => `${type}: ${count}`).join(', ')}</code> : '未见工具类型'}</p>
+      </div>
+    ) : <EmptyHint text={requestEvidenceNotices[evidence.state]} />}
+  </div>
+}
+
 function ErrorSection({ error }: { error?: DiagnosticRecord }) {
   const evidence = asRecordList(error?.evidence)
   const fields = [
@@ -392,15 +416,8 @@ function CopySafeJsonButton({ raw }: { raw: string }) {
 
 function DispatchOverview({ log, event }: { log: UsageLog; event: DiagnosticRecord }) {
   const result = getDispatchDecision(event)
+  if (!result) return null
   const [accountId] = diagnosticIDs([event.account_id, log.account_id])
-  const stage = diagnosticString(event.stage)
-  const status = usageDiagnosticStatus(log)
-  if (!result) return <div className="space-y-1.5 rounded-lg border border-border bg-card p-3 text-sm">
-    <p className="font-semibold">{status.failed ? status.label : '已记录的诊断信息'}</p>
-    <p className="text-xs text-muted-foreground">发生阶段：{stage ? formatEnum('stage', stage) : '未采集'}。{accountId ? `关联账号 #${accountId}。` : '未记录所选账号。'}</p>
-    <p className="text-xs text-muted-foreground">{diagnosticEventSummary(event) ?? '此记录未采集诊断错误证据。'} 查看已记录的事件，或按请求 ID 对照尝试记录。</p>
-  </div>
-
   const { decision, attempted, counts, action, dispatch, label, summary } = result
   const groupIds = diagnosticIDs(decision.group_ids)
   const knownCandidate = diagnosticBoolean(decision.has_candidate)
@@ -442,7 +459,9 @@ function DiagnosticActions({ requestId, keyId, onSearchRequest }: { requestId?: 
   </div>
 }
 
-export function ErrorAttemptBadges({ log, parsed, className }: { log: UsageLog; parsed?: DiagnosticContextParseResult; className?: string }) {
+export function ErrorAttemptBadges({ log, parsed, className, explainRetry = false }: {
+  log: UsageLog; parsed?: DiagnosticContextParseResult; className?: string; explainRetry?: boolean
+}) {
   const { t } = useTranslation()
   const { attemptIndex, retryScheduled } = getErrorAttempt(log, parsed)
   if (attemptIndex === undefined && retryScheduled === undefined) return null
@@ -452,14 +471,16 @@ export function ErrorAttemptBadges({ log, parsed, className }: { log: UsageLog; 
       {retryScheduled !== undefined && <Badge variant={retryScheduled ? 'secondary' : 'outline'} className="text-[11px]">
         {t(retryScheduled ? 'opsErrors.retryScheduled' : 'opsErrors.retryNotScheduled')}
       </Badge>}
+      {explainRetry && retryScheduled && <p className="basis-full text-xs text-muted-foreground">有记录安排重试，具体命中规则未记录。</p>}
     </div>
   )
 }
 
-function DiagnosticDetailsContent({ log, actions }: { log: UsageLog; actions: ReactNode }) {
+function DiagnosticDetailsContent({ log, parsed, archive, actions }: {
+  log: UsageLog; parsed: DiagnosticContextParseResult; archive?: PromptArchiveState; actions: ReactNode
+}) {
   const { t } = useTranslation()
-  const parsed = useMemo(() => parseDiagnosticContext(log.diagnostic_context), [log.diagnostic_context])
-  const attemptBadges = usageDiagnosticStatus(log, parsed).failed ? <ErrorAttemptBadges log={log} parsed={parsed} /> : null
+  const attemptBadges = archive ? <ErrorAttemptBadges log={log} parsed={parsed} explainRetry /> : null
   if (parsed.state === 'legacy') {
     return <div className="space-y-3">{attemptBadges}<LegacyDiagnosticState />{actions}</div>
   }
@@ -480,6 +501,8 @@ function DiagnosticDetailsContent({ log, actions }: { log: UsageLog; actions: Re
   const attempt = diagnosticRecord(event.attempt)
   const error = getDiagnosticError(event)
   const scopes = getDiagnosticRequestScopes(event)
+  const comparison = getDiagnosticRequestComparison(scopes)
+  const failure = archive ? getDiagnosticFailureEvidence(event) : undefined
   const captureStatus = diagnosticString(event.capture_status)
   const captureExplanation = diagnosticCaptureExplanation(captureStatus)
   const attemptCaptureExplanation = diagnosticCaptureExplanation(scopes.requestCapture)
@@ -506,7 +529,23 @@ function DiagnosticDetailsContent({ log, actions }: { log: UsageLog; actions: Re
 
   return (
     <div className="space-y-3">
+      {failure && archive && <section aria-label="已记录的错误" className="space-y-1.5 border-t border-border pt-3 text-left">
+        <h3 className="text-sm font-semibold">已记录的错误</h3>
+        <DiagnosticArchiveError archive={archive} source={diagnosticString(error?.source)} />
+        <p className="break-words text-sm">{failure.summary}</p>
+        <p className="text-xs text-muted-foreground">来源：{failure.sourceLabel}</p>
+      </section>}
+      {archive && <section aria-label="推理与工具对照" className="space-y-2 text-left">
+        <h3 className="text-sm font-semibold">推理与工具对照</h3>
+        <div className="grid gap-2 sm:grid-cols-2">
+          <RequestComparisonSide label="客户端入站" evidence={comparison.ingress} />
+          <RequestComparisonSide label={comparison.submitted.state === 'observed' ? '该次尝试的上游实发' : '该次尝试的出站采集'} evidence={comparison.submitted} />
+        </div>
+        <DiagnosticArchiveSubmitted archive={archive} requestEncoding={diagnosticString(attempt?.request_encoding)} />
+        {archive.status === 'recorded' && <DiagnosticArchiveExport key={`${archive.recordId}:${archive.submittedDigest}:${archive.errorDigest}`} archive={archive} event={event} usageId={log.id} />}
+      </section>}
       {attemptBadges}
+      {actions}
       {webErrorCode && <DetailSection title="ChatGPT Web 生图失败">
         <div className="space-y-2">
           <DetailRow label="失败码" value={webErrorCode} mono />
@@ -515,7 +554,7 @@ function DiagnosticDetailsContent({ log, actions }: { log: UsageLog; actions: Re
           <DetailRow label="记录的图片资产数" value={text(event.asset_count)} mono />
           <DetailRow label="执行 ID" value={text(event.execution_id)} mono />
           {webReplyText ? <DetailRow label={webReply?.truncated === true ? '上游回复（脱敏、已截断）' : '上游回复（脱敏）'} value={webReplyText} />
-            : webErrorCode === 'upstream_text_reply' && <EmptyHint text="上游返回了文字，未交付图片。原文未保存，无法判断上游为何只返回文字。" />}
+            : webErrorCode === 'upstream_text_reply' && <EmptyHint text={archive?.status === 'recorded' && archive.errorDigest ? '此 Web 执行摘要未保存上游回复内容。' : '上游返回了文字，未交付图片。原文未保存在此 Web 执行摘要中，无法据此判断上游为何只返回文字。'} />}
         </div>
       </DetailSection>}
       <DispatchOverview log={log} event={event} />
@@ -537,12 +576,11 @@ function DiagnosticDetailsContent({ log, actions }: { log: UsageLog; actions: Re
           <DetailRow label="上游返回缓存 token" value={log.cached_tokens} />
         </div>
       </DetailSection>}
-      {actions}
 
       {(captureExplanation || attemptCaptureExplanation) ? (
         <div className="rounded-md border border-amber-500/25 bg-amber-500/5 p-2.5 text-xs leading-relaxed text-amber-800 dark:text-amber-200">
           {captureExplanation ? <div>{captureExplanation}</div> : null}
-          {attemptCaptureExplanation ? <div className={captureExplanation ? 'mt-1' : ''}>实发请求采集：{attemptCaptureExplanation}</div> : null}
+          {attemptCaptureExplanation ? <div className={captureExplanation ? 'mt-1' : ''}>出站请求采集：{attemptCaptureExplanation}</div> : null}
         </div>
       ) : null}
 
@@ -551,7 +589,7 @@ function DiagnosticDetailsContent({ log, actions }: { log: UsageLog; actions: Re
           <div className="flex flex-wrap gap-1.5">
             <StatusPill label="采集 / capture" value={captureStatus} group="capture_status" />
             <StatusPill label="传输 / transport" value={attempt?.transport} group="transport" />
-            <StatusPill label="实发请求采集 / request capture" value={scopes.requestCapture} group="request_capture" />
+            <StatusPill label="出站请求采集 / request capture" value={scopes.requestCapture} group="request_capture" />
             <StatusPill label="协议 / protocol" value={attempt?.protocol} group="protocol" />
             <StatusPill label="流式 / stream" value={event.stream} />
             <StatusPill label="WebSocket" value={event.websocket} />
@@ -565,12 +603,16 @@ function DiagnosticDetailsContent({ log, actions }: { log: UsageLog; actions: Re
             <DetailRow label="请求线缆字节 / wire bytes" value={formatBytes(attempt?.request_bytes)} mono />
             <DetailRow label="压缩编码 / request encoding" value={text(attempt?.request_encoding)} mono />
           </div>
-          <p className="text-[11px] leading-relaxed text-muted-foreground">压缩编码与线缆字节描述实际传输，不表示 JSON 是否有效；入站形状与实际提交给上游的形状分别展示。</p>
+          <p className="text-[11px] leading-relaxed text-muted-foreground">压缩编码与线缆字节不表示 JSON 是否有效；出站形状须结合采集来源解读。</p>
         </div>
       </DetailSection>
 
       <RequestShapeSection title="入站请求形状 / ingress request shape" description="网关接收到的请求；不是实际提交到上游的请求。" shape={scopes.ingress} />
-      <RequestShapeSection title="实发请求形状 / submitted upstream request shape" description="此尝试实际提交给上游的形状；可能经改写、压缩或协议转换。" shape={scopes.outbound} />
+      <RequestShapeSection
+        title={comparison.submitted.state === 'observed' ? '实发请求形状 / submitted upstream request shape' : '出站采集形状 / upstream attempt capture'}
+        description={comparison.submitted.state === 'observed' ? '来自该次尝试的传输请求；不表示上游已收到或接受。' : requestEvidenceNotices[comparison.submitted.state]}
+        shape={scopes.outbound}
+      />
       <ErrorSection error={error} />
 
       <details className="rounded-lg border border-border bg-muted/10">
@@ -611,10 +653,17 @@ export function DiagnosticDetailsButton({ log, className, size = 'xs', variant =
   trigger?: ReactElement
   onSearchRequest?: (id: string) => void
 }) {
-  const [open, setOpen] = useState(false)
+  const [session, setSession] = useState<AbortController | null>(null)
+  const open = session !== null
+  function setOpen(next: boolean) {
+    if (!next) session?.abort()
+    setSession(next ? new AbortController() : null)
+  }
   const parsed = open ? parseDiagnosticContext(log.diagnostic_context) : undefined
   const event = parsed?.state === 'valid' ? parsed.event : undefined
+  const archive = parsed && usageDiagnosticStatus(log, parsed).failed ? getDiagnosticPromptArchive(parsed) : undefined
   const requestId = diagnosticString(event?.request_id) ?? log.request_id
+  const scopeKey = `${log.id}:${requestId ?? ''}`
   const httpStatus = diagnosticNumber(event?.downstream_http_status) ?? log.status_code
   const internalAttempt = diagnosticNumber(event?.downstream_http_status) === undefined && (log.internal_reason === 'dispatch_terminal_diagnostic' || event?.event === 'internal_probe' || httpStatus === 598)
   const outcomeStatus = diagnosticNumber(event?.outcome_status)
@@ -626,15 +675,18 @@ export function DiagnosticDetailsButton({ log, className, size = 'xs', variant =
           诊断详情
         </Button>}
       </DialogTrigger>
-      <DialogContent className="grid-cols-[minmax(0,1fr)] motion-reduce:animate-none sm:max-w-3xl">
+      <DiagnosticArchiveLifetime.Provider value={session?.signal}>
+      <DialogContent className="grid-cols-[minmax(0,1fr)] text-left motion-reduce:animate-none sm:max-w-3xl">
         <DialogHeader className="pr-5 text-left">
           <DialogTitle>诊断详情</DialogTitle>
-          <DialogDescription>{internalAttempt ? '记录状态' : 'HTTP'} {httpStatus}{outcomeStatus && outcomeStatus !== httpStatus ? ` · 业务终态 ${outcomeStatus}` : ''} · 仅显示安全诊断元数据</DialogDescription>
+          <DialogDescription>{internalAttempt ? '记录状态' : 'HTTP'} {httpStatus}{outcomeStatus && outcomeStatus !== httpStatus ? ` · 业务终态 ${outcomeStatus}` : ''}</DialogDescription>
         </DialogHeader>
-        <DiagnosticDetailsContent log={log} actions={
+        {archive && <DiagnosticArchiveInput key={scopeKey} archive={archive} />}
+        {parsed && <DiagnosticDetailsContent key={scopeKey} log={log} parsed={parsed} archive={archive} actions={
           <DiagnosticActions key={requestId} requestId={requestId} keyId={log.api_key_id} onSearchRequest={onSearchRequest ? (id) => { setOpen(false); onSearchRequest(id) } : undefined} />
-        } />
+        } />}
       </DialogContent>
+      </DiagnosticArchiveLifetime.Provider>
     </Dialog>
   )
 }

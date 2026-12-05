@@ -9,7 +9,7 @@ export type DiagnosticContextParseResult =
 export type DiagnosticRequestScopes = {
   /** The request accepted by the gateway, before outbound adaptation. */
   ingress?: DiagnosticRecord
-  /** The request shape actually submitted on this upstream attempt. */
+  /** Attempt-local shape; the capture marker determines whether it represents the transport. */
   outbound?: DiagnosticRecord
   requestCapture?: string
 }
@@ -122,6 +122,74 @@ export function getDiagnosticRequestScopes(event: DiagnosticRecord): DiagnosticR
   }
 }
 
+export type PromptArchiveState =
+  | { status: 'recorded'; recordId: number; submittedDigest?: string; errorDigest?: string; submittedStatus?: string; errorStatus?: string }
+  | { status: 'legacy' | 'invalid_record_id' | 'inspection_off' | 'scope_limited' | 'key_excluded' | 'write_failed' | 'body_unavailable' | 'not_reached' | 'unavailable' }
+
+function diagnosticArchiveDigest(value: unknown): string | undefined {
+  return typeof value === 'string' && value.length === 64 && !/[^a-f0-9]/.test(value) ? value : undefined
+}
+
+export function getDiagnosticPromptArchive(parsed: DiagnosticContextParseResult): PromptArchiveState {
+  if (parsed.state === 'legacy') return { status: 'legacy' }
+  if (parsed.state !== 'valid') return { status: 'unavailable' }
+  if (parsed.event.prompt_archive === undefined) return { status: 'legacy' }
+
+  const archive = diagnosticRecord(parsed.event.prompt_archive)
+  const status = archive?.status
+  switch (status) {
+    case 'recorded': {
+      const [recordId] = diagnosticIDs([archive?.record_id])
+      if (recordId === undefined) return { status: 'invalid_record_id' }
+      return {
+        status, recordId,
+        submittedDigest: diagnosticArchiveDigest(archive?.submitted_digest),
+        errorDigest: diagnosticArchiveDigest(archive?.error_digest),
+        ...(typeof archive?.submitted_status === 'string' && { submittedStatus: archive.submitted_status }),
+        ...(typeof archive?.error_status === 'string' && { errorStatus: archive.error_status }),
+      }
+    }
+    case 'inspection_off':
+    case 'scope_limited':
+    case 'key_excluded':
+    case 'write_failed':
+    case 'body_unavailable':
+    case 'not_reached':
+    case 'unavailable':
+      return { status }
+    default:
+      return { status: 'unavailable' }
+  }
+}
+
+type RequestShapeEvidence =
+  | { state: 'observed'; reasoningEffort?: string; toolTypes: [string, number][] }
+  | { state: 'absent' | 'incomplete' | 'adapter_input' }
+
+function describeRequestShape(shape?: DiagnosticRecord): RequestShapeEvidence {
+  if (!shape) return { state: 'absent' }
+  if (shape.inspection !== 'complete') return { state: 'incomplete' }
+  return {
+    state: 'observed',
+    reasoningEffort: diagnosticString(shape.reasoning_effort),
+    toolTypes: Object.entries(diagnosticRecord(shape.tool_types) ?? {}).filter(
+      (entry): entry is [string, number] => typeof entry[1] === 'number' && Number.isSafeInteger(entry[1]) && entry[1] > 0,
+    ),
+  }
+}
+
+/** Compare observations, not samples, adapter input, or values copied from ingress. */
+export function getDiagnosticRequestComparison({ ingress, outbound, requestCapture }: DiagnosticRequestScopes): {
+  ingress: RequestShapeEvidence; submitted: RequestShapeEvidence
+} {
+  let submitted: RequestShapeEvidence
+  if (requestCapture === 'adapter_input') submitted = { state: 'adapter_input' }
+  else if ((requestCapture === 'decoded_transport' || requestCapture === 'websocket_frame') && outbound) submitted = describeRequestShape(outbound)
+  else if (requestCapture === undefined && !outbound) submitted = { state: 'absent' }
+  else submitted = { state: 'incomplete' }
+  return { ingress: describeRequestShape(ingress), submitted }
+}
+
 /** The finalized event can include local/fallback evidence absent from the attempt. */
 export function getDiagnosticError(event: DiagnosticRecord): DiagnosticRecord | undefined {
   return diagnosticRecord(event.error) ?? diagnosticRecord(diagnosticRecord(event.attempt)?.error)
@@ -155,6 +223,11 @@ const transportLabels: Record<string, string> = {
   transport: '连接错误', eof: '连接意外断流', ws_busy_acquire: '网关 WS 连接等待超时',
 }
 
+function recordedErrorCode(error?: DiagnosticRecord): string | undefined {
+  const code = error?.code_redacted === true ? undefined : diagnosticString(error?.code)
+  return code === 'other' ? undefined : code
+}
+
 export function diagnosticEventSummary(event: DiagnosticRecord): string | undefined {
   if (event.provider === 'chatgpt_web' && event.error_code === 'upstream_text_reply') return '上游返回文字，未交付图片。'
   const decision = getDispatchDecision(event)
@@ -163,8 +236,8 @@ export function diagnosticEventSummary(event: DiagnosticRecord): string | undefi
   const error = getDiagnosticError(event)
   const message = diagnosticMessageClassLabel(error?.message_class)
   if (message) return `已记录的错误类型：${message}。`
-  const code = diagnosticString(error?.code)
-  if (code && code !== 'other') return `已记录的错误代码：${code}。`
+  const code = recordedErrorCode(error)
+  if (code) return `已记录的错误代码：${code}。`
   const transport = diagnosticString(diagnosticRecord(event.attempt)?.transport)
   if (transport && Object.prototype.hasOwnProperty.call(transportLabels, transport)) return `${transportLabels[transport]}；不能据此推断上游原因。`
   if (event.schema === 2 && diagnosticString(event.summary)) return diagnosticString(event.summary)
@@ -174,6 +247,38 @@ export function diagnosticEventSummary(event: DiagnosticRecord): string | undefi
     case 'unstructured_omitted': return '非结构化错误内容已省略。'
     case 'unavailable': return '没有可用错误详情；不能据此判断上游未提供内容。'
     default: return undefined
+  }
+}
+
+const errorSourceLabels = new Map([
+  ['upstream_http', '上游 HTTP 响应'],
+  ['upstream_stream', '上游流'],
+  ['upstream_handshake', '上游握手'],
+  ['downstream_response', '网关响应'],
+  ['websocket_gateway', '网关 WebSocket 响应'],
+  ['usage_fallback', '用量日志（不是上游原文）'],
+])
+
+export function getDiagnosticFailureEvidence(event: DiagnosticRecord) {
+  if (event.provider === 'chatgpt_web' && event.error_code === 'upstream_text_reply') {
+    return { summary: '上游返回文字，未交付图片。', sourceLabel: 'ChatGPT Web 上游回复' }
+  }
+  const error = getDiagnosticError(event)
+  const sourceLabel = errorSourceLabels.get(diagnosticString(error?.source) ?? '')
+  const classified = diagnosticMessageClassLabel(error?.message_class)
+    ?? (error?.message_present === true && error.message_class === 'message_omitted' ? '已记录错误消息；安全摘要不含原文' : undefined)
+  const code = recordedErrorCode(error)
+  if (classified || code) return { summary: classified ?? `已记录的错误代码：${code}。`, sourceLabel: sourceLabel ?? '未记录' }
+
+  const transport = diagnosticString(diagnosticRecord(event.attempt)?.transport)
+  if (transport && Object.prototype.hasOwnProperty.call(transportLabels, transport)) {
+    return { summary: transportLabels[transport], sourceLabel: sourceLabel ?? (transport === 'ws_busy_acquire' ? '网关' : '网关到上游的传输') }
+  }
+  const decision = getDispatchDecision(event)
+  if (decision) return { summary: decision.label, sourceLabel: '网关调度' }
+  return {
+    summary: diagnosticEventSummary(event) ?? '未记录可定位的错误详情',
+    sourceLabel: sourceLabel ?? (event.stage === 'route_not_found' || event.stage === 'panic' ? '网关' : '未记录'),
   }
 }
 
@@ -205,7 +310,9 @@ export function diagnosticErrorNotes(error?: DiagnosticRecord): string[] {
 
   const notes: string[] = []
   const source = diagnosticString(error.source)
-  const origin = source === 'downstream_response' || source === 'websocket_gateway' ? '网关' : source === 'usage_fallback' ? '用量记录' : '上游'
+  const origin = source === 'downstream_response' || source === 'websocket_gateway' ? '网关'
+    : source === 'usage_fallback' ? '用量记录'
+      : source === 'upstream_http' || source === 'upstream_stream' || source === 'upstream_handshake' ? '上游' : ''
   const detail = diagnosticString(error.detail)
   const messagePresent = diagnosticBoolean(error.message_present)
   const messageClass = diagnosticString(error.message_class)
@@ -234,16 +341,18 @@ export function diagnosticErrorNotes(error?: DiagnosticRecord): string[] {
   }
 
   if (messagePresent && messageClass === 'message_omitted') {
-    notes.push(`${origin}曾提供错误消息，但原始消息已因隐私保护省略；这不表示${origin}没有提供消息。`)
+    notes.push(origin
+      ? `${origin}曾提供错误消息，但安全证据中的原始消息已因隐私保护省略；这不表示${origin}没有提供消息。`
+      : '记录表明曾有错误消息（来源未记录），但安全证据中的原始消息已因隐私保护省略。')
   }
   if (diagnosticBoolean(error.code_redacted)) {
-    notes.push('上游错误 code 已被脱敏（withheld），不是未提供。')
+    notes.push(`${origin}错误 code 已被脱敏（withheld），不是未提供。`)
   }
   if (diagnosticBoolean(error.type_redacted)) {
-    notes.push('上游错误 type 已被脱敏（withheld），不是未提供。')
+    notes.push(`${origin}错误 type 已被脱敏（withheld），不是未提供。`)
   }
   if (diagnosticBoolean(error.param_redacted)) {
-    notes.push('上游错误 param 已被脱敏（withheld），不是未提供。')
+    notes.push(`${origin}错误 param 已被脱敏（withheld），不是未提供。`)
   }
 
   return notes.length > 0 ? notes : ['已记录安全错误元数据；未从该记录推断未保存的上游内容。']

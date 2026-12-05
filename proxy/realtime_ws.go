@@ -118,6 +118,7 @@ func (h *Handler) RealtimeWebSocket(c *gin.Context) {
 			_ = writeResponsesWSError(conn, api.NewAPIError(api.ErrCodeInvalidRequest, "unsupported websocket message type", api.ErrorTypeInvalidRequest))
 			continue
 		}
+		clientFrame := payload
 		payload, forwardedEventID := stripNewAPIPolicyWebSocketEventID(payload)
 
 		ack, forward, apiErr := normalizeRealtimeTextClientEvent(&state, payload)
@@ -139,8 +140,8 @@ func (h *Handler) RealtimeWebSocket(c *gin.Context) {
 		}
 		// Session acknowledgements can echo a large original frame. Retain its
 		// admission until the write finishes; forwarding obtains its own lease.
-		frameMemory.Release()
 		if len(forward) == 0 {
+			frameMemory.Release()
 			continue
 		}
 		if forwardedEventID == "" {
@@ -149,6 +150,7 @@ func (h *Handler) RealtimeWebSocket(c *gin.Context) {
 		completed := false
 		var completedOutput []json.RawMessage
 		options := &responsesWSForwardOptions{
+			clientFrame:          clientFrame,
 			auditEndpoint:        "/v1/realtime",
 			transformClientEvent: realtimeResponsesClientEvent,
 			onResponseCompleted: func(data []byte) {
@@ -156,7 +158,11 @@ func (h *Handler) RealtimeWebSocket(c *gin.Context) {
 				completedOutput = realtimeResponseHistoryItems(data)
 			},
 		}
-		if err := h.forwardResponsesWebSocketTurn(c, conn, forward, forwardedEventID, options); err != nil {
+		parent := c.Request
+		err = h.forwardResponsesWebSocketTurn(c, conn, forward, forwardedEventID, options)
+		c.Request = parent
+		frameMemory.Release()
+		if err != nil {
 			if errors.Is(err, errResponsesWSClientGone) {
 				return
 			}

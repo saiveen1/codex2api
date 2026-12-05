@@ -16,11 +16,11 @@ const promptRequestAction = "prompt_request_action"
 
 // RecordModelRequest captures the admitted payload and downstream reply on authenticated routes.
 func (h *Handler) RecordModelRequest(c *gin.Context) {
-	if !h.promptRequestRecordingEnabled() {
+	rawBody, _ := rawRequestBodyFromContext(c)
+	if !h.preparePromptArchive(c, rawBody) {
 		c.Next()
 		return
 	}
-	rawBody, _ := rawRequestBodyFromContext(c)
 	finish := h.beginPromptRequest(c, rawBody, c.GetHeader("Content-Type"), "http")
 	writer := c.Writer
 	if capture := promptResponseFromContext(c); capture != nil {
@@ -67,13 +67,17 @@ func (h *Handler) beginPromptRequest(c *gin.Context, body []byte, contentType, t
 	})
 	cancel()
 	if err != nil {
+		c.Set(promptArchiveReceiptKey, promptArchiveReceipt{Status: "write_failed"})
 		log.Printf("[prompt-requests] could not persist request on %s: %T", c.FullPath(), err)
 		return func(int) {}
 	}
-	if id == 0 {
+	if id == 0 { // InsertPromptRequest only skips an explicitly excluded key.
+		c.Set(promptArchiveReceiptKey, promptArchiveReceipt{Status: "key_excluded"})
 		return func(int) {}
 	}
+	c.Set(promptArchiveReceiptKey, promptArchiveReceipt{Status: "recorded", RecordID: id})
 	c.Set(promptRequestRecordID, id)
+	c.Request = c.Request.WithContext(context.WithValue(c.Request.Context(), promptArchiveKey{}, &promptBodyArchive{handler: h, id: id}))
 	capture := &promptResponseCapture{chatReplyClassified: chat}
 	if h.cfg.PromptTraceExport.Enabled() {
 		capture.traceUsage = &promptRequestTraceUsage{}

@@ -66,6 +66,7 @@ func releasePromptRequestFrameBody(c *gin.Context) {
 		return
 	}
 	c.Set("raw_body", nil)
+	c.Set(diagnosticAdmittedBodyKey, nil)
 	c.Set(ingressRequestBodyContextKey, nil)
 	c.Set(promptRuleLearningEvidenceContextKey, nil)
 	c.Set(promptRequestSecurityContextKey, nil)

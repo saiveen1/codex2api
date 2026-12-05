@@ -1,12 +1,15 @@
 package proxy
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 
 	"github.com/codex2api/auth"
 	"github.com/codex2api/database"
+	"github.com/codex2api/security"
 )
 
 // Error responses are inspected as a bounded prefix. Success JSON has a
@@ -16,8 +19,41 @@ const maxUpstreamResponseBodyBytes = 64 << 20
 func readUpstreamErrorBody(ctx context.Context, reader io.Reader) ([]byte, error) {
 	ctx = bindDiagnosticAttempt(ctx)
 	body, err := readAllWithContinuousRetryKeepalive(ctx, io.LimitReader(reader, maxUpstreamErrorBodyBytes))
+	a := promptArchiveFromContext(ctx)
+	if handshake, ok := reader.(upstreamHandshakeEvidence); ok && a != nil {
+		digest, status := archiveHandshakeBody(ctx, handshake)
+		a.rememberHTTP(body, digest, status)
+	} else if a != nil && (len(body) == maxUpstreamErrorBodyBytes || err != nil) {
+		// Forward/retry only the original prefix. Read to EOF for the opted-in
+		// archive, under the same process-wide memory budget as an admitted body.
+		status, digest := "read_failed", ""
+		if err == nil {
+			reservation, _ := security.TryAcquireRequestMemory(0)
+			defer reservation.Release()
+			all, readErr := readAllWithContinuousRetryKeepalive(ctx, io.TeeReader(io.MultiReader(bytes.NewReader(body), reader), &archiveMemoryCharge{reservation: reservation}))
+			if readErr == nil {
+				digest, status = archivePromptBody(ctx, "error_raw", all)
+			} else if errors.Is(readErr, security.ErrRequestMemoryBudget) {
+				status = "memory_exhausted"
+			}
+		}
+		a.rememberHTTP(body, digest, status)
+	}
 	noteDiagnosticErrorEvidence(ctx, body, "upstream_http", err)
 	return body, err
+}
+
+type archiveMemoryCharge struct {
+	reservation *security.RequestMemoryReservation
+	size        int64
+}
+
+func (w *archiveMemoryCharge) Write(p []byte) (int, error) {
+	w.size += int64(len(p))
+	if !w.reservation.TryResize(w.size) {
+		return 0, security.ErrRequestMemoryBudget
+	}
+	return len(p), nil
 }
 
 // upstreamResponseReadContext 保留普通请求取消后的有界 usage 补读窗口。

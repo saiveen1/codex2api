@@ -54,6 +54,9 @@ func promptRequestTaskInputMetadata(input PromptRequestTaskInput) promptRequestT
 		}
 		n++
 	}
+	// PostgreSQL TEXT rejects NUL even when the original JSON's escaped
+	// value is valid. Sanitize only the index, not the archived body.
+	preview = strings.ReplaceAll(strings.ToValidUTF8(preview, "�"), "\x00", "�")
 	return promptRequestTaskIndex{Anchor: input.anchor, Turn: turnHash, Preview: preview}
 }
 

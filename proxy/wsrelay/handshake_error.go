@@ -21,11 +21,26 @@ type HandshakeHTTPError struct {
 	Header     http.Header
 	// Body 是上游错误 body 的规范化文本（JSON 紧凑化、非 JSON 空白折叠），
 	// 可直接用 gjson 解析 error.code / error.message。
-	Body string
-	msg  string
+	Body     string
+	msg      string
+	raw      []byte
+	complete bool
 }
 
 func (e *HandshakeHTTPError) Error() string { return e.msg }
+
+// Preserve the bytes the WebSocket dialer returned, independently of the
+// normalized body used for routing. A short dialer preview is not a full reply.
+func (e *HandshakeHTTPError) UpstreamHandshakeBody() ([]byte, bool) { return e.raw, e.complete }
+
+type handshakeResponseReader struct {
+	io.ReadCloser
+	err *HandshakeHTTPError
+}
+
+func (r *handshakeResponseReader) UpstreamHandshakeBody() ([]byte, bool) {
+	return r.err.UpstreamHandshakeBody()
+}
 
 // UpstreamStatusCode and UpstreamErrorBody let the proxy's continuous retry
 // selector inspect a handshake failure without importing this package (which
@@ -74,7 +89,7 @@ func handshakeAccountErrorHTTPResponse(err error) (*http.Response, bool) {
 		StatusCode: hs.StatusCode,
 		Status:     fmt.Sprintf("%d %s", hs.StatusCode, http.StatusText(hs.StatusCode)),
 		Header:     header,
-		Body:       io.NopCloser(strings.NewReader(hs.Body)),
+		Body:       &handshakeResponseReader{ReadCloser: io.NopCloser(strings.NewReader(hs.Body)), err: hs},
 	}, true
 }
 
@@ -92,6 +107,11 @@ func formatDialHandshakeError(err error, resp *http.Response) error {
 	status := resp.StatusCode
 	statusText := strings.TrimSpace(http.StatusText(status))
 	body := readHTTPErrorBody(resp)
+	var raw []byte
+	if resp.Body != nil {
+		raw, _ = io.ReadAll(resp.Body)
+		resp.Body = io.NopCloser(bytes.NewReader(raw))
+	}
 	headers := handshakeErrorHeaderSnippet(resp.Header)
 
 	var b strings.Builder
@@ -118,6 +138,8 @@ func formatDialHandshakeError(err error, resp *http.Response) error {
 		StatusCode: status,
 		Header:     resp.Header.Clone(),
 		Body:       body,
+		raw:        raw,
+		complete:   resp.ContentLength >= 0 && int64(len(raw)) == resp.ContentLength,
 		msg:        b.String(),
 	}
 }

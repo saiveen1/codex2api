@@ -9,6 +9,9 @@ import {
   usageDiagnosticStatus,
   diagnosticErrorNotes,
   getDiagnosticError,
+  getDiagnosticFailureEvidence,
+  getDiagnosticPromptArchive,
+  getDiagnosticRequestComparison,
   getDiagnosticRequestScopes,
   getErrorAttempt,
   getPromptCacheDiagnostic,
@@ -142,7 +145,7 @@ test('generic, omitted, and unavailable evidence retain their distinct meanings'
     /具体根因当前不可得.*不能仅凭 HTTP 状态码判断/,
   )
   assert.match(
-    diagnosticErrorNotes({ detail: 'generic', message_present: true, message_class: 'message_omitted' }).join('\n'),
+    diagnosticErrorNotes({ source: 'upstream_http', detail: 'generic', message_present: true, message_class: 'message_omitted' }).join('\n'),
     /上游曾提供错误消息.*已因隐私保护省略/,
   )
   assert.match(
@@ -168,6 +171,77 @@ test('diagnostic request scopes preserve ingress and outbound distinction', () =
   assert.equal(scopes.outbound?.fingerprint, 'outbound-fingerprint')
   assert.notEqual(scopes.ingress, scopes.outbound)
   assert.equal(scopes.requestCapture, 'captured')
+})
+
+test('prompt archive lookup requires explicit recorded status and a positive safe integer ID', () => {
+  const archive = (prompt_archive) => getDiagnosticPromptArchive(parseDiagnosticContext(JSON.stringify({ schema: 2, prompt_archive })))
+  assert.deepEqual(getDiagnosticPromptArchive(parseDiagnosticContext()), { status: 'legacy' })
+  assert.deepEqual(getDiagnosticPromptArchive(parseDiagnosticContext('invalid')), { status: 'unavailable' })
+  assert.deepEqual(archive(undefined), { status: 'legacy' })
+  for (const invalid of [null, {}, { status: 'constructor', record_id: 7 }]) {
+    assert.deepEqual(archive(invalid), { status: 'unavailable' })
+  }
+  for (const status of ['inspection_off', 'scope_limited', 'key_excluded', 'write_failed', 'body_unavailable', 'not_reached', 'unavailable']) {
+    assert.deepEqual(archive({ status, record_id: 7 }), { status })
+  }
+  for (const record_id of [undefined, null, 0, -1, 1.5, '7', Number.MAX_SAFE_INTEGER + 1]) {
+    assert.deepEqual(archive({ status: 'recorded', record_id }), { status: 'invalid_record_id' })
+  }
+  assert.deepEqual(archive({ status: 'recorded', record_id: 7 }), { status: 'recorded', recordId: 7, submittedDigest: undefined, errorDigest: undefined })
+})
+
+test('only exact SHA-256 digests from the archive identify submitted and error originals', () => {
+  const submitted_digest = 'ab01'.repeat(16)
+  const error_digest = 'dea0'.repeat(16)
+  const archive = (fields) => getDiagnosticPromptArchive(parseDiagnosticContext(JSON.stringify({
+    schema: 2, error: { fingerprint: error_digest }, attempt: { request: { fingerprint: submitted_digest } },
+    prompt_archive: { status: 'recorded', record_id: 7, ...fields },
+  })))
+  assert.deepEqual(archive({ submitted_digest, error_digest }), {
+    status: 'recorded', recordId: 7, submittedDigest: submitted_digest, errorDigest: error_digest,
+  })
+  for (const invalid of [undefined, submitted_digest.toUpperCase(), `${submitted_digest}\n`, `${submitted_digest.slice(1)}\n`, 'g'.repeat(64), 123]) {
+    assert.deepEqual(archive({ submitted_digest: invalid, error_digest: invalid }), {
+      status: 'recorded', recordId: 7, submittedDigest: undefined, errorDigest: undefined,
+    })
+  }
+})
+
+test('reasoning and tools comparison uses observed ingress and this attempt’s complete wire shape only', () => {
+  const request = { inspection: 'complete', reasoning_effort: 'minimal', tool_types: { web_search: 1 } }
+  const outbound = { inspection: 'complete', reasoning_effort: 'high', tool_types: { function: 2 }, samples_truncated: true }
+  const compare = (attempt, ingress = request) => getDiagnosticRequestComparison(getDiagnosticRequestScopes({ request: ingress, attempt }))
+  for (const request_capture of ['decoded_transport', 'websocket_frame']) {
+    assert.deepEqual(compare({ request_capture, request: outbound }), {
+      ingress: { state: 'observed', reasoningEffort: 'minimal', toolTypes: [['web_search', 1]] },
+      submitted: { state: 'observed', reasoningEffort: 'high', toolTypes: [['function', 2]] },
+    })
+  }
+  assert.deepEqual(compare({ request_capture: 'adapter_input', request: outbound }).submitted, { state: 'adapter_input' })
+  for (const attempt of [
+    { request: outbound }, { request_capture: 'captured', request: outbound }, { request_capture: 'read_error' },
+    { request_capture: 'websocket_frame' }, { request_capture: 'decoded_transport', request: { ...outbound, inspection: 'item_limit' } },
+  ]) {
+    assert.deepEqual(compare(attempt).submitted, { state: 'incomplete' })
+  }
+  assert.deepEqual(compare(undefined).submitted, { state: 'absent' })
+  assert.deepEqual(compare(undefined, { inspection: 'invalid_json' }).ingress, { state: 'incomplete' })
+  assert.deepEqual(compare({ request_capture: 'decoded_transport', request: { inspection: 'complete' } }).submitted, {
+    state: 'observed', reasoningEffort: undefined, toolTypes: [],
+  })
+})
+
+test('primary error labels the source of recorded evidence without guessing the upstream cause', () => {
+  const error = { source: 'upstream_stream', message_class: 'web_search_requires_higher_reasoning_effort' }
+  assert.deepEqual(getDiagnosticFailureEvidence({ error, decision: { reason: 'upstream_pool_exhausted' } }), {
+    summary: 'web_search 不能与 reasoning.effort=minimal 同用', sourceLabel: '上游流',
+  })
+  assert.deepEqual(getDiagnosticFailureEvidence({ error: { source: 'usage_fallback', detail: 'generic' }, stage: 'upstream_stream' }), {
+    summary: '返回了通用错误说明，具体根因未知。', sourceLabel: '用量日志（不是上游原文）',
+  })
+  const omitted = { message_present: true, message_class: 'message_omitted' }
+  assert.equal(getDiagnosticFailureEvidence({ error: omitted, stage: 'upstream_stream' }).sourceLabel, '未记录')
+  assert.match(diagnosticErrorNotes(omitted).join('\n'), /来源未记录/)
 })
 
 test('final event evidence wins over incomplete attempt evidence', () => {

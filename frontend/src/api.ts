@@ -282,6 +282,7 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
 
   if (!res.ok) {
     const body = await res.text()
+    init.signal?.throwIfAborted()
     if (res.status === 401) {
       resetAdminAuthState()
     }
@@ -1669,6 +1670,12 @@ export const api = {
     }),
   getPromptRequest: (id: number, signal?: AbortSignal) =>
     request<PromptRequestDetail>(`/prompt-filter/requests/${id}`, { signal }),
+  getPromptRequestDiagnosticInput: (id: number, signal: AbortSignal, evidence?: { part: 'submitted' | 'error_raw'; digest: string }) => {
+    const search = evidence ? `?${new URLSearchParams(evidence)}` : ''
+    return request<{ text: string; encoding: 'utf-8' | 'base64'; truncated: false }>(
+      `/prompt-filter/requests/${id}/diagnostic-input${search}`, { method: 'GET', signal },
+    )
+  },
   getPromptRequestImage: (id: number, index: number, signal?: AbortSignal) =>
     requestBlob(`/prompt-filter/requests/${id}/images/${index}`, { signal }),
   getPromptFilterLogs: (params: number | { page?: number; pageSize?: number; limit?: number; source?: string; action?: string; endpoint?: string; model?: string; apiKeyId?: string; q?: string; reviewed?: boolean; reviewResult?: string } = 100) => {

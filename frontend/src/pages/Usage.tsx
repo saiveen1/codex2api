@@ -30,6 +30,7 @@ import { usageDiagnosticStatus, usageUserAgentEvidence } from '../lib/diagnostic
 import { cn, formatCompactEmail } from '../lib/utils'
 import { formatUsageClientIP, formatUsageNumber as formatTokens } from '../lib/usageFormat'
 import { buildModelShareData, formatSharePercent, type ModelShareMetric } from '../lib/usageInsights'
+import { groupUsageAttempts } from '../lib/usageAttemptGroups'
 import './usage-insights.css'
 import { formatBeijingTime } from '../utils/time'
 import { Card, CardContent } from '@/components/ui/card'
@@ -1167,6 +1168,21 @@ const usageTableMonoClass = 'font-mono text-[12px] tabular-nums'
 const usageTableNumClass = 'font-sans text-[12.5px] font-medium tabular-nums tracking-[-0.01em]'
 
 // UsageTimeCell 时间列双色:日期弱化、时分秒突出,扫表时先看到时间;整串仍在 title。
+function AttemptGroupToggle({ count, expanded, onToggle }: { count: number; expanded: boolean; onToggle: () => void }) {
+  const { i18n } = useTranslation()
+  const chinese = i18n.resolvedLanguage?.startsWith('zh') ?? false
+  const label = chinese
+    ? `${expanded ? '收起' : '展开'}本页 ${count} 条尝试记录`
+    : `${expanded ? 'Collapse' : 'Expand'} ${count} attempt records on this page`
+  return (
+    <button type="button" aria-expanded={expanded} aria-label={label} onClick={onToggle}
+      className="inline-flex min-h-8 items-center gap-1 rounded-md px-1.5 text-xs font-medium text-primary hover:bg-muted focus-visible:outline-2 focus-visible:outline-ring">
+      <ChevronDown aria-hidden="true" className={cn('size-3.5 transition-transform', expanded && 'rotate-180')} />
+      {chinese ? `本页 ${count} 条尝试` : `${count} attempts on page`}
+    </button>
+  )
+}
+
 function UsageTimeCell({ value }: { value?: string | null }) {
   const full = formatBeijingTime(value)
   const m = /^(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}:\d{2})$/.exec(full)
@@ -1346,12 +1362,26 @@ export default function Usage() {
   const [showCustomPopover, setShowCustomPopover] = useState(false)
   const customChipRef = useRef<HTMLButtonElement>(null)
   const [logs, setLogs] = useState<UsageLog[]>([])
+  const [expandedAttemptGroups, setExpandedAttemptGroups] = useState<Set<string>>(() => new Set())
   const [logsTotal, setLogsTotal] = useState(0)
   const [logsLoading, setLogsLoading] = useState(false)
   const [errorSummary, setErrorSummary] = useState<OpsErrorSummary | null>(null)
   const [searchInput, setSearchInput] = useState('')
   const [searchQuery, setSearchQuery] = useState('')
   const [filterRequestId, setFilterRequestId] = useState('')
+  const attemptGroups = useMemo(() => groupUsageAttempts(logs, Boolean(filterRequestId)), [logs, filterRequestId])
+  const displayedLogs = useMemo(() => attemptGroups.flatMap((group) => {
+    const primary = { log: group.primary, group: group.rows.length > 1 ? group : null }
+    return expandedAttemptGroups.has(group.key)
+      ? [primary, ...group.rows.filter((row) => row !== group.primary).map((log) => ({ log, group: null }))]
+      : [primary]
+  }), [attemptGroups, expandedAttemptGroups])
+  const toggleAttemptGroup = (key: string) => setExpandedAttemptGroups((current) => {
+    const next = new Set(current)
+    if (next.has(key)) next.delete(key)
+    else next.add(key)
+    return next
+  })
   const [filterStatus, setFilterStatus] = useState<UsageStatusFilter>('')
   const [filterModel, setFilterModel] = useState('')
   const [filterEndpoint, setFilterEndpoint] = useState('')
@@ -2403,7 +2433,7 @@ export default function Usage() {
               {/* 手机日志卡片：显式单列避免长 UA / 模型名撑宽隐式 Grid 列。 */}
               <TooltipProvider>
               <div className="grid grid-cols-1 gap-3 lg:hidden">
-                {logs.map((log: UsageLog) => {
+                {displayedLogs.map(({ log, group }) => {
                   const diagnostic = usageDiagnosticStatus(log)
                   const hasDetails = visibleColumns.account || visibleColumns.apiKey || visibleColumns.clientIp || visibleColumns.endpoint || visibleColumns.userAgent
                   const hasMetrics = visibleColumns.token || visibleColumns.cached || visibleColumns.timing || visibleColumns.tokensPerSec || visibleColumns.cost
@@ -2415,6 +2445,7 @@ export default function Usage() {
                         diagnostic.failed && 'border-rose-500/25 bg-rose-500/[0.03]',
                       )}
                     >
+                      {group && <AttemptGroupToggle count={group.rows.length} expanded={expandedAttemptGroups.has(group.key)} onToggle={() => toggleAttemptGroup(group.key)} />}
                       {/* flex-wrap + nowrap 时间：徽标再多也只会把时间挤到下一行，不会挤出视口（issue #522） */}
                       <div className="flex flex-wrap items-start justify-between gap-2">
                         <div className="flex min-w-0 max-w-full flex-wrap items-center gap-1.5">
@@ -2600,6 +2631,7 @@ export default function Usage() {
                 <Table>
                   <TableHeader>
                     <TableRow>
+                      <TableHead><span className="sr-only">Attempt groups</span></TableHead>
                       {visibleColumns.status && <TableHead className={usageTableHeadClass}>{t('usage.tableStatus')}</TableHead>}
                       {visibleColumns.model && <TableHead className={usageTableHeadClass}>{t('usage.tableModel')}</TableHead>}
                       {visibleColumns.account && <TableHead className={usageTableHeadClass}>{t('usage.tableAccount')}</TableHead>}
@@ -2637,7 +2669,7 @@ export default function Usage() {
                     </TableRow>
                   </TableHeader>
                   <TableBody>
-                    {logs.map((log: UsageLog) => {
+                    {displayedLogs.map(({ log, group }) => {
                       const diagnostic = usageDiagnosticStatus(log)
                       return (
                       <TableRow
@@ -2646,6 +2678,7 @@ export default function Usage() {
                           diagnostic.failed && 'bg-rose-500/[0.03] shadow-[inset_2px_0_0_0_rgba(244,63,94,0.6)] hover:!bg-rose-500/[0.06]',
                         )}
                       >
+                        <TableCell>{group && <AttemptGroupToggle count={group.rows.length} expanded={expandedAttemptGroups.has(group.key)} onToggle={() => toggleAttemptGroup(group.key)} />}</TableCell>
                         {visibleColumns.status && <TableCell>
                           <div className="flex min-w-24 flex-wrap items-center gap-1.5">
                             <UsageStatusCode log={log} diagnostic={diagnostic} onFilterStatus={() => { setFilterStatus(String(log.status_code) as UsageStatusFilter); setPage(1) }} onSearchRequest={searchRelatedRequest} />

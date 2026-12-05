@@ -3,10 +3,13 @@ package proxy
 import (
 	"compress/gzip"
 	"context"
+	"errors"
 	"io"
+	"math"
 	"net/http"
 	"strings"
 
+	"github.com/codex2api/security"
 	"github.com/gin-gonic/gin"
 	"github.com/klauspost/compress/zstd"
 	"github.com/tidwall/gjson"
@@ -18,12 +21,13 @@ func noteDiagnosticHTTPRequest(req *http.Request) {
 	if req == nil || upstreamTraceFromContext(req.Context()) == nil {
 		return
 	}
+	ctx := bindDiagnosticRequestAttempt(req.Context())
 	encoding := strings.ToLower(strings.TrimSpace(req.Header.Get("Content-Encoding")))
 	if encoding == "" {
 		encoding = "identity"
 	}
 	capture := "decoded_transport"
-	var jsonBody []byte
+	var jsonBody, identityBody []byte
 	shape := &diagnosticRequestShape{Bytes: int(req.ContentLength), Inspection: "unavailable"}
 	if encoding != "identity" && encoding != "zstd" && encoding != "gzip" {
 		encoding, capture, shape.Inspection = "other", "unsupported_encoding", "unsupported_encoding"
@@ -68,16 +72,65 @@ func noteDiagnosticHTTPRequest(req *http.Request) {
 					if encoding != "identity" {
 						capture, shape.Inspection = "decode_error", "decode_error"
 					}
-				} else if contentType := strings.ToLower(req.Header.Get("Content-Type")); strings.HasPrefix(contentType, "multipart/") {
-					shape = &diagnosticRequestShape{Bytes: len(body), Inspection: "non_json_body", Fingerprint: diagnosticFingerprint(string(body))}
 				} else {
-					shape = summarizeDiagnosticRequest(body)
-					jsonBody = body
+					if encoding == "identity" {
+						identityBody = body
+					}
+					if contentType := strings.ToLower(req.Header.Get("Content-Type")); strings.HasPrefix(contentType, "multipart/") {
+						shape = &diagnosticRequestShape{Bytes: len(body), Inspection: "non_json_body", Fingerprint: diagnosticFingerprint(string(body))}
+					} else {
+						shape = summarizeDiagnosticRequest(body)
+						jsonBody = body
+					}
 				}
 			}
 		}
 	}
-	setDiagnosticRequest(req.Context(), req.ContentLength, encoding, capture, shape, jsonBody)
+	rememberDiagnosticHTTPSubmittedBody(ctx, req, shape, identityBody)
+	setDiagnosticRequest(ctx, req.ContentLength, encoding, capture, shape, jsonBody)
+}
+
+func rememberDiagnosticHTTPSubmittedBody(ctx context.Context, req *http.Request, shape *diagnosticRequestShape, body []byte) {
+	attempt, _ := ctx.Value(diagnosticBoundAttemptKey{}).(*upstreamTraceAttempt)
+	if promptArchiveFromContext(ctx) == nil || attempt == nil {
+		return
+	}
+	if body != nil && (req.ContentLength <= 0 || req.ContentLength == int64(len(body))) {
+		rememberPromptSubmittedBody(ctx, shape, body)
+		return
+	}
+	// An opted-in archive may retain a full transport body even when shape
+	// inspection was capped or decoded it. Only an independent, complete read
+	// is eligible; compressed bodies are archived with their exact wire bytes.
+	limit := min(security.GetRequestMemorySnapshot().LimitBytes, math.MaxInt64-1)
+	if req.GetBody == nil {
+		shape.ArchiveStatus = "body_unavailable"
+		return
+	}
+	if req.ContentLength > limit {
+		shape.ArchiveStatus = "memory_exhausted"
+		return
+	}
+	reader, err := req.GetBody()
+	if err != nil || reader == nil {
+		shape.ArchiveStatus = "read_error"
+		return
+	}
+	defer reader.Close()
+	body, reservation, err := security.ReadRequestMemory(reader, limit)
+	if err != nil {
+		shape.ArchiveStatus = "read_error"
+		if errors.Is(err, security.ErrRequestMemoryBudget) {
+			shape.ArchiveStatus = "memory_exhausted"
+		}
+		return
+	}
+	defer reservation.Release()
+	if req.ContentLength > 0 && req.ContentLength != int64(len(body)) {
+		shape.ArchiveStatus = "read_error"
+		return
+	}
+	rememberPromptSubmittedBody(ctx, shape, body)
 }
 
 func resolveTracedCodexRequestSession(c *gin.Context, identityBody, inboundBody []byte) requestSessionIdentity {
@@ -101,19 +154,19 @@ func setDiagnosticRequest(ctx context.Context, wireBytes int64, encoding, captur
 		return
 	}
 	a.mu.Lock()
-	if a.current != nil {
-		a.current.diagnostic.RequestBytes = wireBytes
-		a.current.diagnostic.RequestEncoding = encoding
-		a.current.diagnostic.RequestCapture = capture
-		a.current.diagnostic.Request = shape
-		if pc := a.current.diagnostic.PromptCache; pc != nil && shape.Inspection == "complete" {
+	if attempt := diagnosticAttemptForContext(ctx, a); attempt != nil {
+		attempt.diagnostic.RequestBytes = wireBytes
+		attempt.diagnostic.RequestEncoding = encoding
+		attempt.diagnostic.RequestCapture = capture
+		attempt.diagnostic.Request = shape
+		if pc := attempt.diagnostic.PromptCache; pc != nil && shape.Inspection == "complete" {
 			observed := *pc
 			observed.OutboundObserved = true
 			observed.OutboundKeyFingerprint = ""
 			if key := gjson.GetBytes(jsonBody, "prompt_cache_key"); key.Type == gjson.String && key.Str != "" {
 				observed.OutboundKeyFingerprint = diagnosticFingerprint("codex-prompt-cache:" + key.Str)
 			}
-			a.current.diagnostic.PromptCache = &observed
+			attempt.diagnostic.PromptCache = &observed
 		}
 	}
 	a.mu.Unlock()
@@ -125,7 +178,12 @@ func RecordDiagnosticWebsocketRequest(ctx context.Context, body []byte) {
 	if upstreamTraceFromContext(ctx) == nil {
 		return
 	}
-	setDiagnosticRequest(ctx, int64(len(body)), "websocket", "websocket_frame", summarizeDiagnosticRequest(body), body)
+	ctx = bindDiagnosticRequestAttempt(ctx)
+	shape := summarizeDiagnosticRequest(body)
+	if attempt, _ := ctx.Value(diagnosticBoundAttemptKey{}).(*upstreamTraceAttempt); attempt != nil {
+		rememberPromptSubmittedBody(ctx, shape, body)
+	}
+	setDiagnosticRequest(ctx, int64(len(body)), "websocket", "websocket_frame", shape, body)
 }
 
 func noteDiagnosticStreamEvent(ctx context.Context, event string, body []byte) {
@@ -154,6 +212,14 @@ func noteDiagnosticErrorEvidence(ctx context.Context, body []byte, source string
 	if readErr != nil {
 		detail.ReadError = diagnosticTransportKind(readErr)
 	}
+	switch source {
+	case "upstream_http":
+		rememberCompletePromptHTTPError(ctx, &detail, body, readErr)
+	case "upstream_stream":
+		if len(body) > 0 && readErr == nil {
+			rememberPromptUpstreamError(ctx, &detail, body)
+		}
+	}
 	a.mu.Lock()
 	if attempt := diagnosticAttemptForContext(ctx, a); attempt != nil {
 		previous := attempt.diagnostic.Error
@@ -163,6 +229,23 @@ func noteDiagnosticErrorEvidence(ctx context.Context, body []byte, source string
 		}
 	}
 	a.mu.Unlock()
+}
+
+// HTTP error readers cap their input; reaching that cap is not proof of EOF.
+func rememberCompletePromptHTTPError(ctx context.Context, detail *diagnosticError, body []byte, readErr error) {
+	archive := promptArchiveFromContext(ctx)
+	if digest, status := archive.httpReceipt(body); status != "" {
+		detail.ArchiveDigest, detail.ArchiveStatus = digest, status
+		return
+	}
+	if len(body) == 0 {
+		return
+	}
+	if readErr == nil && len(body) < maxUpstreamErrorBodyBytes {
+		rememberPromptUpstreamError(ctx, detail, body)
+	} else if archive != nil {
+		detail.ArchiveStatus = "partial"
+	}
 }
 
 func noteDiagnosticStreamReadError(ctx context.Context, err error) {
@@ -212,6 +295,22 @@ func bindDiagnosticAttempt(ctx context.Context) context.Context {
 	}
 	a.mu.Lock()
 	attempt := a.current
+	a.mu.Unlock()
+	return context.WithValue(ctx, diagnosticBoundAttemptKey{}, attempt)
+}
+
+// Preserve an exact HTTP round binding, or take one at the WS send site. A
+// previous selection's unbound writer must never update a newer round.
+func bindDiagnosticRequestAttempt(ctx context.Context) context.Context {
+	if _, bound := ctx.Value(diagnosticBoundAttemptKey{}).(*upstreamTraceAttempt); bound {
+		return ctx
+	}
+	a := upstreamTraceFromContext(ctx)
+	a.mu.Lock()
+	attempt := a.current
+	if selection, _ := ctx.Value(codexSelectionTraceKey{}).(*codexSelectionAttempt); attempt != nil && selection != nil && attempt.selection != selection {
+		attempt = nil
+	}
 	a.mu.Unlock()
 	return context.WithValue(ctx, diagnosticBoundAttemptKey{}, attempt)
 }

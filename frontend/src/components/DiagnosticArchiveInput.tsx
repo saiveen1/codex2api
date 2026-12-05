@@ -1,0 +1,180 @@
+import { createContext, useContext, useEffect, useRef, useState } from 'react'
+import { AdminAPIError, api } from '../api'
+import type { DiagnosticRecord, PromptArchiveState } from '../lib/diagnosticContext'
+import { Button } from '@/components/ui/button'
+
+const archiveNotices: Record<Exclude<PromptArchiveState['status'], 'recorded'>, string> = {
+  legacy: '历史记录未提供归档状态；无法判断是否归档。',
+  invalid_record_id: '诊断标记为已归档，但没有有效的归档记录 ID。',
+  inspection_off: '该请求未归档：提示词检查未开启。',
+  scope_limited: '该请求未归档：不在允许归档的检查范围内。',
+  key_excluded: '该请求未归档：此 Key 已排除归档。',
+  write_failed: '归档写入失败；原始请求正文不可用。',
+  body_unavailable: '归档时未能取得请求体；原始请求正文不可用。',
+  not_reached: '请求未到达归档步骤。',
+  unavailable: '归档状态不可用；无法判断是否归档。',
+}
+
+export const DiagnosticArchiveLifetime = createContext<AbortSignal | undefined>(undefined)
+
+const partLabels = { input: '客户端原始请求正文', submitted: '上游实发原文', error_raw: '错误原文' }
+type SecondaryPart = 'submitted' | 'error_raw'
+type ArchiveLoad =
+  | { state: 'loading' }
+  | { state: 'loaded'; text: string; encoding: 'utf-8' | 'base64' }
+  | { state: 'error'; message: string }
+
+async function copyArchiveText(raw: string) {
+  if (navigator.clipboard?.writeText) {
+    await navigator.clipboard.writeText(raw)
+    return
+  }
+  // Pass the payload directly; a textarea can normalize original line endings.
+  let handled = false
+  const onCopy = (event: ClipboardEvent) => {
+    if (!event.clipboardData) return
+    event.clipboardData.setData('text/plain', raw)
+    event.preventDefault()
+    handled = true
+  }
+  document.addEventListener('copy', onCopy)
+  try {
+    if (!document.execCommand('copy') || !handled) throw new Error('copy failed')
+  } finally {
+    document.removeEventListener('copy', onCopy)
+  }
+}
+
+function ArchivedText({ recordId, part, digest, label = partLabels[part] }: { recordId: number; label?: string } & (
+  { part: 'input'; digest?: never } | { part: SecondaryPart; digest: string }
+)) {
+  const [result, setResult] = useState<ArchiveLoad>({ state: 'loading' })
+  const [copyResult, setCopyResult] = useState('')
+  const lifetime = useContext(DiagnosticArchiveLifetime)
+  useEffect(() => {
+    const controller = new AbortController()
+    const { signal } = controller
+    const abort = () => controller.abort()
+    if (lifetime?.aborted) return
+    lifetime?.addEventListener('abort', abort, { once: true })
+    void api.getPromptRequestDiagnosticInput(recordId, signal, part === 'input' ? undefined : { part, digest }).then(input => {
+      if (signal.aborted) return
+      setResult(typeof input?.text === 'string' && input.truncated === false && (input.encoding === 'utf-8' || input.encoding === 'base64')
+        ? { state: 'loaded', text: input.text, encoding: input.encoding }
+        : { state: 'error', message: `归档接口未返回完整的${label}。` })
+    }, error => {
+      if (signal.aborted) return
+      const status = error instanceof AdminAPIError ? error.status : undefined
+      const message = status === 404 ? `归档中未找到${label} (404)。`
+        : status === 401 ? '需要管理员身份验证 (401) 才能读取归档。'
+          : status === 403 ? '没有读取此归档的权限 (403)。'
+            : `无法读取归档中的${label}。`
+      setResult({ state: 'error', message })
+    })
+    return () => { lifetime?.removeEventListener('abort', abort); abort() }
+  }, [recordId, part, digest, label, lifetime])
+
+  if (result.state === 'loading') return <p role="status" className="text-xs text-muted-foreground">正在读取{label}…</p>
+  if (result.state === 'error') return <p role="status" className="text-xs text-muted-foreground">{result.message}</p>
+  const binary = result.encoding === 'base64'
+  return <>
+    {binary && <p className="text-xs text-muted-foreground">原始字节以可还原的 Base64 显示和复制。</p>}
+    {result.text === '' ? <p className="text-xs text-muted-foreground">归档正文为空。</p> : (
+      <div role="region" aria-label={`${label}内容`} tabIndex={0} className="max-h-48 overflow-auto whitespace-break-spaces rounded-md border border-border bg-muted/25 p-2.5 font-geist-mono text-xs leading-relaxed [overflow-wrap:anywhere] focus-visible:outline-2 focus-visible:outline-ring">{result.text}</div>
+    )}
+    <div className="flex flex-wrap items-center gap-2">
+      <Button type="button" variant="outline" size="xs" onClick={() => {
+        void copyArchiveText(result.text).then(() => setCopyResult('已复制。'), () => setCopyResult('无法复制，请手动选中正文。'))
+      }}>复制{label}{binary ? ' (Base64)' : ''}</Button>
+      {copyResult && <span role="status" className="text-xs text-muted-foreground">{copyResult}</span>}
+    </div>
+  </>
+}
+
+export function DiagnosticArchiveInput({ archive }: { archive: PromptArchiveState }) {
+  return (
+    <section aria-label={partLabels.input} className="min-w-0 space-y-1.5 text-left">
+      <h3 className="text-sm font-semibold">{partLabels.input}</h3>
+      {archive.status === 'recorded'
+        ? <ArchivedText key={archive.recordId} recordId={archive.recordId} part="input" />
+        : <p className="text-xs text-muted-foreground">{archiveNotices[archive.status]}</p>}
+    </section>
+  )
+}
+
+export function DiagnosticArchiveExport({ archive, event, usageId }: {
+  archive: Extract<PromptArchiveState, { status: 'recorded' }>; event: DiagnosticRecord; usageId: number
+}) {
+  const [state, setState] = useState<'idle' | 'loading' | 'failed'>('idle')
+  const active = useRef<AbortController | null>(null)
+  const lifetime = useContext(DiagnosticArchiveLifetime)
+  useEffect(() => () => active.current?.abort(), [])
+  async function download() {
+    if (active.current || lifetime?.aborted) return
+    const controller = new AbortController()
+    active.current = controller
+    const abort = () => controller.abort()
+    lifetime?.addEventListener('abort', abort, { once: true })
+    setState('loading')
+    try {
+      const get = (part?: SecondaryPart, digest?: string, missingStatus?: string) => !part || digest
+        ? api.getPromptRequestDiagnosticInput(archive.recordId, controller.signal, part && digest ? { part, digest } : undefined)
+        : Promise.resolve({ status: missingStatus || 'not_observed' })
+      const [ingress, submitted, error_raw] = await Promise.all([get(), get('submitted', archive.submittedDigest, archive.submittedStatus), get('error_raw', archive.errorDigest, archive.errorStatus)])
+      if (controller.signal.aborted) return
+      const blob = new Blob([JSON.stringify({ usage_id: usageId, archive_id: archive.recordId, event, ingress, submitted, error_raw }, null, 2)], { type: 'application/json' })
+      const url = URL.createObjectURL(blob)
+      const a = document.createElement('a'); a.href = url; a.download = `request-${archive.recordId}-usage-${usageId}.json`
+      a.click(); setTimeout(() => URL.revokeObjectURL(url), 1000)
+      setState('idle')
+    } catch { if (!controller.signal.aborted) setState('failed') }
+    finally { lifetime?.removeEventListener('abort', abort); active.current = null }
+  }
+  return <div className="flex items-center gap-2"><Button type="button" size="xs" variant="outline" disabled={state === 'loading'} onClick={() => void download()}>{state === 'loading' ? '正在读取归档…' : '导出本次诊断（含原文）'}</Button>{state === 'failed' && <span role="alert" className="text-xs">读取失败，未导出文件。</span>}</div>
+}
+
+function archivePartNotice(status?: string): string {
+  switch (status) {
+    case 'transport_prefix': return '握手传输层只提供了以下字节，不能确认是完整响应。'
+    case 'partial': return '传输层只取得部分响应，未确认完整原文。'
+    case 'write_failed': return '归档数据库写入失败。'
+    case 'read_failed': case 'read_error': return '读取正文时中断。'
+    case 'memory_exhausted': return '进程内存预算不足，未取得完整正文。'
+    case 'no_longer_visible': return '归档已过期或已被隐藏。'
+    case 'recording_stopped': return '请求执行期间已停止完整归档。'
+    case 'body_unavailable': return '此传输未提供可读取的正文。'
+    default: return ''
+  }
+}
+
+export function DiagnosticArchiveError({ archive, source }: { archive: PromptArchiveState; source?: string }) {
+  const label = source === 'upstream_http' || source === 'upstream_stream' || source === 'upstream_handshake' ? '上游错误原文'
+    : source === 'downstream_response' || source === 'websocket_gateway' ? '网关错误原文' : partLabels.error_raw
+  return <div className="space-y-1.5">
+    <p className="text-xs font-medium">{label}</p>
+    {archive.status === 'recorded' && archivePartNotice(archive.errorStatus) && <p className="text-xs text-muted-foreground">{archivePartNotice(archive.errorStatus)}</p>}
+    {archive.status === 'recorded' && archive.errorDigest
+      ? <ArchivedText key={`${archive.recordId}:${archive.errorDigest}:${label}`} recordId={archive.recordId} part="error_raw" digest={archive.errorDigest} label={label} />
+      : <p className="text-xs text-muted-foreground">没有此失败记录可读取的{label}。</p>}
+  </div>
+}
+
+function SubmittedDisclosure({ recordId, digest, requestEncoding }: { recordId: number; digest: string; requestEncoding?: string }) {
+  const [expanded, setExpanded] = useState(false)
+  return (
+    <details className="min-w-0" onToggle={event => setExpanded(event.currentTarget.open)}>
+      <summary className="cursor-pointer text-xs font-medium">{partLabels.submitted}</summary>
+      {expanded && <div className="mt-2 space-y-1.5">
+        {requestEncoding && <p className="text-xs text-muted-foreground">请求传输编码：<code>{requestEncoding}</code></p>}
+        <ArchivedText recordId={recordId} part="submitted" digest={digest} />
+      </div>}
+    </details>
+  )
+}
+
+export function DiagnosticArchiveSubmitted({ archive, requestEncoding }: { archive: PromptArchiveState; requestEncoding?: string }) {
+  if (archive.status !== 'recorded' || !archive.submittedDigest) {
+    return <p className="text-xs text-muted-foreground">{(archive.status === 'recorded' && archivePartNotice(archive.submittedStatus)) || '没有该次尝试可读取的上游实发原文。'}</p>
+  }
+  return <SubmittedDisclosure key={`${archive.recordId}:${archive.submittedDigest}`} recordId={archive.recordId} digest={archive.submittedDigest} requestEncoding={requestEncoding} />
+}

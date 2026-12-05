@@ -52,6 +52,27 @@ func continuousRetryPreflightPassthrough(settings RuntimeSettings) bool {
 	return settings.CodexPreflightSSEPassthrough && !policy.Enabled
 }
 
+// Only the exact provider incompatibility is terminal here. A generic 400,
+// an invalid_request_error code, or a mention of either setting is not enough.
+// The retry selectors do not change the rejected tool/effort combination.
+func isWebSearchMinimalEffortRejection(body []byte) bool {
+	if len(body) == 0 || len(body) > diagnosticErrorLimit {
+		return false
+	}
+	message := ""
+	if gjson.ValidBytes(body) {
+		message, _ = diagnosticMessageText(diagnosticErrorObject(gjson.ParseBytes(body)))
+	} else {
+		message = string(body)
+	}
+	return diagnosticMessageClass(message) == "web_search_requires_higher_reasoning_effort"
+}
+
+func isWebSearchMinimalEffortRequestError(err error) bool {
+	var upstreamErr continuousRetryHTTPError
+	return errors.As(err, &upstreamErr) && isWebSearchMinimalEffortRejection(upstreamErr.UpstreamErrorBody())
+}
+
 func continuousRetryHTTPSelected(policy database.ContinuousRetryPolicy, status int, body []byte) bool {
 	if !policy.Enabled {
 		return false
@@ -59,7 +80,7 @@ func continuousRetryHTTPSelected(policy database.ContinuousRetryPolicy, status i
 	// 明确的上游 CYB 是请求级安全终态；即使开启 catch-all 也不能换号重放。
 	// An explicit upstream CYB is a request-level safety terminal and must not
 	// rotate accounts even when catch-all is enabled.
-	if isExplicitUpstreamCyberPolicy(body) || isInvalidInputImagePayload(body) {
+	if isExplicitUpstreamCyberPolicy(body) || isInvalidInputImagePayload(body) || isWebSearchMinimalEffortRejection(body) {
 		return false
 	}
 	if isExplicitUpstreamSafetyPolicy(body) && !policy.CatchesAllUpstreamFailures() {
@@ -83,6 +104,10 @@ func continuousRetryHTTPSelected(policy database.ContinuousRetryPolicy, status i
 
 func continuousRetryLimitsForHTTP(status int, body []byte, generalLimit, rateLimit int, policies ...database.ContinuousRetryPolicy) (int, int) {
 	policy := continuousRetryPolicyForCall(policies)
+	if policy.Enabled && isWebSearchMinimalEffortRejection(body) {
+		// An already-unlimited legacy budget must not bypass the hard stop.
+		return 0, 0
+	}
 	if !continuousRetryHTTPSelected(policy, status, body) {
 		return generalLimit, rateLimit
 	}
@@ -99,6 +124,10 @@ func continuousRetryLimitForRequestError(err error, generalLimit int, policies .
 	}
 	if isContinuousRetryLocalFailure(err) {
 		return generalLimit
+	}
+	if policy.Enabled && isWebSearchMinimalEffortRequestError(err) {
+		// Handshake errors may also qualify for the legacy transport budget.
+		return 0
 	}
 	if isExplicitUpstreamCyberPolicyError(err) || isInvalidInputImageRequestError(err) {
 		return generalLimit
@@ -154,7 +183,7 @@ func continuousRetryRequestErrorSelected(policy database.ContinuousRetryPolicy, 
 	if errors.Is(err, errContinuousRetryDeadlineExceeded) || isContinuousRetryLocalFailure(err) {
 		return false
 	}
-	if isExplicitUpstreamCyberPolicyError(err) || isInvalidInputImageRequestError(err) {
+	if isExplicitUpstreamCyberPolicyError(err) || isInvalidInputImageRequestError(err) || isWebSearchMinimalEffortRequestError(err) {
 		return false
 	}
 	status, body, ok := continuousRetryHTTPErrorDetails(err)
@@ -178,7 +207,7 @@ func continuousRetryStreamSelected(outcome streamOutcome, payload []byte, eventT
 	if !isActualUpstreamStreamFailure(outcome, eventType) {
 		return false
 	}
-	if isInvalidInputImagePayload(payload) || isInvalidInputImagePayload(outcome.failurePayload) {
+	if isInvalidInputImagePayload(payload) || isInvalidInputImagePayload(outcome.failurePayload) || isWebSearchMinimalEffortStreamFailure(outcome, payload) {
 		return false
 	}
 	if strings.EqualFold(strings.TrimSpace(outcome.failureKind), "cyber_policy") || isExplicitUpstreamCyberPolicy(payload) || isExplicitUpstreamCyberPolicy(outcome.failurePayload) {
@@ -271,6 +300,11 @@ func terminalUpstreamErrorPayload(payload []byte) []byte {
 	return append([]byte(nil), payload...)
 }
 
+func isWebSearchMinimalEffortStreamFailure(outcome streamOutcome, payload []byte) bool {
+	return isWebSearchMinimalEffortRejection(payload) ||
+		(!bytes.Equal(payload, outcome.failurePayload) && isWebSearchMinimalEffortRejection(outcome.failurePayload))
+}
+
 // continuousRetryStreamFailureSelected includes the legacy retryable outcome
 // classification and the opt-in selector. The former preserves existing
 // finite WebSocket behavior; the latter allows a policy to deliberately opt
@@ -286,7 +320,11 @@ func continuousRetryStreamFailureSelected(outcome streamOutcome, payload []byte,
 	if isExplicitUpstreamCyberPolicy(payload) || isExplicitUpstreamCyberPolicy(outcome.failurePayload) || strings.EqualFold(strings.TrimSpace(outcome.failureKind), "cyber_policy") {
 		return false
 	}
-	return outcome.penalize || continuousRetryStreamSelected(outcome, payload, eventType, policies...)
+	policy := continuousRetryPolicyForCall(policies)
+	if policy.Enabled && isWebSearchMinimalEffortStreamFailure(outcome, payload) {
+		return false
+	}
+	return outcome.penalize || continuousRetryStreamSelected(outcome, payload, eventType, policy)
 }
 
 func isContextRetryError(payload []byte) bool {

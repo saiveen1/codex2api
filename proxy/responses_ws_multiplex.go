@@ -163,7 +163,7 @@ func (h *Handler) runResponsesWSMultiplex(c *gin.Context, conn *websocket.Conn, 
 			// Request.Clone copies context values, including mutable audit
 			// pointers. Allocate them per turn so parallel lanes cannot reset
 			// each other's request IDs, account traces or timing records.
-			frameCtx := context.WithValue(ctx, upstreamTraceContextKey{}, &upstreamTraceAudit{requestID: NewUpstreamSessionUUID(), parentRequestID: snapshotUpstreamTrace(c.Request.Context()).RequestID, store: h.store, started: time.Now()})
+			frameCtx := context.WithValue(ctx, upstreamTraceContextKey{}, &upstreamTraceAudit{requestID: NewUpstreamSessionUUID(), parentRequestID: snapshotUpstreamTrace(c.Request.Context()).RequestID, store: h.store, diagnosticDB: h.db, started: time.Now()})
 			frameCtx = context.WithValue(frameCtx, userAgentAuditContextKey{}, &userAgentAudit{})
 			frameCtx = context.WithValue(frameCtx, wsAcquireAuditContextKey{}, &wsAcquireAudit{})
 			frameCtx, interrupt := interrupts.begin(frameCtx, turn.streamID)
@@ -178,7 +178,7 @@ func (h *Handler) runResponsesWSMultiplex(c *gin.Context, conn *websocket.Conn, 
 				if eventID == "" {
 					eventID = fmt.Sprintf("responses:%d", turn.message.turn)
 				}
-				options := &responsesWSForwardOptions{lineage: lineage, transformClientEvent: func(data []byte) []byte { return withResponsesWSStreamID(data, turn.streamID) }}
+				options := &responsesWSForwardOptions{clientFrame: turn.message.payload, lineage: lineage, transformClientEvent: func(data []byte) []byte { return withResponsesWSStreamID(data, turn.streamID) }}
 				err := h.forwardResponsesWebSocketTurn(frame, conn, payload, eventID, options)
 				results <- responsesWSLaneResult{streamID: turn.streamID, err: err, interrupt: interrupt}
 			}()

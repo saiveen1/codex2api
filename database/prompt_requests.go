@@ -134,6 +134,9 @@ func (db *DB) ensurePromptRequestTable(ctx context.Context) error {
 	if err := db.ensurePromptRequestResponseTable(ctx); err != nil {
 		return err
 	}
+	if err := db.ensurePromptDiagnosticBodies(ctx); err != nil {
+		return err
+	}
 	if err := db.ensurePromptRequestTraceExports(ctx); err != nil {
 		return err
 	}

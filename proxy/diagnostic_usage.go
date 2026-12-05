@@ -203,6 +203,7 @@ func persistDiagnosticOnlyUsage(c *gin.Context, e diagnosticEvent, encoded, ua, 
 	}
 	populateAPIKeyMetaFromContext(c, input)
 	populateClientIPFromRequest(c, input)
+	attachPromptArchive(c, input)
 	if err := db.InsertUsageLog(context.Background(), input); err != nil {
 		log.Print("failed to enqueue local request diagnostic")
 	}

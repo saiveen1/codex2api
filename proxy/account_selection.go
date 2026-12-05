@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"log"
 	"net/http"
@@ -22,22 +23,25 @@ const (
 
 const codexSelectionAttemptKey = "codex_account_selection_attempt"
 
+type codexSelectionTraceKey struct{}
+
 // One entry per handler loop attempt, independent of the number of upstream
 // transport rounds (e.g. folded continuation rounds) under that selection.
 type codexSelectionAttempt struct {
-	accountID      int64
-	index          int
-	reason         auth.AccountSelectionReason
-	endpoint       string
-	model          string
-	stream         bool
-	started        time.Time
-	parentContext  context.Context
-	attemptContext context.Context
-	failure        diagnosticEvent
-	failureUA      userAgentSnapshot
-	failureKind    string
-	logged         bool
+	accountID          int64
+	index              int
+	reason             auth.AccountSelectionReason
+	endpoint           string
+	model              string
+	stream             bool
+	started            time.Time
+	parentContext      context.Context
+	attemptContext     context.Context
+	hiddenContinuation bool
+	failure            diagnosticEvent
+	failureUA          userAgentSnapshot
+	failureKind        string
+	logged             bool
 }
 
 func currentCodexSelectionAttempt(c *gin.Context) *codexSelectionAttempt {
@@ -59,7 +63,7 @@ func setCodexSelectionAttempt(c *gin.Context, account *auth.Account, index int, 
 	}
 	if c.Request != nil {
 		attempt.parentContext = c.Request.Context()
-		attempt.attemptContext = withAttemptUserAgentAudit(attempt.parentContext)
+		attempt.attemptContext = context.WithValue(withAttemptUserAgentAudit(attempt.parentContext), codexSelectionTraceKey{}, attempt)
 		c.Request = c.Request.WithContext(attempt.attemptContext)
 	}
 	c.Set(codexSelectionAttemptKey, attempt)
@@ -74,7 +78,7 @@ func codexSelectionUsesWebsocket(account *auth.Account, requested bool) bool {
 // Use the failure the handler is acting on, not the request trace's latest
 // round/error (which may not belong to this selection).
 func (a *codexSelectionAttempt) captureFailure(c *gin.Context, status int, kind string, viaWebsocket bool, stage string, evidence diagnosticAttempt) {
-	trace := snapshotUpstreamTrace(a.attemptContext)
+	trace := snapshotUpstreamTraceForSelection(a.attemptContext, a)
 	if stage != "local" {
 		evidence.Protocol = "http"
 		if viaWebsocket {
@@ -89,12 +93,17 @@ func (a *codexSelectionAttempt) captureFailure(c *gin.Context, status int, kind 
 			}
 		}
 	}
+	if !a.hiddenContinuation && (evidence.Protocol == "" || evidence.Protocol == trace.Diagnostic.Protocol) {
+		evidence.Index = trace.Diagnostic.Index
+		copySelectionSubmittedRequest(&evidence, trace.Diagnostic)
+	}
 	evidence.Error.Source = stage
 	e := diagnosticEvent{
 		Event: "attempt_outcome", Stage: stage, Outcome: "failure", OutcomeStatus: status,
 		RequestID: trace.RequestID, ParentRequestID: diagnosticID(trace.ParentRequestID),
 		AccountID: a.accountID, Endpoint: diagnosticEndpoint(a.endpoint), UsageAttempt: a.index,
 		Stream: a.stream, Websocket: viaWebsocket, DurationMs: time.Since(a.started).Milliseconds(),
+		Request: summarizeDiagnosticRequest(diagnosticAdmittedBody(c)),
 		Attempt: evidence, Error: evidence.Error, Kind: diagnosticErrorCode(kind),
 	}
 	switch {
@@ -132,7 +141,11 @@ func selectionHTTPFailureEvidence(status int, body []byte, readErr error) diagno
 
 func noteCodexSelectionHTTPFailure(c *gin.Context, status int, body []byte, readErr error, viaWebsocket bool) {
 	if attempt := currentCodexSelectionAttempt(c); attempt != nil && status >= http.StatusBadRequest {
-		attempt.captureFailure(c, status, "upstream_http", viaWebsocket, "upstream_http", selectionHTTPFailureEvidence(status, body, readErr))
+		evidence := selectionHTTPFailureEvidence(status, body, readErr)
+		if c.Request != nil {
+			rememberCompletePromptHTTPError(c.Request.Context(), &evidence.Error, body, readErr)
+		}
+		attempt.captureFailure(c, status, "upstream_http", viaWebsocket, "upstream_http", evidence)
 	}
 }
 
@@ -168,6 +181,17 @@ func noteCodexSelectionRequestError(c *gin.Context, err error, kind string, viaW
 	}
 	if hasHTTPResponse {
 		evidence := selectionHTTPFailureEvidence(upstreamStatus, body, nil)
+		if c.Request != nil && proxyErr == nil {
+			// Never archive a synthesized/normalized envelope as provider bytes.
+			var handshake upstreamHandshakeEvidence
+			if errors.As(err, &handshake) {
+				evidence.Error.ArchiveDigest, evidence.Error.ArchiveStatus = archiveHandshakeBody(c.Request.Context(), handshake)
+			} else if !viaWebsocket {
+				rememberCompletePromptHTTPError(c.Request.Context(), &evidence.Error, body, nil)
+			} else if len(body) > 0 && promptArchiveFromContext(c.Request.Context()) != nil {
+				evidence.Error.ArchiveStatus = "body_unavailable"
+			}
+		}
 		evidence.WSBusy = wsBusyEvidence(err)
 		attempt.captureFailure(c, status, kind, viaWebsocket, "upstream_http", evidence)
 		return
@@ -227,7 +251,11 @@ func noteCodexSelectionStreamFailure(c *gin.Context, outcome streamOutcome, upst
 	}
 	evidence := diagnosticAttempt{HTTPStatus: upstreamStatus, RequestBytes: -1, Error: diagnosticError{Detail: "unavailable"}}
 	if len(outcome.failurePayload) != 0 {
-		evidence.Error = summarizeDiagnosticError(responseFailedErrorBody(outcome.failurePayload))
+		body := responseFailedErrorBody(outcome.failurePayload)
+		evidence.Error = summarizeDiagnosticError(body)
+		if c.Request != nil {
+			rememberPromptUpstreamError(c.Request.Context(), &evidence.Error, outcome.failurePayload)
+		}
 	} else {
 		switch {
 		case kind == "timeout" && (readErr == nil || errors.Is(readErr, context.Canceled)):
@@ -255,7 +283,7 @@ func addCodexSelectionReason(raw string, reason auth.AccountSelectionReason) str
 		return merged
 	}
 	minimal, _ := sjson.Set(`{"schema":2,"capture_status":"size_limit"}`, "selection_reason", string(reason))
-	for _, field := range []string{"response_timing", "error", "outcome"} {
+	for _, field := range []string{"response_timing", "request", "attempt.request", "attempt.request_capture", "attempt.request_encoding", "attempt.request_bytes", "attempt.index", "attempt.protocol", "error", "outcome"} {
 		if value := gjson.Get(raw, field); value.Exists() {
 			if merged, err := sjson.SetRaw(minimal, field, value.Raw); err == nil && len(merged) <= database.MaxUsageDiagnosticContextBytes {
 				minimal = merged
@@ -265,10 +293,102 @@ func addCodexSelectionReason(raw string, reason auth.AccountSelectionReason) str
 	return minimal
 }
 
+// Keep only send-site HTTP/WS evidence, never the WS adapter-input fallback.
+// The shape is immutable after capture; replacing a trace round does not mutate it.
+func copySelectionSubmittedRequest(dst *diagnosticAttempt, src diagnosticAttempt) {
+	if src.Index == 0 || src.Request == nil {
+		return
+	}
+	switch src.RequestCapture {
+	case "decoded_transport", "unsupported_encoding", "body_unavailable", "size_limit", "read_error", "decode_error", "websocket_frame":
+		dst.Index, dst.Protocol = src.Index, src.Protocol
+		dst.Request, dst.RequestCapture = src.Request, src.RequestCapture
+		dst.RequestBytes, dst.RequestEncoding = src.RequestBytes, src.RequestEncoding
+		dst.PromptCache = src.PromptCache
+	}
+}
+
+func omitSelectionSubmittedRequest(attempt *diagnosticAttempt) {
+	attempt.RequestBytes, attempt.RequestEncoding, attempt.RequestCapture = -1, "", ""
+	attempt.Request, attempt.PromptCache = nil, nil
+}
+
+func (a *codexSelectionAttempt) matchesUsage(input *database.UsageLogInput) bool {
+	return a != nil && input != nil && !input.HiddenContinuationRound && a.accountID == input.AccountID && a.index == input.AttemptIndex
+}
+
+func codexSelectionUsageFailed(input *database.UsageLogInput) bool {
+	return input.StatusCode >= http.StatusBadRequest || input.ErrorMessage != "" || input.UpstreamErrorKind != ""
+}
+
+func (a *codexSelectionAttempt) applyFailureUsage(c *gin.Context, input *database.UsageLogInput) {
+	var e diagnosticEvent
+	if json.Unmarshal([]byte(input.DiagnosticContext), &e) != nil || e.Schema != 2 {
+		e = diagnosticEvent{}
+	}
+	e.Event = "attempt_outcome"
+	if e.Stage == "" {
+		e.Stage = "upstream_response"
+	}
+	e.RequestID, e.AccountID, e.UsageAttempt = input.RequestID, input.AccountID, input.AttemptIndex
+	e.Endpoint, e.Stream, e.Websocket = diagnosticEndpoint(input.Endpoint), input.Stream, input.ViaWebsocket
+	e.Outcome, e.OutcomeStatus, e.RetryScheduled = "failure", input.StatusCode, input.IsRetryAttempt
+	e.DurationMs, e.FirstTokenMs = int64(input.DurationMs), input.FirstTokenMs
+	if input.ResponseTiming != nil {
+		e.ResponseTiming = input.ResponseTiming
+	}
+	e.CaptureStatus, e.Summary = "", ""
+	if a.failure.OutcomeStatus != 0 && a.failure.OutcomeStatus == input.StatusCode && a.failure.RequestID == input.RequestID {
+		// Use the evidence taken when the handler observed the failure, not a
+		// round that could have changed between observation and row emission.
+		e.Request, e.Attempt, e.Error = a.failure.Request, a.failure.Attempt, a.failure.Error
+		e.Stage, e.Summary, e.Websocket, e.UpstreamUAState = a.failure.Stage, a.failure.Summary, a.failure.Websocket, a.failure.UpstreamUAState
+	} else {
+		e.Request = summarizeDiagnosticRequest(diagnosticAdmittedBody(c))
+		trace := snapshotUpstreamTraceForSelection(a.attemptContext, a)
+		if trace.Diagnostic.Index != 0 && trace.Diagnostic.Index == input.TraceAttemptIndex && trace.RequestID == input.RequestID {
+			e.Attempt.Index = trace.Diagnostic.Index
+			omitSelectionSubmittedRequest(&e.Attempt)
+			copySelectionSubmittedRequest(&e.Attempt, trace.Diagnostic)
+		} else {
+			e.Attempt = diagnosticAttempt{RequestBytes: -1}
+			e.UpstreamRequestID, e.ProxyID, e.UpstreamUAState = "", 0, ""
+			e.Error = summarizeDiagnosticError([]byte(input.ErrorMessage))
+			e.Error.Source = "usage_fallback"
+		}
+	}
+	if a.hiddenContinuation {
+		// Folded rounds have their own snapshots and usage. The outer failure
+		// cannot prove which round's request shape belongs to its outcome.
+		omitSelectionSubmittedRequest(&e.Attempt)
+	}
+	input.DiagnosticContext = encodeDiagnosticEvent(e)
+	// Do not leak a provider's raw message into the selected outcome row.
+	input.ErrorMessage = gjson.Get(input.DiagnosticContext, "summary").String()
+	if input.ErrorMessage == "" {
+		input.ErrorMessage = diagnosticErrorSummary(input.StatusCode, e.Error)
+	}
+	// The request's terminal outcome is still known when populateUpstreamTrace
+	// deliberately declined to associate a stale or folded round with this row.
+	if trace := upstreamTraceFromContext(a.attemptContext); !input.IsRetryAttempt && trace != nil && trace.requestID == input.RequestID {
+		trace.mu.Lock()
+		trace.diagnosticFailed, trace.diagnosticOutcome, trace.diagnosticFinal = true, input.StatusCode, "failure"
+		trace.mu.Unlock()
+	}
+}
+
 func applyCodexSelectionUsage(c *gin.Context, input *database.UsageLogInput) {
 	attempt := currentCodexSelectionAttempt(c)
-	if attempt == nil || input == nil || attempt.accountID != input.AccountID || attempt.index != input.AttemptIndex || input.HiddenContinuationRound {
+	if attempt != nil && input != nil && input.HiddenContinuationRound && attempt.accountID == input.AccountID {
+		if trace := upstreamTraceFromContext(attempt.attemptContext); trace != nil && trace.requestID == input.RequestID {
+			attempt.hiddenContinuation = true
+		}
+	}
+	if !attempt.matchesUsage(input) {
 		return
+	}
+	if codexSelectionUsageFailed(input) {
+		attempt.applyFailureUsage(c, input)
 	}
 	input.DiagnosticContext = addCodexSelectionReason(input.DiagnosticContext, attempt.reason)
 	attempt.logged = true
@@ -291,10 +411,8 @@ func (h *Handler) finishCodexSelectionAttempt(c *gin.Context, retry bool) {
 		return
 	}
 	e.RetryScheduled = retry
-	// Only inspect the preserved ingress copy. The mutable adapter body is not
-	// evidence of which reasoning effort or tools the caller originally sent.
-	if e.Error.MessageClass == "web_search_requires_higher_reasoning_effort" {
-		e.Request = summarizeDiagnosticRequest(ingressRequestBody(c, nil))
+	if attempt.hiddenContinuation {
+		omitSelectionSubmittedRequest(&e.Attempt)
 	}
 	input := &database.UsageLogInput{
 		RequestID: e.RequestID, ParentRequestID: e.ParentRequestID,
@@ -308,6 +426,7 @@ func (h *Handler) finishCodexSelectionAttempt(c *gin.Context, retry bool) {
 	attempt.failureUA.apply(input)
 	populateAPIKeyMetaFromContext(c, input)
 	populateClientIPFromRequest(c, input)
+	attachPromptArchive(c, input)
 	if err := h.db.InsertUsageLog(context.Background(), input); err != nil {
 		log.Printf("failed to enqueue selection attempt diagnostic (request_id=%q attempt=%d)", diagnosticID(input.RequestID), input.AttemptIndex)
 	}

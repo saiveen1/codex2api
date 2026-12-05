@@ -693,3 +693,63 @@ func TestContinuousRetryCatchAllSelectsNonstandardHandshakeStatus(t *testing.T) 
 		t.Fatal("catch-all did not select a nonstandard upstream handshake status")
 	}
 }
+
+func TestContinuousRetryStopsExactWebSearchMinimalRejection(t *testing.T) {
+	const message = "The following tools cannot be used with reasoning.effort 'minimal': web_search."
+	const errObject = `{"code":"invalid_request_error","message":"` + message + `"}`
+	body := []byte(`{"error":` + errObject + `}`)
+	for _, tc := range []struct {
+		name   string
+		policy database.ContinuousRetryPolicy
+	}{
+		{"catch_all", database.ContinuousRetryPolicy{Enabled: true, CatchAll: true}},
+		{"explicit", database.ContinuousRetryPolicy{
+			Enabled:     true,
+			StatusCodes: []int{http.StatusBadRequest},
+			ErrorCodes:  []string{"invalid_request_error"},
+			Categories:  []string{database.ContinuousRetryCategoryResponseFailed, database.ContinuousRetryCategoryStreamError},
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			general, rate := 0, 0
+			if continuousRetryHTTPSelected(tc.policy, http.StatusBadRequest, body) || shouldRetryHTTPStatus(http.StatusBadRequest, body, &general, &rate, -1, -1, tc.policy) {
+				t.Fatal("known rejection was retried as an HTTP 400")
+			}
+			for _, err := range []error{
+				continuousRetryTestHTTPError{status: http.StatusBadRequest, body: body},
+				&Error{Type: ErrorTypeUpstreamError, Code: "invalid_request_error", Message: message, Retryable: true},
+			} {
+				wrapped := errors.Join(errors.New("upstream failed"), err)
+				if continuousRetryRequestErrorSelected(tc.policy, wrapped) || shouldRetryRequestError(wrapped, &general, -1, tc.policy) {
+					t.Fatal("request/handshake error bypassed the hard stop through the legacy budget")
+				}
+			}
+			for _, frame := range []struct {
+				event   string
+				payload []byte
+			}{
+				{"error", []byte(`{"type":"error","error":` + errObject + `}`)},
+				{"response.failed", []byte(`{"type":"response.failed","response":{"status_details":{"error":` + errObject + `}}}`)},
+			} {
+				outcome := classifyResponseFailedOutcome(frame.payload)
+				outcome.penalize = true // A legacy classification is not evidence that reentry would help.
+				if continuousRetryStreamSelected(outcome, frame.payload, frame.event, tc.policy) ||
+					continuousRetryStreamFailureSelected(outcome, nil, frame.event, tc.policy) ||
+					shouldTransparentRetryStreamEventWithBudgets(outcome, frame.event, &general, &rate, -1, -1, false, nil, nil, tc.policy) ||
+					isRetryableUpstreamErrorFrame(frame.event, frame.payload, tc.policy) {
+					t.Fatalf("stream %s bypassed the hard stop", frame.event)
+				}
+			}
+			if general != 0 || rate != 0 {
+				t.Fatalf("known incompatibility consumed retry budgets: general=%d rate=%d", general, rate)
+			}
+
+			other := []byte(`{"error":{"code":"invalid_request_error","message":"web_search service temporarily unavailable at minimal load"}}`)
+			if !shouldRetryHTTPStatus(http.StatusBadRequest, other, &general, &rate, 0, 0, tc.policy) ||
+				!continuousRetryRequestErrorSelected(tc.policy, continuousRetryTestHTTPError{status: http.StatusBadRequest, body: other}) ||
+				!isRetryableUpstreamErrorFrame("error", other, tc.policy) {
+				t.Fatal("an unrelated provider 400/error lost its configured HTTP, handshake, or stream retry")
+			}
+		})
+	}
+}

@@ -1817,6 +1817,7 @@ func (h *Handler) logUsageForRequest(c *gin.Context, input *database.UsageLogInp
 	markCyberPolicyUsageKind(input)
 	logUsageDiagnostic(c, input)
 	applyCodexSelectionUsage(c, input)
+	attachPromptArchive(c, input)
 	appendPromptRequestTraceUsage(c, input)
 	input = database.SnapshotUsageLogBilling(input)
 	if deferImageUsage(c, h, input) {
@@ -3431,7 +3432,7 @@ func (h *Handler) RegisterRoutes(r *gin.Engine) {
 	v1.Use(auth)
 	v1.POST("/prompt-filter/newapi/verify", h.VerifyNewAPIPolicyHandshake)
 	v1.POST("/codex/task-replays", h.recordPromptTaskClient)
-	v1.POST("/chat/completions", h.requireChatCompletionsAllowed, h.RecordModelRequest, h.ChatCompletions)
+	v1.POST("/chat/completions", h.RecordModelRequest, h.requireChatCompletionsAllowed, h.ChatCompletions)
 	v1.POST("/responses", h.RecordModelRequest, h.Responses)
 	v1.GET("/responses", h.ResponsesWebSocket)
 	v1.GET("/realtime", h.RealtimeWebSocket)
@@ -3457,7 +3458,7 @@ func (h *Handler) RegisterRoutes(r *gin.Engine) {
 	v1.GET("/live/:call_id", h.LiveSideband)
 
 	// 无前缀路由（兼容 base_url 已包含 /v1 的客户端）
-	r.POST("/chat/completions", auth, h.requireChatCompletionsAllowed, h.RecordModelRequest, h.ChatCompletions)
+	r.POST("/chat/completions", auth, h.RecordModelRequest, h.requireChatCompletionsAllowed, h.ChatCompletions)
 	r.POST("/responses", auth, h.RecordModelRequest, h.Responses)
 	r.GET("/responses", auth, h.ResponsesWebSocket)
 	r.GET("/realtime", auth, h.RealtimeWebSocket)

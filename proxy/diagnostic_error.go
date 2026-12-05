@@ -12,6 +12,8 @@ import (
 )
 
 type diagnosticError struct {
+	ArchiveDigest     string                 `json:"archive_digest,omitempty"`
+	ArchiveStatus     string                 `json:"archive_status,omitempty"`
 	Detail            string                 `json:"detail"`
 	Code              string                 `json:"code,omitempty"`
 	Type              string                 `json:"type,omitempty"`
@@ -221,12 +223,7 @@ func summarizeDiagnosticError(body []byte) diagnosticError {
 	d.Detail, d.BodyFormat = "structured", "json"
 	root := gjson.ParseBytes(body)
 	collectDiagnosticErrorEvidence(&d, root)
-	for _, path := range []string{"response.error", "response.status_details.error", "error", "detail", "detail.0", "errors.0"} {
-		if v := root.Get(path); v.IsObject() {
-			root = v
-			break
-		}
-	}
+	root = diagnosticErrorObject(root)
 	code := diagnosticFirstField(root, "code", "errorCode", "status")
 	errType := root.Get("type")
 	param := root.Get("param")
@@ -244,23 +241,8 @@ func summarizeDiagnosticError(body []byte) diagnosticError {
 	if d.ParamRedacted {
 		d.ParamFingerprint = diagnosticFingerprint(param.Raw)
 	}
-	message := ""
-	for _, path := range []string{"message", "error_description", "errorMessage", "msg", "detail", "error", "title"} {
-		v := root.Get(path)
-		if !v.Exists() {
-			continue
-		}
-		if path == "message" || path == "detail" || v.Type == gjson.String {
-			d.MessagePresent = true
-		}
-		if v.Type == gjson.String && strings.TrimSpace(v.Str) != "" {
-			message = v.Str
-			break
-		}
-	}
-	if root.Type == gjson.String {
-		message, d.MessagePresent = root.Str, true
-	}
+	message, present := diagnosticMessageText(root)
+	d.MessagePresent = present
 	d.MessageBytes = len(message)
 	d.Fingerprint = diagnosticFingerprint(code.String() + "\x00" + message)
 	d.MessageClass = diagnosticMessageClass(message)
@@ -268,6 +250,35 @@ func summarizeDiagnosticError(body []byte) diagnosticError {
 		d.Detail = "generic"
 	}
 	return d
+}
+
+func diagnosticErrorObject(root gjson.Result) gjson.Result {
+	for _, path := range []string{"response.error", "response.status_details.error", "error", "detail", "detail.0", "errors.0"} {
+		if v := root.Get(path); v.IsObject() {
+			return v
+		}
+	}
+	return root
+}
+
+func diagnosticMessageText(root gjson.Result) (string, bool) {
+	present := false
+	for _, path := range []string{"message", "error_description", "errorMessage", "msg", "detail", "error", "title"} {
+		v := root.Get(path)
+		if !v.Exists() {
+			continue
+		}
+		if path == "message" || path == "detail" || v.Type == gjson.String {
+			present = true
+		}
+		if v.Type == gjson.String && strings.TrimSpace(v.Str) != "" {
+			return v.Str, true
+		}
+	}
+	if root.Type == gjson.String {
+		return root.Str, true
+	}
+	return "", present
 }
 
 func diagnosticErrorSummary(status int, d diagnosticError) string {

@@ -280,11 +280,11 @@ func TestCodexSelectionFailureSnapshotsUAAndSafeEvidence(t *testing.T) {
 			row.AccountBilled != 0 || row.UserBilled != 0 || row.TotalTokens != 0 || row.IsRetryAttempt != (row.AttemptIndex < 3) {
 			t.Fatalf("invalid or unsafe supplemental row: %+v", row)
 		}
+		if d.Get("request.reasoning_effort").String() != "low" || d.Get("request.tool_types.web_search").Int() != 1 || d.Get("attempt.request").Exists() {
+			t.Fatalf("failure did not use the original safe ingress or inferred a nonexistent send: %s", row.DiagnosticContext)
+		}
 		switch row.AttemptIndex {
 		case 1:
-			if d.Get("request.reasoning_effort").String() != "low" || d.Get("request.tool_types.web_search").Int() != 1 {
-				t.Fatal("missing original safe ingress shape or substituted adapter input")
-			}
 			if d.Get("error.code").String() != "invalid_request_error" || d.Get("error.message_class").String() != "web_search_requires_higher_reasoning_effort" ||
 				!strings.Contains(row.ErrorMessage, "web_search tool is unavailable with minimal reasoning effort") {
 				t.Fatalf("known upstream rejection lost: %+v", row)
