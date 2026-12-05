@@ -126,6 +126,10 @@ func (h *Handler) buildAccountResponse(
 			grokPlan = &resolved
 		}
 	}
+	responsesIdentityMode := ""
+	if isOpenAIResponsesAccount && includeDetails {
+		responsesIdentityMode = auth.NormalizeResponsesIdentityMode(row.GetCredential(auth.ResponsesIdentityModeCredentialKey))
+	}
 	codexClientMetadataMode := ""
 	if isOpenAIResponsesAccount && includeDetails {
 		codexClientMetadataMode = auth.NormalizeCodexClientMetadataMode(row.GetCredential("codex_client_metadata_mode"))
@@ -281,6 +285,7 @@ func (h *Handler) buildAccountResponse(
 		BalanceQueryURL:              balanceQueryURL,
 		Models:                       row.GetCredentialStringSlice("models"),
 		ModelMapping:                 modelMapping,
+		ResponsesIdentityMode:        responsesIdentityMode,
 		CodexClientMetadataMode:      codexClientMetadataMode,
 		CodexPassthroughMode:         codexPassthroughMode,
 		ResponsesUpstreamTransport:   responsesUpstreamTransport,
@@ -590,6 +595,7 @@ func stripAccountDetailFields(resp *accountResponse) {
 		return
 	}
 	resp.ModelMapping = ""
+	resp.ResponsesIdentityMode = ""
 	resp.CodexClientMetadataMode = ""
 	resp.CodexPassthroughMode = ""
 	resp.CustomHeaders = nil

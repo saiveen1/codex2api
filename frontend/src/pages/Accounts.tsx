@@ -25,6 +25,7 @@ import { useIntelligenceBars } from "../hooks/useIntelligenceBars";
 import AccountIntelligenceBar, { AccountIntelligenceActions } from "../components/AccountIntelligenceBar";
 import type { IntelligenceBar } from "../lib/intelligenceCheck";
 import { accountGroupChanges } from "../lib/accountQuickConfig";
+import { responsesIdentitySettingsFromAccount } from "../lib/responsesIdentity";
 import { saveAccountScheduler, schedulerAPIKeyOptions } from "../lib/accountScheduler";
 import type { ChangeEvent, DragEvent, ReactNode } from "react";
 import { memo, useCallback, useEffect, useRef, useState, useMemo, useSyncExternalStore } from "react";
@@ -102,6 +103,7 @@ import type {
   AddOpenAIResponsesAccountRequest,
   CodexClientMetadataMode,
   CodexPassthroughMode,
+  ResponsesIdentityMode,
   ResponsesUpstreamTransport,
   CodexFingerprintMode,
   UpdateOpenAIResponsesAccountRequest,
@@ -2097,8 +2099,7 @@ export default function Accounts() {
       api_key: "",
       balance_query_url: "",
       models: [],
-      codex_client_metadata_mode: "auto",
-      codex_passthrough_mode: "off",
+      ...responsesIdentitySettingsFromAccount(),
       responses_upstream_transport: "http",
       proxy_url: "",
     });
@@ -2200,8 +2201,7 @@ export default function Accounts() {
       api_key: "",
       balance_query_url: "",
       models: [],
-      codex_client_metadata_mode: "auto",
-      codex_passthrough_mode: "off",
+      ...responsesIdentitySettingsFromAccount(),
       responses_upstream_transport: "http",
       proxy_url: "",
     });
@@ -3839,6 +3839,7 @@ export default function Accounts() {
         base_url: openAIForm.base_url,
         api_key: openAIForm.api_key,
         proxy_url: openAIForm.proxy_url,
+        responses_identity_mode: openAIForm.responses_identity_mode,
       });
       const models = result.models ?? [];
       setOpenAIForm((form) => ({
@@ -3991,8 +3992,7 @@ export default function Accounts() {
         api_key: "",
         balance_query_url: "",
         models: [],
-        codex_client_metadata_mode: "auto",
-        codex_passthrough_mode: "off",
+        ...responsesIdentitySettingsFromAccount(),
         responses_upstream_transport: "http",
         proxy_url: "",
       });
@@ -4021,6 +4021,7 @@ export default function Accounts() {
         base_url: editOpenAIForm.base_url,
         api_key: editOpenAIForm.api_key ?? "",
         proxy_url: editOpenAIForm.proxy_url,
+        responses_identity_mode: editOpenAIForm.responses_identity_mode,
       });
       const models = result.models ?? [];
       setEditOpenAIForm((form) => ({
@@ -6050,10 +6051,7 @@ export default function Accounts() {
       api_key: "",
       balance_query_url: account.balance_query_url ?? "",
       models: account.models ?? [],
-      codex_client_metadata_mode:
-        account.codex_client_metadata_mode ?? "auto",
-      codex_passthrough_mode:
-        account.codex_passthrough_mode ?? "off",
+      ...responsesIdentitySettingsFromAccount(account),
       responses_upstream_transport:
         account.responses_upstream_transport ?? "http",
       proxy_url: account.proxy_url ?? "",
@@ -6136,8 +6134,7 @@ export default function Accounts() {
       api_key: "",
       balance_query_url: "",
       models: [],
-      codex_client_metadata_mode: "auto",
-      codex_passthrough_mode: "off",
+      ...responsesIdentitySettingsFromAccount(),
       responses_upstream_transport: "http",
       proxy_url: "",
     });
@@ -8701,9 +8698,42 @@ export default function Accounts() {
                 </div>
                 <div>
                   <label className="block mb-2 text-sm font-semibold text-muted-foreground">
+                    {t("accounts.responsesIdentityMode")}
+                  </label>
+                  <Select
+                    value={openAIForm.responses_identity_mode ?? "codex"}
+                    onValueChange={(value) =>
+                      setOpenAIForm((form) => ({
+                        ...form,
+                        responses_identity_mode: value as ResponsesIdentityMode,
+                      }))
+                    }
+                    options={[
+                      {
+                        value: "codex",
+                        label: t("accounts.responsesIdentityCodex"),
+                      },
+                      {
+                        value: "api",
+                        label: t("accounts.responsesIdentityAPI"),
+                      },
+                    ]}
+                  />
+                  <p className="mt-1.5 text-xs text-muted-foreground">
+                    {t("accounts.responsesIdentityHint")}
+                  </p>
+                  {openAIForm.responses_identity_mode === "api" && (
+                    <p className="mt-1.5 text-xs text-muted-foreground">
+                      {t("accounts.responsesIdentityAPIHint")}
+                    </p>
+                  )}
+                </div>
+                <div>
+                  <label className="block mb-2 text-sm font-semibold text-muted-foreground">
                     {t("accounts.codexClientMetadataMode")}
                   </label>
                   <Select
+                    disabled={openAIForm.responses_identity_mode === "api"}
                     value={
                       openAIForm.codex_client_metadata_mode ?? "auto"
                     }
@@ -8735,6 +8765,7 @@ export default function Accounts() {
                     {t("accounts.codexPassthroughMode")}
                   </label>
                   <Select
+                    disabled={openAIForm.responses_identity_mode === "api"}
                     value={openAIForm.codex_passthrough_mode ?? "off"}
                     onValueChange={(value) =>
                       setOpenAIForm((form) => ({
@@ -9975,11 +10006,44 @@ export default function Accounts() {
                         <span>协议与传输策略</span>
                       </div>
                       <div className="grid gap-3.5 sm:grid-cols-2">
+                        <div className="sm:col-span-2">
+                          <label className="mb-1.5 block text-xs font-semibold text-muted-foreground">
+                            {t("accounts.responsesIdentityMode")}
+                          </label>
+                          <Select
+                            value={editOpenAIForm.responses_identity_mode ?? "codex"}
+                            onValueChange={(value) =>
+                              setEditOpenAIForm((form) => ({
+                                ...form,
+                                responses_identity_mode: value as ResponsesIdentityMode,
+                              }))
+                            }
+                            options={[
+                              {
+                                value: "codex",
+                                label: t("accounts.responsesIdentityCodex"),
+                              },
+                              {
+                                value: "api",
+                                label: t("accounts.responsesIdentityAPI"),
+                              },
+                            ]}
+                          />
+                          <p className="mt-1 text-[11px] text-muted-foreground">
+                            {t("accounts.responsesIdentityHint")}
+                          </p>
+                          {editOpenAIForm.responses_identity_mode === "api" && (
+                            <p className="mt-1 text-[11px] text-muted-foreground">
+                              {t("accounts.responsesIdentityAPIHint")}
+                            </p>
+                          )}
+                        </div>
                         <div>
                           <label className="mb-1.5 block text-xs font-semibold text-muted-foreground">
                             {t("accounts.codexClientMetadataMode")}
                           </label>
                           <Select
+                            disabled={editOpenAIForm.responses_identity_mode === "api"}
                             value={
                               editOpenAIForm.codex_client_metadata_mode ?? "auto"
                             }
@@ -10039,6 +10103,7 @@ export default function Accounts() {
                             {t("accounts.codexPassthroughMode")}
                           </label>
                           <Select
+                            disabled={editOpenAIForm.responses_identity_mode === "api"}
                             value={editOpenAIForm.codex_passthrough_mode ?? "off"}
                             onValueChange={(value) =>
                               setEditOpenAIForm((form) => ({

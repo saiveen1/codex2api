@@ -59,12 +59,13 @@ async function fixture(t, options = {}) {
   window.__bar = { enabled: options.detectionEnabled ?? true, action: 'none', records: ['normal', 'degraded', 'error', 'interrupted'].map((status, i) => ({ id: 10 + i, status, question_name: '糖果配对', duration_ms: 1200, completed_at: run.completed_at })) }
   if (options.dark) document.documentElement.classList.add('dark')
   window.__conflictActive = !!options.conflict
+  window.__groupsError = !!options.groupsError
   if (options.conflict) window.__config = {...settings, action: 'switch_group', target_group_id: 1}
   if (options.participantPreview) {
    window.__config = {...settings, enabled:true, rules:[{id:'scope',name:'Team 规则',channel:'codex',group_id:1,automatic:true}]}
    window.__participants = [{account_id:1,account_name:'转组后的原号',groups:[{id:9,name:'降智'}],original_group_ids:[1],recovery:true,state:'due'}]
   }
-  const historicalRun = {...run, groups:[{id:1, name:'检测时的旧分组名'}], plan:'plus', rule_id:'premium', rule_name:'Plus 试跑规则', record_only:true};
+  const historicalRun = {...run, groups:[{id:1, name:'检测时的旧分组名'}], plan:'plus', rule_id:'premium', rule_name:'Plus 试跑规则', record_only:true, once:!!options.onceHistory};
   window.__api = async (name, args) => {
    window.__calls.push({ name, args })
    const account = { id: 1, name: '本地 Codex 测试账号', email: 'fixture@example.test', account_type: 'oauth', status: 'active', enabled: true, health_tier: 'healthy', created_at: '2026-10-15T12:00:00Z', group_ids: [], models: ['gpt-6-astra'], detail_loaded: true, usage_percent_7d: 12, active_requests: 2, dynamic_concurrency_limit: 200, ...options.accountOverrides }
@@ -80,7 +81,10 @@ async function fixture(t, options = {}) {
    if (name === 'getProxies') return { proxies: [] }
    if (name === 'getChannelMonitorBillingRates') return { rates: [] }
    if (name === 'getIntelligenceSettings') return window.__config
-   if (name === 'listAccountGroups') return { groups: [{ id: 1, name: '隔离分组', channel: 'codex' }, { id: 2, name: 'Claude 隔离', channel: 'claude' }, { id: 3, name: 'Grok 隔离', channel: 'grok' }] }
+   if (name === 'listAccountGroups') {
+    if (window.__groupsError) throw new Error('本地模拟分组读取失败')
+    return { groups: [{ id: 1, name: '隔离分组', channel: 'codex' }, { id: 2, name: 'Claude 隔离', channel: 'claude' }, { id: 3, name: 'Grok 隔离', channel: 'grok' }] }
+   }
    if (name === 'getIntelligenceRuleParticipants') {
     if (options.participantError && window.__participantReadError) throw new Error('名单读取出错')
     const rows = window.__participants.filter(row => !!row.paused === !!args[3]).map(row => row.paused ? {...row, state:'paused'} : row)
@@ -138,6 +142,9 @@ test('rule participant preview refreshes new accounts and explains moved recover
  await preview.getByText('尚未到期', {exact:true}).waitFor()
  assert.deepEqual(await page.evaluate(() => window.__calls.filter(c => c.name === 'getIntelligenceRuleParticipants').map(c => c.args.slice(0,2))), [['scope',1],['scope',1]])
  assert.equal(await page.evaluate(() => window.__calls.some(c => c.name === 'createIntelligenceRuns')), false)
+ await page.getByRole('switch', {name:'只对命中独立策略的账号自动检测'}).click()
+ await preview.getByText(/有未保存改动，以下按已保存规则显示。/).waitFor()
+ assert.equal(await page.evaluate(() => window.__config.rules_only), undefined)
  await page.screenshot({path:path.join(artifactDir,'rule-participants-mobile.png'),fullPage:true})
 })
 
@@ -186,20 +193,35 @@ test('participant toggle and list errors are visible and retryable', async t => 
  await preview.getByText('转组后的原号', {exact:true}).waitFor()
 })
 
+async function openModel(scope, channel = 'GPT / Codex', label = 'GPT / Codex 模型') {
+ const disclosure = scope.locator('summary').filter({hasText:new RegExp(`^${channel} 模型设置$`)})
+ await disclosure.waitFor()
+ if (!await disclosure.evaluate(el => el.parentElement.open)) await disclosure.click()
+ const model = scope.getByRole('textbox', {name:label, exact:true})
+ await model.waitFor()
+ return model
+}
+
 test('configuration and questions share one page and preserve their save flow', async t => {
  const page = await fixture(t)
- assert.deepEqual(await page.getByRole('tab').allTextContents(), ['配置', '独立策略', '检测历史', '批量操作'])
+ assert.deepEqual(await page.getByRole('tablist', {name:'降智检测页面'}).getByRole('tab').allTextContents(), ['配置', '独立策略', '检测历史', '批量操作'])
  const config = page.getByRole('region', {name:'检测配置'}), questions = page.getByRole('region', {name:'检测题库'})
+ await Promise.all([config.waitFor(), questions.waitFor()])
+ const left=await config.boundingBox(),right=await questions.boundingBox()
+ assert.ok(left && right && right.x>left.x && Math.abs(right.y-left.y)<1)
  assert.equal(await config.getByRole('spinbutton', {name:/全局检测并发/}).inputValue(), '4')
  await config.getByText('手动和自动检测共享的同时运行上限。自动检测按各账号的到期时间发起，不会凑成一批。', {exact:true}).waitFor()
- await questions.getByRole('button', {name:'编辑',exact:true}).click()
- assert.equal(await page.getByLabel('题目正文').inputValue(),question.prompt)
- const left=await config.boundingBox(),right=await questions.boundingBox()
- assert.ok(right.x>left.x && Math.abs(right.y-left.y)<1)
- const model = config.getByLabel('GPT / Codex 模型',{exact:true})
+ assert.equal(await config.getByRole('textbox', {name:'GPT / Codex 模型',exact:true}).count(), 0)
+ const model = await openModel(config)
  assert.equal(await model.inputValue(), 'gpt-6-astra')
+ assert.match(await model.evaluate(el => document.getElementById(el.getAttribute('aria-describedby')).textContent), /英文逗号、中文逗号或换行/)
  await config.getByText('GPT / Codex 模型', {exact:true}).click()
  assert.equal(await model.evaluate(el => el === el.ownerDocument.activeElement), true)
+ await questions.getByRole('button', {name:'编辑',exact:true}).click()
+ assert.equal(await page.getByLabel('题目正文').inputValue(),question.prompt)
+ await questions.getByText('本地试测答案匹配规则', {exact:true}).click()
+ await questions.getByRole('textbox', {name:'模拟模型输出'}).fill('２１')
+ await questions.getByText('匹配通过（判定为正常）', {exact:true}).waitFor()
  await model.fill('gpt-6.1-sol')
  await page.getByLabel('题目正文').fill('第一行\n第二行')
  await page.getByRole('button',{name:'保存配置',exact:true}).click()
@@ -282,7 +304,7 @@ test('dark mobile history cards, pagination, automatic toggle and empty/error st
 
 test('save errors keep drafts and failed requests restore the manual action',async t=>{
  const page=await fixture(t,{saveError:true,bar:true,createError:true})
- await page.getByLabel('GPT / Codex 模型',{exact:true}).fill('gpt-6-sol')
+ await (await openModel(page)).fill('gpt-6-sol')
  await page.getByRole('button',{name:'保存配置',exact:true}).click()
  await page.getByText('配置版本冲突',{exact:true}).waitFor()
  assert.equal(await page.getByLabel('GPT / Codex 模型',{exact:true}).inputValue(),'gpt-6-sol')
@@ -294,7 +316,7 @@ test('save errors keep drafts and failed requests restore the manual action',asy
 
 test('conflicting accounts can be disabled explicitly and the unsaved configuration retried', async t => {
  const page = await fixture(t, {conflict:true, mobile:true})
- await page.getByLabel('GPT / Codex 模型',{exact:true}).fill('gpt-6-sol')
+ await (await openModel(page)).fill('gpt-6-sol')
  await page.getByRole('button',{name:'保存配置',exact:true}).click()
  const conflict = page.getByRole('alert').filter({hasText:'配置尚未保存'})
  await conflict.waitFor()
@@ -315,7 +337,7 @@ test('conflicting accounts can be disabled explicitly and the unsaved configurat
 
 test('failed conflict resolution keeps the account list and configuration draft', async t => {
  const page = await fixture(t, {conflict:true, toggleError:true, conflictCount:201})
- await page.getByLabel('GPT / Codex 模型',{exact:true}).fill('gpt-6-sol')
+ await (await openModel(page)).fill('gpt-6-sol')
  await page.getByRole('button',{name:'保存配置',exact:true}).click()
  const conflict = page.getByRole('alert').filter({hasText:'配置尚未保存'})
  await conflict.waitFor()
@@ -380,6 +402,7 @@ test('account table, card and detail show their independent intelligence history
  await page.screenshot({ path: path.join(artifactDir, 'accounts-card-mobile.png'), fullPage: true })
  await page.setViewportSize({width:1280,height:900})
  await page.locator('.codex-account-card__actions').getByRole('button', { name: '查看详情', exact: true }).click()
+ // Detail and quick config share one drawer; "查看详情" opens it on the overview tab.
  const detail = page.getByRole('dialog', { name: 'fixture@example.test', exact: true })
  await detail.getByRole('tab', { name: '概览与状态', exact: true, selected: true }).waitFor()
  const detailBar = detail.getByLabel('最近 20 次降智检测，由旧到新', {exact: true})
@@ -436,7 +459,7 @@ test('source switches preserve legacy defaults, change independently and save wi
  assert.equal(await source('Antigravity').getAttribute('aria-checked'), 'false')
  await source('Grok').click()
  assert.equal(await source('Claude').getAttribute('aria-checked'), 'false')
- const grokModel = page.getByLabel('Grok 检测模型', {exact:true})
+ const grokModel = await openModel(page, 'Grok', 'Grok 检测模型')
  assert.equal(await grokModel.inputValue(), 'grok-4.5')
  await grokModel.fill('grok-4.7')
  assert.equal(await page.evaluate(()=>window.__calls.filter(c=>c.name==='saveIntelligenceSettings').length),0)
@@ -463,6 +486,7 @@ test('adding a question works on insecure HTTP origins without crypto.randomUUID
  await page.getByRole('region', { name: '检测题库' }).getByRole('button', { name: '新增题目' }).click()
  await page.getByLabel('题目正文').fill('回退题目正文')
  await page.getByRole('button', { name: '保存配置', exact: true }).click()
+ await page.getByRole('button', { name: '保存配置', exact: true, disabled: true }).waitFor()
  const ids = await page.evaluate(() => window.__config.questions.map(q => q.id))
  assert.equal(ids.length, 2)
  assert.notEqual(ids[1], ids[0])
@@ -506,6 +530,13 @@ test('global history paginates summary records, forwards filters and loads detai
  await panel.getByRole('button',{name:'查看详情 #12'}).waitFor()
  const account = await fixture(t, {initialPath:'/?account_id=1',trialHistory:true})
  await account.getByRole('dialog').getByText('试跑（只记录）').waitFor()
+ const once = await fixture(t, {initialPath:'/?run=11',globalHistory:true,onceHistory:true})
+ const onceDetail = once.getByRole('dialog', {name:'检测详情 #11'})
+ await onceDetail.getByText('单次降智检测（只记录）', {exact:true}).waitFor()
+ assert.match(await onceDetail.innerText(), /不执行处置/)
+ await once.keyboard.press('Escape')
+ await once.getByRole('tab', {name:'检测历史'}).click()
+ await once.getByRole('list', {name:'检测历史列表'}).getByText('单次降智检测（只记录）', {exact:true}).waitFor()
 })
 
 test('bulk selection caps filtered IDs, resets on filters, and submits only confirmed trial IDs', async t => {
@@ -593,6 +624,45 @@ test('scope can be narrowed next to the master switch before enabling automatic 
  assert.deepEqual(await page.evaluate(() => [window.__config.rules_only, window.__config.enabled]), [true, true])
 })
 
+test('group retry preserves a draft and the combined global action saves both settings', async t => {
+ const page = await fixture(t, {groupsError:true})
+ const config = page.getByRole('region', {name:'检测配置'})
+ const groupError = page.getByRole('alert').filter({hasText:'本地模拟分组读取失败'})
+ await groupError.waitFor()
+ const policy = config.getByRole('group', {name:'达到未通过阈值时'})
+ const action = '禁用业务调度并转移分组'
+ assert.equal(await config.getByRole('button', {name:'目标分组', exact:true}).count(), 0)
+ await policy.getByText(action, {exact:true}).click()
+ assert.equal(await policy.getByRole('radio', {name:action, exact:true}).isChecked(), true)
+ await page.evaluate(() => { window.__groupsError = false })
+ await groupError.getByRole('button', {name:'重试'}).click()
+ await groupError.waitFor({state:'hidden'})
+ assert.equal(await policy.getByRole('radio', {name:action, exact:true}).isChecked(), true)
+ await selectOption(page, '目标分组', '隔离分组（Codex）', config)
+ await config.getByText('禁用业务调度并切入「隔离分组」', {exact:true}).waitFor()
+ await config.getByText('连续 1 次正常后恢复调度并还原原分组', {exact:true}).waitFor()
+ await page.getByRole('button', {name:'保存配置', exact:true}).click()
+ await page.getByRole('button', {name:'保存配置', exact:true, disabled:true}).waitFor()
+ assert.deepEqual(await page.evaluate(() => [window.__config.action, window.__config.target_group_id]), ['pause_and_switch_group', 1])
+ assert.equal(await page.evaluate(() => window.__calls.filter(c => c.name === 'getIntelligenceSettings').length), 1)
+})
+
+test('history tab cannot save drafts; returning to configuration can discard them', async t => {
+ const page = await fixture(t)
+ await (await openModel(page)).fill('draft-model')
+ await page.getByRole('status').getByText('已变更：模型与判定', {exact:true}).waitFor()
+ await page.getByRole('tab', {name:'检测历史'}).click()
+ assert.equal(await page.getByRole('button', {name:'保存配置',exact:true}).count(), 0)
+ assert.equal(await page.getByRole('button', {name:'立即保存',exact:true}).count(), 0)
+ assert.equal(await page.evaluate(() => window.__calls.some(c => c.name === 'saveIntelligenceSettings')), false)
+ await page.getByRole('tab', {name:'配置',exact:true}).click()
+ const model = await openModel(page)
+ assert.equal(await model.inputValue(), 'draft-model')
+ await page.getByRole('button', {name:'放弃更改',exact:true}).click()
+ assert.equal(await model.inputValue(), 'gpt-6-astra')
+ assert.equal(await page.getByRole('button', {name:'保存配置',exact:true}).isDisabled(), true)
+})
+
 test('ordered models save as strings and skipped history remains neutral and filterable', async t => {
  const page = await fixture(t, {skipped:true, initialPath:'/?account_id=1'})
  const dialog = page.getByRole('dialog')
@@ -601,7 +671,7 @@ test('ordered models save as strings and skipped history remains neutral and fil
  await dialog.getByText('跳过原因', {exact:true}).waitFor()
  await page.keyboard.press('Escape')
  await dialog.waitFor({state:'hidden'})
- const globalModel = page.getByLabel('GPT / Codex 模型', {exact:true})
+ const globalModel = await openModel(page)
  await globalModel.fill('first，second\nthird')
  await page.getByRole('tab', {name:'独立策略'}).click()
  const rules = page.getByRole('region', {name:'分组 / 套餐规则'})
@@ -615,7 +685,7 @@ test('ordered models save as strings and skipped history remains neutral and fil
  assert.deepEqual(await page.evaluate(() => [window.__config.gpt_model, window.__config.rules[0].model]), ['first,second,third','rule-a,rule-b'])
  assert.equal(await ruleModel.inputValue(), 'rule-a,rule-b')
  await page.getByRole('tab', {name:'配置',exact:true}).click()
- assert.equal(await globalModel.inputValue(), 'first,second,third')
+ assert.equal(await (await openModel(page)).inputValue(), 'first,second,third')
  await page.getByRole('tab', {name:'检测历史'}).click()
  const panel = page.getByRole('tabpanel', {name:'检测历史'})
  await selectOption(page, '状态', '已跳过（无匹配模型）', panel)
