@@ -128,7 +128,7 @@ const teamDecision = {
   samples: [{ account_id: 29, reason: 'account_key_denied' }],
 }
 
-async function pageFixture(t, route, width = 1280, { failCatalog = false } = {}) {
+async function pageFixture(t, route, width = 1280, { failCatalog = false, webImageFailure = false } = {}) {
   const page = await browser.newPage({ viewport: { width, height: 900 }, reducedMotion: 'reduce' })
   page.setDefaultTimeout(5000)
   const errors = []
@@ -136,16 +136,21 @@ async function pageFixture(t, route, width = 1280, { failCatalog = false } = {})
   t.after(async () => { await page.close(); assert.deepEqual(errors, []) })
   await page.route('http://diagnostic.test/**', request => request.fulfill({ contentType: 'text/html', body: '<!doctype html><html><head><meta name="viewport" content="width=device-width, initial-scale=1"></head><body><div id="root"></div></body></html>' }))
   await page.goto('http://diagnostic.test/')
-  await page.evaluate(({ route, teamDecision, failCatalog }) => {
+  await page.evaluate(({ route, teamDecision, failCatalog, webImageFailure }) => {
     window.__route = route
     window.__requests = []
     localStorage.setItem('lang', 'zh')
-    localStorage.setItem('codex2api:usage:visible-columns', JSON.stringify({ error: false }))
+    localStorage.setItem('codex2api:usage:visible-columns', JSON.stringify({ error: webImageFailure }))
     localStorage.setItem('codex2api_key_usage_api_key', 'sk-fixture')
     Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: async text => { window.__copied = text } } })
     const key = { id: 10, name: 'Team demo Key', key: 'sk-fixture', enabled: true, status: 'active', quota_limit: 0, quota_used: 0, total_used: 0, allowed_group_ids: [42], limits: {}, created_at: '2026-01-01T00:00:00Z' }
     const timestamp = new Date().toISOString()
     const log = { id: 1, created_at: timestamp, endpoint: '/v1/responses', request_id: 'fixture-team-503', api_key_id: 10, model: 'fixture-model', status_code: 503, input_tokens: 0, output_tokens: 0, cached_tokens: 0, duration_ms: 0, error_message: 'private-evidence-fixture', diagnostic_context: JSON.stringify({ stage: 'dispatch', decision: teamDecision, downstream_http_status: 503, outcome_status: 503, outcome: 'failure', error: { source: 'downstream_response' } }) }
+    if (webImageFailure) Object.assign(log, {
+      endpoint: '/v1/images/generations', request_id: 'fixture-web-request', status_code: 400,
+      upstream_error_kind: 'chatgpt_web', error_message: 'The upstream returned text instead of an image',
+      diagnostic_context: JSON.stringify({ schema: 2, provider: 'chatgpt_web', execution_id: 'fixture-web-execution', outcome: 'failed', last_confirmed_stage: 'submitted', asset_count: 0, error_code: 'upstream_text_reply' }),
+    })
     let catalogChecks = 0
     window.fetch = async (url, options = {}) => {
       const path = new URL(String(url), window.location.href)
@@ -176,7 +181,7 @@ async function pageFixture(t, route, width = 1280, { failCatalog = false } = {})
       }
       return new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } })
     }
-  }, { route, teamDecision, failCatalog })
+  }, { route, teamDecision, failCatalog, webImageFailure })
   await page.addStyleTag({ content: css })
   await page.addScriptTag({ content: script })
   return page
@@ -215,6 +220,20 @@ test('Team 503 status opens admin diagnostics with the error column hidden on de
     await page.getByRole('region', { name: '当前检查' }).getByText('本地目录有可见模型').waitFor()
     await page.getByRole('region', { name: '最近空目录' }).getByText('模型被 Key 的规则全部过滤').waitFor()
     assert.equal(await page.getByText('fixture-empty-catalog', { exact: true }).isVisible(), true)
+  }
+})
+
+test('Web image error summary opens saved failure evidence with status visible on desktop and mobile', async t => {
+  for (const width of [1280, 390]) {
+    const page = await pageFixture(t, '/usage', width, { webImageFailure: true })
+    await page.getByRole('button', { name: /HTTP 400.*Web 生图失败/ }).waitFor()
+    const error = page.getByRole('button', { name: /chatgpt_web.*错误详情.*上游返回文字，未交付图片/ })
+    await error.click()
+    const dialog = page.getByRole('dialog')
+    for (const evidence of ['HTTP 400', 'The upstream returned text instead of an image', 'upstream_text_reply', '已提交上游 (submitted)', 'fixture-web-execution', '原文未保存']) {
+      await dialog.getByText(evidence, { exact: false }).first().waitFor()
+    }
+    assert.match(await dialog.innerText(), /记录的图片资产数\s+0/)
   }
 })
 

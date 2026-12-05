@@ -896,7 +896,7 @@ function UsageStatusCode({ log, diagnostic, onFilterStatus, onSearchRequest }: {
   } />
 }
 
-function UsageErrorSummaryCell({ log, mobile = false, showAction, onSearchRequest }: { log: UsageLog; mobile?: boolean; showAction: boolean; onSearchRequest: (id: string) => void }) {
+function UsageErrorSummaryCell({ log, mobile = false, onSearchRequest }: { log: UsageLog; mobile?: boolean; onSearchRequest: (id: string) => void }) {
   const { t } = useTranslation()
   const errorKind = log.upstream_error_kind?.trim() || ''
   const message = log.error_message?.trim() || ''
@@ -917,25 +917,24 @@ function UsageErrorSummaryCell({ log, mobile = false, showAction, onSearchReques
           : 'w-[260px] max-w-[24vw]',
       )}
     >
-      <div className="flex min-w-0 items-center gap-1.5">
-        <AlertTriangle className="size-3.5 shrink-0 text-amber-500" />
-        <span className="truncate text-[11px] font-semibold text-foreground" title={errorKind || t('usage.unknownErrorKind')}>
-          {errorKind || t('usage.unknownErrorKind')}
-        </span>
-      </div>
-      <div
-        className={cn(
-          'mt-1 break-words text-[11px] leading-relaxed text-muted-foreground',
-          mobile ? 'line-clamp-3' : 'line-clamp-2',
-        )}
-        title={conciseSummary}
-      >
-        {conciseSummary}
-      </div>
+      <DiagnosticDetailsButton log={log} onSearchRequest={onSearchRequest} trigger={
+        <button type="button" className="group block min-h-8 w-full min-w-0 cursor-pointer rounded-sm text-left focus-visible:outline-2 focus-visible:outline-ring">
+          <span className="flex min-w-0 items-center gap-1.5">
+            <AlertTriangle aria-hidden="true" className="size-3.5 shrink-0 text-amber-500" />
+            <span className="truncate text-[11px] font-semibold text-foreground" title={errorKind || t('usage.unknownErrorKind')}>
+              {errorKind || t('usage.unknownErrorKind')}
+            </span>
+            <span className="ml-auto shrink-0 text-[11px] font-medium text-primary group-hover:underline group-focus-visible:underline">{t('usage.statusErrorDetails')}</span>
+          </span>
+          <span
+            className={cn('mt-1 break-words text-[11px] leading-relaxed text-muted-foreground', mobile ? 'line-clamp-3' : 'line-clamp-2')}
+            title={conciseSummary}
+          >
+            {conciseSummary}
+          </span>
+        </button>
+      } />
       <ErrorAttemptBadges log={log} className="mt-1" />
-      {showAction ? <div className="mt-2">
-        <DiagnosticDetailsButton log={log} onSearchRequest={onSearchRequest} variant="ghost" className="h-6 px-1.5 text-[11px]" />
-      </div> : null}
     </div>
   )
 }
@@ -2487,7 +2486,7 @@ export default function Usage() {
                         )}
                       </div>
 
-                      {visibleColumns.error && <UsageErrorSummaryCell log={log} mobile showAction={!visibleColumns.status} onSearchRequest={searchRelatedRequest} />}
+                      {visibleColumns.error && <UsageErrorSummaryCell log={log} mobile onSearchRequest={searchRelatedRequest} />}
 
                       {hasDetails && (
                         <div className="mt-2.5 space-y-1 text-xs text-muted-foreground">
@@ -2816,7 +2815,7 @@ export default function Usage() {
                           <UsageCostCell log={log} />
                         </TableCell>}
                         {visibleColumns.error && <TableCell>
-                          <UsageErrorSummaryCell log={log} showAction={!visibleColumns.status} onSearchRequest={searchRelatedRequest} />
+                          <UsageErrorSummaryCell log={log} onSearchRequest={searchRelatedRequest} />
                         </TableCell>}
                         {visibleColumns.time && <TableCell className="text-right whitespace-nowrap">
                           <UsageTimeCell value={log.created_at} />

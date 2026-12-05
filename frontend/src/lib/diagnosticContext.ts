@@ -156,6 +156,7 @@ const transportLabels: Record<string, string> = {
 }
 
 export function diagnosticEventSummary(event: DiagnosticRecord): string | undefined {
+  if (event.provider === 'chatgpt_web' && event.error_code === 'upstream_text_reply') return '上游返回文字，未交付图片。'
   const decision = getDispatchDecision(event)
   if (decision) return `${decision.dispatch}：${decision.summary}`
   if (event.stage === 'route_not_found') return `网关未匹配到路由：${[diagnosticString(event.method), diagnosticString(event.route_shape)].filter(Boolean).join(' ') || '路径未采集'}`
@@ -402,6 +403,7 @@ export function usageDiagnosticStatus(
   const failure = (label: string) => ({ failed: true as const, label, httpStatus: diagnosticNumber(event?.downstream_http_status) ?? log.status_code })
   if (log.upstream_error_kind === 'ws_busy_acquire' || diagnosticRecord(event?.attempt)?.transport === 'ws_busy_acquire') return failure('网关 WS 连接等待超时')
   if (!event) return failure(parsed.state === 'legacy' ? '历史未采集' : '诊断详情不可读')
+  if (event.provider === 'chatgpt_web' && diagnosticString(event.error_code)) return failure('Web 生图失败')
   if (event.stage === 'route_not_found') return failure('网关未匹配到路由')
   if (event.stage === 'panic') return failure('网关内部异常')
   const error = getDiagnosticError(event)

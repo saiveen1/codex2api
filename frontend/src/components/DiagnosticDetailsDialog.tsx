@@ -471,6 +471,7 @@ function DiagnosticDetailsContent({ log, actions }: { log: UsageLog; actions: Re
   }
 
   const event = parsed.event
+  const webErrorCode = event.provider === 'chatgpt_web' ? diagnosticString(event.error_code) : undefined
   const selection = getSelectionReason(event)
   const promptCache = getPromptCacheDiagnostic(event)
   const busy = getWSBusyEvidence(event)
@@ -504,6 +505,16 @@ function DiagnosticDetailsContent({ log, actions }: { log: UsageLog; actions: Re
   return (
     <div className="space-y-3">
       {attemptBadges}
+      {webErrorCode && <DetailSection title="ChatGPT Web 生图失败">
+        <div className="space-y-2">
+          <DetailRow label="失败码" value={webErrorCode} mono />
+          {log.error_message && <DetailRow label="网关错误摘要" value={log.error_message} />}
+          <DetailRow label="最后确认阶段" value={event.last_confirmed_stage === 'submitted' ? '已提交上游 (submitted)' : text(event.last_confirmed_stage)} />
+          <DetailRow label="记录的图片资产数" value={text(event.asset_count)} mono />
+          <DetailRow label="执行 ID" value={text(event.execution_id)} mono />
+          {webErrorCode === 'upstream_text_reply' && <EmptyHint text="上游返回了文字，未交付图片。原文未保存，无法判断上游为何只返回文字。" />}
+        </div>
+      </DetailSection>}
       <DispatchOverview log={log} event={event} />
       {busy && <section className="space-y-1 rounded-lg border border-border p-3 text-sm">
         <p className="font-semibold">网关 WS 连接等待超时</p>
