@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { runInNewContext } from 'node:vm'
 import test from 'node:test'
+import { responsesIdentitySettingsFromAccount } from './responsesIdentity.ts'
 
 const source = readFileSync(new URL('../pages/Accounts.tsx', import.meta.url), 'utf8')
 function block(start, end) {
@@ -82,7 +83,7 @@ test('screenshot dialog hosts both UA controls, opens from the account, and canc
   assert.match(section, /setEditCodexUA\(`raw:\$\{event.target.value\}`\)/)
   assert.doesNotMatch(section, /api\.update/)
   assert.match(block('const populateSchedulerEditor =', 'const openSchedulerEditor ='), /setEditCodexUA\(account.codex_user_agent \?\? ""\)/)
-  const context = { editSubmitting: false, editOAuthGenerating: false, emptyModelMappingEntries: () => [], editCodexRequest: { current: 0 }, schedulerEditorRequest: { current: 0 } }
+  const context = { editSubmitting: false, editOAuthGenerating: false, emptyModelMappingEntries: () => [], responsesIdentitySettingsFromAccount, editCodexRequest: { current: 0 }, schedulerEditorRequest: { current: 0 } }
   for (const [, setter] of close.matchAll(/\b(set[A-Z]\w+)\(/g)) context[setter] = noop
   let draft = 'raw:unsaved'
   context.setEditCodexUA = value => { draft = value }

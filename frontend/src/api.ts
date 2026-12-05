@@ -1,5 +1,5 @@
 import type { ProxySubscriptionEngine, ProxySubscriptionInput, ProxySubscription, ProxySubscriptionsView } from './types'
-import { isDiagnosticCaptureId } from './lib/diagnosticContext'
+import { isDiagnosticCaptureId } from './lib/diagnosticContext.ts'
 import { intelligenceQuery, type IntelligenceSettings, type IntelligenceAccount, type IntelligenceRun, type IntelligenceRunSummary, type IntelligenceBar, type IntelligenceRuleParticipant, type IntelligencePage } from './lib/intelligenceCheck.ts'
 import { qualityTestFilterQuery, type QualityTestJob, type QualityTestJobsFilter, type QualityTestJobsResponse, type QualityTestPrompt } from './lib/qualityTest.ts'
 import type {

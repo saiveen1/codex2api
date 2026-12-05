@@ -629,7 +629,7 @@ func TestResponsesWebSocketRoutesAndRecordsKnownCompaction(t *testing.T) {
 
 	router := gin.New()
 	handler.RegisterRoutes(router)
-	server := httptest.NewServer(router)
+	server := newWebSocketTestServer(router)
 	defer server.Close()
 	conn, response, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http")+"/v1/responses", nil)
 	if err != nil {
@@ -692,7 +692,7 @@ func TestResponsesWebSocketPortableCompactionReturnsToNormalPoolScheduling(t *te
 
 	router := gin.New()
 	handler.RegisterRoutes(router)
-	server := httptest.NewServer(router)
+	server := newWebSocketTestServer(router)
 	defer server.Close()
 	conn, response, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http")+"/v1/responses", nil)
 	if err != nil {

@@ -54,11 +54,8 @@ test('manual save response preserves guard fields instead of blindly overwriting
     'Settings save handler',
   )
 
-  assert.equal(
-    saveHandler.includes('preserveOutputGuardFields(updated, settingsFormRef.current)'),
-    true,
-    'manual save response must keep guard fields from settingsFormRef.current',
-  )
+  assert.match(saveHandler, /const current = settingsFormRef\.current\s+const safeMerged = \{\s*\.\.\.preserveOutputGuardFields\(updated, current\)/)
+  assert.match(saveHandler, /setPersistedSettings\(commitSettingsForm\(safeMerged\)\)/)
 })
 
 test('manual save success path reconciles confirmed snapshot guard fields with server response generation', () => {
@@ -68,11 +65,7 @@ test('manual save success path reconciles confirmed snapshot guard fields with s
     'Settings save handler',
   )
 
-  assert.equal(
-    saveHandler.includes('preserveConfirmedGuardFields(settingsFormRef.current, confirmedSettingsRef.current, updated)'),
-    true,
-    'manual save must reconcile confirmed snapshot guard fields with server response generation',
-  )
+  assert.match(saveHandler, /const confirmed = confirmedSettingsRef\.current\s+confirmedSettingsRef\.current = \{\s*\.\.\.preserveConfirmedGuardFields\(settingsFormRef\.current, confirmed, updated\)/)
 })
 
 test('autosave success path advances confirmed snapshot guard generation', () => {

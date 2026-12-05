@@ -293,7 +293,7 @@ func TestResponsesWebSocketCodexMultiAgentV2CompatRewritesAndRestores(t *testing
 	handler := NewHandler(store, nil, &config.Config{AllowAnonymousV1: true}, nil)
 	router := gin.New()
 	handler.RegisterRoutes(router)
-	server := httptest.NewServer(router)
+	server := newWebSocketTestServer(router)
 	defer server.Close()
 
 	wsURL := "ws" + strings.TrimPrefix(server.URL, "http") + "/v1/responses"

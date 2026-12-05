@@ -311,7 +311,7 @@ func TestResponsesWebSocketTurnStateRetainsLimitedAccountOnlyWithinTurn(t *testi
 	handler := NewHandler(store, nil, &config.Config{AllowAnonymousV1: true}, nil)
 	router := gin.New()
 	handler.RegisterRoutes(router)
-	server := httptest.NewServer(router)
+	server := newWebSocketTestServer(router)
 	t.Cleanup(server.Close)
 	wsURL := "ws" + strings.TrimPrefix(server.URL, "http") + "/v1/responses"
 
@@ -387,7 +387,7 @@ func TestResponsesWebSocketTurnStateExpiredBindingUsesBaselineSchedulerWhenConti
 	handler := NewHandler(store, nil, &config.Config{AllowAnonymousV1: true}, nil)
 	router := gin.New()
 	handler.RegisterRoutes(router)
-	server := httptest.NewServer(router)
+	server := newWebSocketTestServer(router)
 	t.Cleanup(server.Close)
 	conn, response, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http")+"/v1/responses", nil)
 	if err != nil {
@@ -443,7 +443,7 @@ func TestResponsesWebSocketFreshTurnReportsUsageLimitAs429(t *testing.T) {
 	handler := NewHandler(store, nil, &config.Config{AllowAnonymousV1: true}, nil)
 	router := gin.New()
 	handler.RegisterRoutes(router)
-	server := httptest.NewServer(router)
+	server := newWebSocketTestServer(router)
 	t.Cleanup(server.Close)
 
 	conn, response, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http")+"/v1/responses", nil)
@@ -512,7 +512,7 @@ func TestResponsesWebSocketTurnStateReroutesFullContextAfterAuthoritativeLimit(t
 	handler := NewHandler(store, nil, &config.Config{AllowAnonymousV1: true}, nil)
 	router := gin.New()
 	handler.RegisterRoutes(router)
-	server := httptest.NewServer(router)
+	server := newWebSocketTestServer(router)
 	t.Cleanup(server.Close)
 
 	conn, response, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http")+"/v1/responses", nil)
@@ -581,7 +581,7 @@ func TestResponsesWebSocketUpgradeTurnStateDoesNotAuthorizeFreshFrame(t *testing
 	handler := NewHandler(store, nil, &config.Config{AllowAnonymousV1: true}, nil)
 	router := gin.New()
 	handler.RegisterRoutes(router)
-	server := httptest.NewServer(router)
+	server := newWebSocketTestServer(router)
 	t.Cleanup(server.Close)
 
 	upgradeHeaders := make(http.Header)
@@ -647,7 +647,7 @@ func TestResponsesWebSocketPinnedTurnDegradesPreviousResponseFailure(t *testing.
 	handler := NewHandler(store, nil, &config.Config{AllowAnonymousV1: true}, nil)
 	router := gin.New()
 	handler.RegisterRoutes(router)
-	server := httptest.NewServer(router)
+	server := newWebSocketTestServer(router)
 	t.Cleanup(server.Close)
 
 	conn, response, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http")+"/v1/responses", nil)

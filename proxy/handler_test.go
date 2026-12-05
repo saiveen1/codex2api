@@ -207,6 +207,31 @@ func TestRegisterRoutesIncludesCodexDirectResponses(t *testing.T) {
 	}
 }
 
+// httptest.Server.Close does not wait for handlers once a connection is
+// hijacked. Close the client sockets before closing this server so it can join
+// the handlers (and their turn workers) before tests restore shared state.
+type webSocketTestServer struct {
+	*httptest.Server
+	handlers sync.WaitGroup
+}
+
+func newWebSocketTestServer(handler http.Handler) *webSocketTestServer {
+	s := &webSocketTestServer{}
+	s.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		s.handlers.Add(1)
+		defer s.handlers.Done()
+		handler.ServeHTTP(w, r)
+	}))
+	return s
+}
+
+func (s *webSocketTestServer) Close() {
+	// Every handler is registered before it can hijack its connection.
+	// Server.Close drains ordinary handlers and prevents new registrations.
+	s.Server.Close()
+	s.handlers.Wait()
+}
+
 func TestRealtimeWebSocketTranslatesTextConversationToResponses(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
@@ -226,7 +251,7 @@ func TestRealtimeWebSocketTranslatesTextConversationToResponses(t *testing.T) {
 	handler := NewHandler(store, nil, &config.Config{AllowAnonymousV1: true}, nil)
 	router := gin.New()
 	handler.RegisterRoutes(router)
-	server := httptest.NewServer(router)
+	server := newWebSocketTestServer(router)
 	defer server.Close()
 
 	wsURL := "ws" + strings.TrimPrefix(server.URL, "http") + "/v1/realtime?model=gpt-5.5"
@@ -472,7 +497,7 @@ func TestResponsesWebSocketForwardsResponsesEvents(t *testing.T) {
 
 	router := gin.New()
 	handler.RegisterRoutes(router)
-	server := httptest.NewServer(router)
+	server := newWebSocketTestServer(router)
 	defer server.Close()
 
 	wsURL := "ws" + strings.TrimPrefix(server.URL, "http") + "/v1/responses"
@@ -578,7 +603,7 @@ func TestResponsesWebSocket1009FallbackStripsEnvelopeType(t *testing.T) {
 
 	router := gin.New()
 	handler.RegisterRoutes(router)
-	server := httptest.NewServer(router)
+	server := newWebSocketTestServer(router)
 	defer server.Close()
 
 	wsURL := "ws" + strings.TrimPrefix(server.URL, "http") + "/v1/responses"
@@ -693,7 +718,7 @@ func TestResponsesWebSocket1009FallbackExpandsPreviousResponseFromCache(t *testi
 
 	router := gin.New()
 	handler.RegisterRoutes(router)
-	server := httptest.NewServer(router)
+	server := newWebSocketTestServer(router)
 	defer server.Close()
 
 	wsURL := "ws" + strings.TrimPrefix(server.URL, "http") + "/v1/responses"
@@ -806,7 +831,7 @@ func TestResponsesWebSocketContinuationKeepsBoundAccountPastBoundedLimit(t *test
 
 	router := gin.New()
 	handler.RegisterRoutes(router)
-	server := httptest.NewServer(router)
+	server := newWebSocketTestServer(router)
 	defer server.Close()
 
 	wsURL := "ws" + strings.TrimPrefix(server.URL, "http") + "/v1/responses"
@@ -983,7 +1008,7 @@ func TestResponsesWebSocketContinuationDegradesWhenUpstreamRejectsPreviousRespon
 
 			router := gin.New()
 			handler.RegisterRoutes(router)
-			server := httptest.NewServer(router)
+			server := newWebSocketTestServer(router)
 			defer server.Close()
 
 			wsURL := "ws" + strings.TrimPrefix(server.URL, "http") + "/v1/responses"
@@ -1065,7 +1090,7 @@ func TestResponsesWebSocketContinuationDegradesWhenBoundAccountExcluded(t *testi
 
 	router := gin.New()
 	handler.RegisterRoutes(router)
-	server := httptest.NewServer(router)
+	server := newWebSocketTestServer(router)
 	defer server.Close()
 
 	wsURL := "ws" + strings.TrimPrefix(server.URL, "http") + "/v1/responses"
@@ -1142,7 +1167,7 @@ func TestResponsesWebSocketSuccessPreservesNewerUsageLimitCooldown(t *testing.T)
 
 	router := gin.New()
 	handler.RegisterRoutes(router)
-	server := httptest.NewServer(router)
+	server := newWebSocketTestServer(router)
 	defer server.Close()
 
 	wsURL := "ws" + strings.TrimPrefix(server.URL, "http") + "/v1/responses"
@@ -1203,14 +1228,18 @@ func TestResponsesWebSocketFlushesSkeletonBeforeContent(t *testing.T) {
 	WebsocketExecuteFunc = func(ctx context.Context, account *auth.Account, requestBody []byte, sessionID string, proxyOverride string, apiKey string, deviceCfg *DeviceProfileConfig, headers http.Header, poolRouteKey string) (*http.Response, error) {
 		pr, pw := io.Pipe()
 		go func() {
+			defer pw.Close()
 			// 骨架帧先到：created（生命周期，缓冲）+ output_item.added（结构帧，触发 flush）。
 			_, _ = pw.Write([]byte(`data: {"type":"response.created","response":{}}` + "\n\n"))
 			_, _ = pw.Write([]byte(`data: {"type":"response.output_item.added","item":{"type":"reasoning"}}` + "\n\n"))
 			// 在内容到来前阻塞：issue #207 修复前，客户端会一直卡到首个内容才收到任何帧。
-			<-release
+			select {
+			case <-release:
+			case <-ctx.Done():
+				return
+			}
 			_, _ = pw.Write([]byte(`data: {"type":"response.output_text.delta","delta":"hi"}` + "\n\n"))
 			_, _ = pw.Write([]byte(`data: {"type":"response.completed","response":{"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}}` + "\n\n"))
-			_ = pw.Close()
 		}()
 		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: pr}, nil
 	}
@@ -1221,7 +1250,7 @@ func TestResponsesWebSocketFlushesSkeletonBeforeContent(t *testing.T) {
 
 	router := gin.New()
 	handler.RegisterRoutes(router)
-	server := httptest.NewServer(router)
+	server := newWebSocketTestServer(router)
 	defer server.Close()
 
 	wsURL := "ws" + strings.TrimPrefix(server.URL, "http") + "/v1/responses"
@@ -1310,7 +1339,7 @@ func TestResponsesWebSocketRetriesFirstTokenTimeoutBeforeRelay(t *testing.T) {
 
 	router := gin.New()
 	handler.RegisterRoutes(router)
-	server := httptest.NewServer(router)
+	server := newWebSocketTestServer(router)
 	defer server.Close()
 
 	wsURL := "ws" + strings.TrimPrefix(server.URL, "http") + "/v1/responses"
@@ -1438,7 +1467,7 @@ func TestResponsesWebSocketFallsBackToHTTPWhenUpstreamMessageTooBig(t *testing.T
 
 	router := gin.New()
 	handler.RegisterRoutes(router)
-	server := httptest.NewServer(router)
+	server := newWebSocketTestServer(router)
 	defer server.Close()
 
 	wsURL := "ws" + strings.TrimPrefix(server.URL, "http") + "/v1/responses"
@@ -2132,7 +2161,7 @@ func TestResponsesWebSocketSilentRetryDisabledRelaysRetryableFailure(t *testing.
 
 	router := gin.New()
 	handler.RegisterRoutes(router)
-	server := httptest.NewServer(router)
+	server := newWebSocketTestServer(router)
 	defer server.Close()
 
 	wsURL := "ws" + strings.TrimPrefix(server.URL, "http") + "/v1/responses"
@@ -2206,7 +2235,7 @@ func TestResponsesWebSocketHidesUpstreamErrorAfterSilentRetriesExhausted(t *test
 
 	router := gin.New()
 	handler.RegisterRoutes(router)
-	server := httptest.NewServer(router)
+	server := newWebSocketTestServer(router)
 	defer server.Close()
 
 	wsURL := "ws" + strings.TrimPrefix(server.URL, "http") + "/v1/responses"
@@ -5882,7 +5911,7 @@ func TestResponsesWebSocketStripsInjectedImageTool(t *testing.T) {
 
 	router := gin.New()
 	handler.RegisterRoutes(router)
-	server := httptest.NewServer(router)
+	server := newWebSocketTestServer(router)
 	defer server.Close()
 
 	wsURL := "ws" + strings.TrimPrefix(server.URL, "http") + "/v1/responses"

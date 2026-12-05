@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/codex2api/database"
+	"github.com/codex2api/security"
 	"github.com/codex2api/security/promptfilter"
 	"github.com/gin-gonic/gin"
 )
@@ -19,6 +20,7 @@ func TestPromptResponseRecordsSSEAndSharesRequestRetention(t *testing.T) {
 	h, _, _ := setupLifecycleTestHandler(t, "", "", "gpt-5.5")
 	setPromptRequestScopeForTest(h.store, true, promptfilter.RecordScopeFull)
 	router := gin.New()
+	router.Use(security.RequestSizeLimiter(1 << 20))
 	stream := "event: response.output_text.delta\r\ndata: {\"type\":\"response.output_text.delta\",\r\ndata: \"delta\":\"first\\nline\"}\r\n\r\n" +
 		"data: {\"type\":\"response.output_item.added\",\"output_index\":1,\"item\":{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_1\",\"name\":\"lookup\",\"arguments\":\"\"}}\n\n" +
 		"data: {\"type\":\"response.function_call_arguments.delta\",\"output_index\":1,\"item_id\":\"fc_1\",\"delta\":\"{\\\"key\\\":\"}\n\n" +
@@ -233,6 +235,7 @@ func TestPromptResponseChatPersistsClassificationOnRequests(t *testing.T) {
 	h, _, _ := setupLifecycleTestHandler(t, "", "", "gpt-5.5")
 	setPromptRequestScopeForTest(h.store, true, promptfilter.RecordScopeFull)
 	router := gin.New()
+	router.Use(security.RequestSizeLimiter(1 << 20))
 	for _, path := range []string{"/v1/chat/completions", "/chat/completions"} {
 		router.POST(path, h.RecordModelRequest, func(c *gin.Context) {
 			payload := "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"Observed reply\"},\"finish_reason\":\"stop\"}]}"

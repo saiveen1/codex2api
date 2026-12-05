@@ -94,7 +94,7 @@ func TestResponsesWSContextSurvivesMultiTurnFallback(t *testing.T) {
 			handler := NewHandler(store, nil, &config.Config{AllowAnonymousV1: true}, nil)
 			router := gin.New()
 			handler.RegisterRoutes(router)
-			server := httptest.NewServer(router)
+			server := newWebSocketTestServer(router)
 			defer server.Close()
 			conn, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http")+"/v1/responses", nil)
 			if err != nil {
@@ -264,7 +264,7 @@ func TestResponsesWSContextMissingFailsClosedAndReleasesAccount(t *testing.T) {
 	handler := NewHandler(store, nil, &config.Config{AllowAnonymousV1: true}, nil)
 	router := gin.New()
 	handler.RegisterRoutes(router)
-	server := httptest.NewServer(router)
+	server := newWebSocketTestServer(router)
 	defer server.Close()
 	conn, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http")+"/v1/responses", nil)
 	if err != nil {
@@ -359,7 +359,7 @@ func TestResponsesWSContextOnDemandBootstrapsFromStoreSignal(t *testing.T) {
 	handler := NewHandler(store, nil, &config.Config{AllowAnonymousV1: true}, nil)
 	router := gin.New()
 	handler.RegisterRoutes(router)
-	server := httptest.NewServer(router)
+	server := newWebSocketTestServer(router)
 	defer server.Close()
 	conn, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http")+"/v1/responses", nil)
 	if err != nil {

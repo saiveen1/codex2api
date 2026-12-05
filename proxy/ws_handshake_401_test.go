@@ -96,8 +96,9 @@ func TestResponsesWebsocketHandshake401CoolsAccountAndLogs401(t *testing.T) {
 		for _, l := range logs {
 			if l.StatusCode == http.StatusUnauthorized && l.Endpoint == "/v1/responses" {
 				found = true
-				if !strings.Contains(l.ErrorMessage, "token is expired") {
-					t.Fatalf("401 row error message = %q, want upstream token_expired message", l.ErrorMessage)
+				if !strings.Contains(l.ErrorMessage, "HTTP 401") || !strings.Contains(l.ErrorMessage, "invalid_request_error") ||
+					!strings.Contains(l.ErrorMessage, "original text omitted") || strings.Contains(l.ErrorMessage, "token is expired") {
+					t.Fatalf("401 row error message = %q, want redacted upstream error summary", l.ErrorMessage)
 				}
 			}
 		}
