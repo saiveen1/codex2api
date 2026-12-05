@@ -705,6 +705,21 @@ async def test_text_reply_evidence_from_current_recovered_node_is_bounded(tmp_pa
     assert events[-1]['reply_truncated']
 
 
+@pytest.mark.parametrize('path,code,not_submitted', [
+    ('/backend-api/f/conversation/prepare', 'quota_exhausted', True),
+    ('/backend-api/f/conversation/prepare', 'content_policy_violation', False),
+    ('/backend-api/f/conversation', 'quota_exhausted', False),
+])
+async def test_only_account_failure_before_submission_authorizes_switch(tmp_path, path, code, not_submitted):
+    script = Script()
+    script.failures['https://chatgpt.com' + path] = SafeError(code, 429)
+    events, ledger = await execute(tmp_path, script)
+    assert events[-1]['code'] == code
+    assert events[-1].get('not_submitted', False) is not_submitted
+    assert bool(script.submits()) is path.endswith('/conversation')
+    assert ledger.get('exec-1')['stage'] == 'failed'
+
+
 async def test_partial_image_then_error_is_not_completed(tmp_path):
     script = Script(sse({"conversation_id": "conv-1", "message": message()}, {"error": {"code": "content_policy_violation"}}))
     events, ledger = await execute(tmp_path, script)

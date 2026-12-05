@@ -66,6 +66,14 @@
     "reservedHint": "已預留：共用代理池不會選用此代理。需要使用時，請手動綁定帳號。"
   },
   "chatgptWeb": {
+    "manageAccounts": "Web 帳號管理",
+    "searchAccounts": "搜尋帳號",
+    "searchPlaceholder": "帳號名稱、電子郵件或 ID",
+    "filterEnabled": "Web 啟用狀態",
+    "filterAll": "全部帳號",
+    "filterHint": "篩選僅影響下方帳號清單；上方批次選擇不受影響且保持可見。",
+    "loadingAccounts": "正在載入帳號…",
+    "noAccounts": "沒有符合的帳號。",
     "lastCheck": "最近檢查（保留額度快照）",
     "checkStage": "檢查階段",
     "upstreamStatus": "上游 HTTP 狀態",

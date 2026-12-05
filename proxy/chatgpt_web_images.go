@@ -24,6 +24,8 @@ import (
 
 type chatGPTWebExecutionContextKey struct{}
 
+const chatGPTWebExcludedAccount = "chatGPTWebExcludedAccount"
+
 // WithChatGPTWebExecutionID binds a durable job output to a stable execution.
 // It is internal context, never a downstream account/credential override.
 func WithChatGPTWebExecutionID(ctx context.Context, id string) context.Context {
@@ -64,6 +66,10 @@ func chatGPTWebStateReady(state database.ChatGPTWebAccountState, operation strin
 				return true
 			}
 		case "unverified":
+			// A text-only image response invalidates image readiness, not chat.
+			if state.ErrorCode == "upstream_text_reply" && fresh(state.ObservedAt) {
+				return true
+			}
 		default:
 			return false
 		}
@@ -121,8 +127,9 @@ func (h *Handler) allScopedWebAccountsBelowCount(c *gin.Context, key *database.A
 func (h *Handler) chatGPTWebRequestFilter(c *gin.Context) auth.AccountFilter {
 	identity := resolveRequestSessionIdentity(c.Request.Header, nil)
 	count := c.GetInt("chatGPTWebReferenceCount")
+	excluded := c.GetInt64(chatGPTWebExcludedAccount)
 	return h.applyScopeBudgetFilter(c, applyAffinityGroupRouting(c, identity, func(a *auth.Account) bool {
-		return a != nil && !a.IsRelayStyle() && (count == 0 || a.WebReferenceCountAllowed(count))
+		return a != nil && (excluded == 0 || a.ID() != excluded) && !a.IsRelayStyle() && (count == 0 || a.WebReferenceCountAllowed(count))
 	}))
 }
 
@@ -356,6 +363,7 @@ func (h *Handler) forwardChatGPTWebImages(c *gin.Context, raw []byte, model, pro
 	// A batch reserves one logical call per generated image, just as the studio
 	// does when decomposing a durable job. Stop at first failure; retain successes.
 	var results []imageCallResult
+	var executionIDs []string
 	var failed error
 	var lastID string
 	for i := 0; i < options.N; i++ {
@@ -369,12 +377,14 @@ func (h *Handler) forwardChatGPTWebImages(c *gin.Context, raw []byte, model, pro
 		}
 		lastID = fmt.Sprintf("web-%s-%d", base, i)
 		req := chatGPTWebRequest{ExecutionID: lastID, Operation: operation, Model: model, Prompt: prompt, Images: images, N: 1, Size: options.Size, Quality: options.Quality, OutputFormat: options.OutputFormat}
-		result, err := h.runChatGPTWebImage(c, cfg, req, stream)
+		result, id, err := h.runChatGPTWebImage(c, cfg, req, stream)
+		lastID = id
 		if err != nil {
 			failed = err
 			break
 		}
 		results = append(results, result)
+		executionIDs = append(executionIDs, id)
 	}
 	if len(results) == 0 {
 		writeChatGPTWebError(c, failed, lastID)
@@ -396,7 +406,7 @@ func (h *Handler) forwardChatGPTWebImages(c *gin.Context, raw []byte, model, pro
 	}
 	// Only successful executions reached response assembly. A failure here is
 	// local delivery failure, not an ambiguous upstream generation.
-	lastCompletedID := fmt.Sprintf("web-%s-%d", base, len(results)-1)
+	lastCompletedID := executionIDs[len(executionIDs)-1]
 	if p := pipelineFromContext(ctx); p != nil {
 		if err := p.Acquire(ctx); err != nil {
 			writeChatGPTWebError(c, &chatGPTWebFailure{"image_delivery_failed", 502, false}, lastCompletedID)
@@ -426,7 +436,7 @@ func (h *Handler) forwardChatGPTWebImages(c *gin.Context, raw []byte, model, pro
 		}
 		for i, result := range results {
 			payload := buildImagesStreamCompletedPayload(event, result, responseFormat, time.Now().Unix(), nil)
-			payload, _ = sjson.SetBytes(payload, "execution_id", fmt.Sprintf("web-%s-%d", base, i))
+			payload, _ = sjson.SetBytes(payload, "execution_id", executionIDs[i])
 			payload, _ = sjson.SetBytes(payload, "channel", database.UpstreamChannelChatGPTWeb)
 			payload, _ = sjson.SetBytes(payload, "usage_known", false)
 			_, _ = fmt.Fprintf(c.Writer, "event: %s\ndata: %s\n\n", event, payload)
@@ -465,7 +475,33 @@ func webOpaqueID(value string) string {
 	return value
 }
 
-func (h *Handler) runChatGPTWebImage(c *gin.Context, cfg chatGPTWebConfig, req chatGPTWebRequest, stream bool) (result imageCallResult, runErr error) {
+func (h *Handler) runChatGPTWebImage(c *gin.Context, cfg chatGPTWebConfig, req chatGPTWebRequest, stream bool) (imageCallResult, string, error) {
+	alternate := req
+	alternate.ExecutionID += "-alt"
+	// A replay must find the original alternate, not start another submission.
+	if _, err := h.db.GetChatGPTWebExecution(c.Request.Context(), alternate.ExecutionID, requestAPIKeyID(c)); err == nil {
+		result, err := h.runChatGPTWebImageAttempt(c, cfg, alternate, stream, 2)
+		return result, alternate.ExecutionID, err
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return imageCallResult{}, req.ExecutionID, &chatGPTWebFailure{"internal_error", http.StatusInternalServerError, false}
+	}
+	result, err := h.runChatGPTWebImageAttempt(c, cfg, req, stream, 1)
+	var failure *webExecutionFailure
+	if !errors.As(err, &failure) || !failure.notSubmitted || c.Request.Context().Err() != nil {
+		return result, req.ExecutionID, err
+	}
+	c.Set(chatGPTWebExcludedAccount, failure.accountID)
+	defer c.Set(chatGPTWebExcludedAccount, int64(0))
+	other, otherErr := h.runChatGPTWebImageAttempt(c, cfg, alternate, stream, 2)
+	var otherFailure *webExecutionFailure
+	if otherErr != nil && !errors.As(otherErr, &otherFailure) {
+		// No alternate execution was created; report the original evidence.
+		return result, req.ExecutionID, err
+	}
+	return other, alternate.ExecutionID, otherErr
+}
+
+func (h *Handler) runChatGPTWebImageAttempt(c *gin.Context, cfg chatGPTWebConfig, req chatGPTWebRequest, stream bool, attempt int) (result imageCallResult, runErr error) {
 	ctx := c.Request.Context()
 	now := time.Now()
 	owner := NewUpstreamSessionUUID()
@@ -554,6 +590,7 @@ func (h *Handler) runChatGPTWebImage(c *gin.Context, cfg chatGPTWebConfig, req c
 	started := time.Now()
 	submitted := false
 	imageValidated := false
+	workerFence, notSubmitted := false, false
 	var replyEvidence map[string]any
 	defer func() {
 		status := 200
@@ -576,8 +613,10 @@ func (h *Handler) runChatGPTWebImage(c *gin.Context, cfg chatGPTWebConfig, req c
 				stage = "unknown"
 			}
 			cleanup, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-			_ = h.saveChatGPTWebStage(cleanup, execution, stage)
-			if code == "auth_required" || code == "identity_mismatch" || code == "workspace_unavailable" || code == "environment_challenge" || code == "quota_exhausted" {
+			saveErr := h.saveChatGPTWebStage(cleanup, execution, stage)
+			detail.accountID = account.ID()
+			detail.notSubmitted = saveErr == nil && notSubmitted && !detail.unknown && !detail.recoveryIDs && !imageValidated
+			if chatGPTWebCanTryOtherAccount(code) || (code == "upstream_text_reply" && !detail.unknown && detail.assets == 0) {
 				// Worker NDJSON errors refer to this account; HTTP worker-secret
 				// failures do not. Preserve the last verified quota observation.
 				if _, err := h.db.RecordChatGPTWebCheckFailure(cleanup, state, token, chatGPTWebHash(requested), started, code, "execute", 0); err != nil {
@@ -586,7 +625,7 @@ func (h *Handler) runChatGPTWebImage(c *gin.Context, cfg chatGPTWebConfig, req c
 			}
 			cancel()
 		}
-		logInput := &database.UsageLogInput{Channel: database.UpstreamChannelChatGPTWeb, AccountID: account.ID(), Model: req.Model, Endpoint: c.Request.URL.Path, InboundEndpoint: c.Request.URL.Path, UpstreamEndpoint: "/backend-api/f/conversation", StatusCode: status, DurationMs: int(time.Since(started).Milliseconds()), Stream: stream}
+		logInput := &database.UsageLogInput{Channel: database.UpstreamChannelChatGPTWeb, AccountID: account.ID(), Model: req.Model, Endpoint: c.Request.URL.Path, InboundEndpoint: c.Request.URL.Path, UpstreamEndpoint: "/backend-api/f/conversation", StatusCode: status, DurationMs: int(time.Since(started).Milliseconds()), Stream: stream, AttemptIndex: attempt, IsRetryAttempt: attempt > 1}
 		if runErr != nil {
 			logInput.ErrorMessage = chatGPTWebErrorMessage(code)
 			logInput.UpstreamErrorKind = "chatgpt_web"
@@ -603,6 +642,9 @@ func (h *Handler) runChatGPTWebImage(c *gin.Context, cfg chatGPTWebConfig, req c
 		diagnostic := map[string]any{"schema": 2, "request_id": snapshotUpstreamTrace(ctx).RequestID, "account_id": account.ID(), "provider": database.UpstreamChannelChatGPTWeb, "execution_id": execution.ID, "usage_known": false, "outcome": outcome, "last_confirmed_stage": lastStage, "asset_count": len(execution.AssetIDs), "error_code": code, "result_unknown": unknown, "validated_image": imageValidated}
 		if replyEvidence != nil {
 			diagnostic["upstream_reply"] = replyEvidence
+		}
+		if notSubmitted {
+			diagnostic["upstream_not_submitted"] = true
 		}
 		contextJSON, _ := json.Marshal(diagnostic)
 		logInput.DiagnosticContext = string(contextJSON)
@@ -661,7 +703,11 @@ func (h *Handler) runChatGPTWebImage(c *gin.Context, cfg chatGPTWebConfig, req c
 		switch event.Type {
 		case "stage":
 			stage := event.Stage
-			if stage == "prepared" || stage == "submitting" {
+			if stage == "prepared" {
+				continue
+			}
+			workerFence = true
+			if stage == "submitting" {
 				continue
 			}
 			switch stage {
@@ -755,6 +801,8 @@ func (h *Handler) runChatGPTWebImage(c *gin.Context, cfg chatGPTWebConfig, req c
 				log.Printf("[ChatGPTWeb] account_id=%d verification_reason=%s origin_http=%d", req.AccountID, reason, event.OriginStatus)
 			}
 			replyEvidence = chatGPTWebReplyEvidence(event, req, cfg.secret)
+			notSubmitted = existing == nil && event.NotSubmitted && !workerFence && imageEvents == 0 && !event.ResultUnknown &&
+				(event.Stage == "preparing" || event.Stage == "prepared") && chatGPTWebCanTryOtherAccount(event.Code)
 			return result, chatGPTWebFailureFromEvent(event)
 		default:
 			return result, &chatGPTWebFailure{"worker_protocol_error", 502, true}

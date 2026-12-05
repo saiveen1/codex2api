@@ -639,6 +639,19 @@ func (db *DB) SaveChatGPTWebExecution(ctx context.Context, execution *ChatGPTWeb
 		}
 		n, err := res.RowsAffected()
 		saved = n == 1
+		if err != nil || !saved || e.Stage != "completed" {
+			return err
+		}
+		// The execution transition and its one local debit commit together.
+		// A newer upstream observation may already include a recovered image.
+		_, err = tx.ExecContext(ctx, `UPDATE chatgpt_web_account_states
+			SET image_quota_remaining=image_quota_remaining-1,
+			status=CASE WHEN image_quota_remaining=1 THEN 'quota_exhausted' ELSE status END,
+			error_code=CASE WHEN image_quota_remaining=1 THEN 'quota_exhausted' ELSE error_code END, updated_at=$6
+			WHERE account_id=$1 AND enabled=TRUE AND status='ready' AND image_quota_remaining>0
+			AND environment_revision=$2 AND credential_revision=$3 AND proxy_fingerprint=$4 AND workspace_fingerprint=$5
+			AND observed_at<=$7`, e.AccountID, e.EnvironmentRevision, e.CredentialRevision, e.ProxyFingerprint,
+			e.WorkspaceFingerprint, now.UnixNano(), old.CreatedAt.UnixNano())
 		return err
 	})
 	return saved && err == nil, err

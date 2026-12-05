@@ -121,7 +121,7 @@ func chatGPTWebAutoCheckNeeded(state *database.ChatGPTWebAccountState, operation
 			return true
 		}
 	}
-	imageQuotaError := state.LastCheckErrorCode == "quota_exhausted" || state.LastCheckErrorCode == "quota_unknown"
+	imageQuotaError := state.LastCheckErrorCode == "quota_exhausted" || state.LastCheckErrorCode == "quota_unknown" || state.LastCheckErrorCode == "upstream_text_reply"
 	if state.LastCheckErrorCode != "" && !(operation == "chat" && imageQuotaError) && state.LastCheckAt != nil && now.Sub(*state.LastCheckAt) < 2*time.Minute {
 		return false
 	}

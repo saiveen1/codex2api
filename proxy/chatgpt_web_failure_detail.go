@@ -18,9 +18,20 @@ type webExecutionFailure struct {
 	assets         int
 	recoveryIDs    bool
 	imageValidated bool
+	notSubmitted   bool
+	accountID      int64
 }
 
 func (e *webExecutionFailure) Unwrap() error { return e.chatGPTWebFailure }
+
+func chatGPTWebCanTryOtherAccount(code string) bool {
+	switch code {
+	case "auth_required", "identity_mismatch", "workspace_unavailable", "environment_challenge", "quota_exhausted":
+		return true
+	default:
+		return false
+	}
+}
 
 var webReplyURL = regexp.MustCompile(`(?i)\b(?:[a-z][a-z0-9+.-]*://|data:)[^\s<>"']+`)
 

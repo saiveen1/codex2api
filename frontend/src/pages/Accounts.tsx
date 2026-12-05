@@ -6768,6 +6768,9 @@ export default function Accounts() {
             }
             actions={
               <>
+                <Button variant="outline" size="sm" onClick={() => navigate("/gateways#web-accounts")}>
+                  {t("chatgptWeb.manageAccounts")}
+                </Button>
                 {(() => {
                   // 「管理」只收低频项；测试连接 / 导入 / 导出 / 清理常驻在外。
                   const manageSections: HeaderActionMenuSection[] = [

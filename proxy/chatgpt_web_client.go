@@ -168,6 +168,7 @@ type chatGPTWebEvent struct {
 	ReplyText      string           `json:"reply_text,omitempty"`
 	ReplyTruncated bool             `json:"reply_truncated,omitempty"`
 	ResultUnknown  bool             `json:"result_unknown"`
+	NotSubmitted   bool             `json:"not_submitted,omitempty"`
 	UsageKnown     bool             `json:"usage_known"`
 }
 type chatGPTWebFailure struct {

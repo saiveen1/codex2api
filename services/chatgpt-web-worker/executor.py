@@ -19,6 +19,7 @@ class Executor:
     async def events(self, account):
         execution_id, stage = account.raw["execution_id"], "preparing"
         backend, claimed, fenced = None, False, False
+        pre_submit_failure = False
         state = Conversation()
         try:
             self.ledger.claim(account)  # Admission first: rejected IDs cannot create unbounded lock files.
@@ -46,7 +47,12 @@ class Executor:
                 backend = self.backend_factory(account)
                 async with asyncio.timeout(account.timeout):
                     if not fenced:
-                        conduit, references = await backend.prepare()
+                        try:
+                            conduit, references = await backend.prepare()
+                        except SafeError as error:
+                            pre_submit_failure = error.code in {"auth_required", "identity_mismatch", "workspace_unavailable",
+                                                                "environment_challenge", "quota_exhausted"}
+                            raise
                         state.inputs = {reference["file_id"] for reference in references}
                         self.ledger.update(execution_id, stage="prepared", inputs=sorted(state.inputs))
                         stage = "prepared"
@@ -127,6 +133,8 @@ class Executor:
                 saved_stage = "result_unknown" if error.unknown else ("failed" if not fenced or terminal else stage)
                 self.ledger.update(execution_id, stage=saved_stage, error=error.code, unknown=int(error.unknown))
             event = error.event(stage)
+            if pre_submit_failure and not error.unknown:
+                event["not_submitted"] = True
             if error.code in {"upstream_text_reply", "image_output_moderated"} and state.visible_reply:
                 event.update(reply_text=state.visible_reply, reply_truncated=state.reply_truncated)
             yield event

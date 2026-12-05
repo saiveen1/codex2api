@@ -61,7 +61,7 @@ async function fixture(t, { layout = false, width = 1000, fail = false } = {}) {
     localStorage.setItem('lang', 'en')
     window.__layout = layout
     window.__writes = []
-    const states = [7, 8, 9].map(account_id => ({ account_id, enabled: false, status: 'unverified', capabilities: [], image_quota_remaining: 12, observed_at: '2026-11-16T08:00:00Z' }))
+    const states = [7, 8, 9].map(account_id => ({ account_id, enabled: account_id === 9, status: 'unverified', capabilities: [], image_quota_remaining: account_id === 9 ? 0 : 12, quota_reset_at: account_id === 9 ? '2026-11-17T08:00:00Z' : null, observed_at: '2026-11-16T08:00:00Z' }))
     window.fetch = async (url, init = {}) => {
       const pathname = new URL(String(url), location.origin).pathname
       const method = init.method || 'GET'
@@ -119,6 +119,31 @@ test('multi-account batch uses only explicit IDs and shows truthful partial resu
   await page.getByRole('button', { name: 'Enable selected scope', exact: true }).click()
   await batchDone(page)
   assert.match(await page.getByTestId('web-batch-summary').textContent(), /Matched 2 · Updated 0 · Unchanged 1 · Failed 1/)
+})
+
+test('account filters preserve visible batch selection and show zero quota and reset', async t => {
+  const page = await fixture(t)
+  await page.getByRole('checkbox', { name: '#7 OAuth 7', exact: true }).check()
+  await page.getByRole('textbox', { name: 'Search accounts' }).fill('9')
+  assert.equal(await page.locator('[data-web-account]').count(), 1)
+  assert.match(await page.locator('[data-web-account="9"]').textContent(), /Image quota: 0/)
+  assert.match(await page.locator('[data-web-account="9"]').textContent(), /Reset: 2026-11-17T08:00:00Z/)
+  assert.equal(await page.getByRole('checkbox', { name: '#7 OAuth 7', exact: true }).isChecked(), true)
+  await page.getByRole('button', { name: 'Web enablement' }).click()
+  await page.getByRole('option', { name: 'Disabled', exact: true }).click()
+  assert.equal(await page.locator('[data-web-account]').count(), 0)
+  assert.match(await page.getByText('No accounts match.').textContent(), /No accounts match/)
+  await page.getByRole('textbox', { name: 'Search accounts' }).fill('')
+  assert.equal(await page.locator('[data-web-account]').count(), 2)
+  await page.getByRole('button', { name: 'Web enablement' }).click()
+  await page.getByRole('option', { name: 'Enabled', exact: true }).click()
+  assert.equal(await page.locator('[data-web-account]').count(), 1)
+  await page.getByRole('button', { name: 'Web enablement' }).click()
+  await page.getByRole('option', { name: 'All accounts', exact: true }).click()
+  assert.equal(await page.locator('[data-web-account]').count(), 3)
+  await page.getByRole('button', { name: 'Enable selected scope', exact: true }).click()
+  await batchDone(page)
+  assert.deepEqual((await page.evaluate(() => window.__writes))[0].body.account_ids, [7])
 })
 
 test('group and Web-key scopes send server selectors, never expanded IDs or secret key strings', async t => {

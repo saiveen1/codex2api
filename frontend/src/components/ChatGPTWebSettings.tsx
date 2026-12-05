@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import ChatGPTWebAccountBadge from './ChatGPTWebAccountBadge'
 import ChatGPTWebServiceControl from './ChatGPTWebServiceControl'
-import { Link } from 'react-router-dom'
+import { Link, useLocation } from 'react-router-dom'
 import { useTranslation } from 'react-i18next'
 import { api, type ChatGPTWebBatchRequest, type ChatGPTWebBatchResult, type ChatGPTWebDeployment, type ChatGPTWebExecution, type ChatGPTWebState } from '../api'
 import type { AccountGroup, AccountRow } from '../types'
@@ -10,9 +10,13 @@ import { webActionError, webFailureSnapshot } from '../lib/chatgptWebActions'
 import { Button } from './ui/button'
 import { Card, CardContent } from './ui/card'
 import { Select } from './ui/select'
+import { Input } from './ui/input'
 
 export default function ChatGPTWebSettings() {
   const { t } = useTranslation()
+  const { hash } = useLocation()
+  const [query, setQuery] = useState('')
+  const [enabledFilter, setEnabledFilter] = useState('all')
   const [deployment, setDeployment] = useState<ChatGPTWebDeployment | null>(null)
   const [accounts, setAccounts] = useState<AccountRow[]>([])
   const [groups, setGroups] = useState<AccountGroup[]>([])
@@ -36,6 +40,9 @@ export default function ChatGPTWebSettings() {
     } catch (cause) { setError(webActionError(cause, t('chatgptWeb.loadError'))) } finally { setBusy(false) }
   }, [t])
   useEffect(() => { void load() }, [load])
+  useEffect(() => {
+    if (hash === '#web-accounts') document.getElementById('web-accounts')?.scrollIntoView()
+  }, [hash, deployment])
   const updateState = (id: number, next: ChatGPTWebState | null) => setStates(old => next ? [...old.filter(item => item.account_id !== id), next] : old.filter(item => item.account_id !== id))
   const action = async (id: number, enabled: boolean, check: boolean) => {
     if (busy) return
@@ -49,7 +56,15 @@ export default function ChatGPTWebSettings() {
     } finally { setBusy(false) }
   }
   const eligibleAccounts = accounts.filter(account => account.account_type === 'oauth')
-  const targetIDs = selected.filter(id => eligibleAccounts.some(account => account.id === id))
+  const eligibleIDs = new Set(eligibleAccounts.map(account => account.id))
+  const stateByID = new Map(states.map(state => [state.account_id, state]))
+  const term = query.trim().toLowerCase()
+  const visibleAccounts = eligibleAccounts.filter(account => {
+    const enabled = !!stateByID.get(account.id)?.enabled
+    const matchesStatus = enabledFilter === 'all' || (enabledFilter === 'enabled' ? enabled : !enabled)
+    return matchesStatus && (!term || `${account.id} ${account.name || ''} ${account.email || ''}`.toLowerCase().includes(term))
+  })
+  const targetIDs = selected.filter(id => eligibleIDs.has(id))
   const validScope = scope === 'accounts' ? targetIDs.length > 0 && targetIDs.length <= 1000 : scope === 'group' ? groups.some(group => group.id === Number(groupID)) : keys.some(key => key.id === Number(keyID))
   const batchAction = async (enabled: boolean) => {
     if (busy || !validScope) return
@@ -84,6 +99,8 @@ export default function ChatGPTWebSettings() {
     {deployment && (!deployment.enabled || !deployment.configured) && <p className="text-sm text-muted-foreground" role="status">{t('chatgptWeb.serviceNotReady')}</p>}
     <Button type="button" variant="outline" size="sm" disabled={busy} onClick={() => void load()}>{t('chatgptWeb.refresh')}</Button>
     {error && <p role="alert" className="break-words text-sm text-destructive">{error}</p>}
+    <div id="web-accounts" className="scroll-mt-4 space-y-3">
+    <h4 className="font-medium">{t('chatgptWeb.manageAccounts')}</h4>
     <section className="min-w-0 space-y-3 rounded-md border p-3" aria-label={t('chatgptWeb.batchTitle')} aria-busy={busy}>
       <h4 className="text-sm font-medium">{t('chatgptWeb.batchTitle')}</h4>
       <p className="text-xs text-muted-foreground">{t('chatgptWeb.batchHint')}</p>
@@ -97,9 +114,15 @@ export default function ChatGPTWebSettings() {
       <div className="flex flex-wrap gap-2"><Button type="button" size="sm" disabled={busy || !validScope} onClick={() => void batchAction(true)}>{t('chatgptWeb.batchEnable')}</Button><Button type="button" variant="outline" size="sm" disabled={busy || !validScope} onClick={() => void batchAction(false)}>{t('chatgptWeb.batchDisable')}</Button></div>
       {summary && <div className="space-y-1 break-words text-sm" role="status" data-testid="web-batch-summary"><p>{t('chatgptWeb.batchSummary', { ...summary })}</p>{summary.results.filter(item => item.code || item.error).map(item => <p key={item.account_id}>#{item.account_id} · {item.code || '—'} · {item.error || '—'}</p>)}</div>}
     </section>
+    <div className="flex flex-wrap items-end gap-3">
+      <label className="min-w-0 flex-1 space-y-1 text-sm"><span>{t('chatgptWeb.searchAccounts')}</span><Input value={query} onChange={event => setQuery(event.target.value)} placeholder={t('chatgptWeb.searchPlaceholder')} /></label>
+      <div className="min-w-40 space-y-1 text-sm"><span>{t('chatgptWeb.filterEnabled')}</span><Select aria-label={t('chatgptWeb.filterEnabled')} value={enabledFilter} onValueChange={setEnabledFilter} options={[{ value: 'all', label: t('chatgptWeb.filterAll') }, { value: 'enabled', label: t('chatgptWeb.enabled') }, { value: 'disabled', label: t('chatgptWeb.disabled') }]} /></div>
+    </div>
+    <p className="text-xs text-muted-foreground">{t('chatgptWeb.filterHint')}</p>
     <div className="max-h-96 space-y-2 overflow-auto">
-      {eligibleAccounts.map(account => {
-        const state = states.find(s => s.account_id === account.id)
+      {!visibleAccounts.length && (busy || !error) && <p className="text-sm text-muted-foreground" role="status">{busy ? t('chatgptWeb.loadingAccounts') : t('chatgptWeb.noAccounts')}</p>}
+      {visibleAccounts.map(account => {
+        const state = stateByID.get(account.id)
         return <div key={account.id} className="min-w-0 space-y-2 break-words rounded-md border p-3 text-sm" data-web-account={account.id}>
           <p className="font-medium">{t('chatgptWeb.account')} #{account.id} {account.name || account.email}</p>
           <ChatGPTWebAccountBadge accountID={account.id} accountName={account.name || account.email} state={state ?? null} onStateChange={next => updateState(account.id, next)} />
@@ -110,6 +133,7 @@ export default function ChatGPTWebSettings() {
           <div className="flex flex-wrap gap-2"><Button type="button" variant="outline" size="sm" disabled={busy} onClick={() => void action(account.id, !state?.enabled, false)}>{t(state?.enabled ? 'chatgptWeb.disable' : 'chatgptWeb.enable')}</Button><Button type="button" variant="outline" size="sm" disabled={busy || !state?.enabled} onClick={() => void action(account.id, true, true)}>{t('chatgptWeb.check')}</Button></div>
         </div>
       })}
+    </div>
     </div>
     <h4 className="font-medium">{t('chatgptWeb.executions')}</h4>
     <div className="max-h-64 space-y-1 overflow-auto text-xs">{executions.length ? executions.map(e => <p key={e.id}>#{e.account_id} · {e.operation} · {e.stage} · {e.error_code || '—'} · {e.updated_at} {e.result_unknown && t('chatgptWeb.resultUnknown')}</p>) : t('chatgptWeb.empty')}</div>
