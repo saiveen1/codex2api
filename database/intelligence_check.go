@@ -54,6 +54,7 @@ type IntelligenceCheckAccount struct {
 	IntelligenceCheckScope
 	AutomaticEffective   bool `json:"automatic_effective"`
 	normalAccount        bool
+	workspaceDeactivated bool
 	CredentialGeneration int64      `json:"-"`
 	ConfigError          string     `json:"config_error,omitempty"`
 	AccountID            int64      `json:"account_id"`
@@ -402,14 +403,24 @@ func (db *DB) intelligenceSourceEnabledSQL(account, config string) string {
 	return query + " ELSE FALSE END"
 }
 
+// Match stored gateway diagnostics, linked-workspace errors and probe JSON.
+func intelligenceWorkspaceDeactivatedSQL(account string) string {
+	msg := "TRIM(COALESCE(" + account + ".error_message,''))"
+	body := "REPLACE(" + msg + ",' ','')"
+	return `(` + account + `.status='error' AND (` + msg + ` IN ('deactivated_workspace','workspace_deactivated') OR ` +
+		msg + ` LIKE '%: deactivated!_workspace' ESCAPE '!' OR ` + msg + ` LIKE '%: workspace!_deactivated' ESCAPE '!' OR ` +
+		msg + ` LIKE '%: deactivated!_workspace（工作区联动，%' ESCAPE '!' OR ` +
+		body + ` LIKE '%"code":"deactivated!_workspace"%' ESCAPE '!' OR ` + body + ` LIKE '%"code":"workspace!_deactivated"%' ESCAPE '!'))`
+}
+
 // intelligenceAutomaticSQL combines account opt-in, source selection and the
-// credential-generation fence. Manual checks bypass automatic admission.
+// workspace and credential gates. Manual checks bypass automatic admission.
 func (db *DB) intelligenceAutomaticSQL(account, state string) string {
 	blocked := "(" + state + ".state_json::jsonb->>'blocked_credential_generation')::bigint"
 	if db.isSQLite() {
 		blocked = "json_extract(" + state + ".state_json,'$.blocked_credential_generation')"
 	}
-	return state + `.enabled=TRUE AND COALESCE(` + account + `.enabled,TRUE)=TRUE AND (` + blocked + ` IS NULL OR ` + blocked + `<>COALESCE(` + account + `.credential_generation,1)) AND (SELECT ` + db.intelligenceSourceEnabledSQL(account, "source_config") + ` AND ` + db.intelligenceRuleAutomaticSQL(account, state, "source_config") + ` FROM intelligence_check_settings source_config WHERE id=1)`
+	return state + `.enabled=TRUE AND COALESCE(` + account + `.enabled,TRUE)=TRUE AND NOT ` + intelligenceWorkspaceDeactivatedSQL(account) + ` AND (` + blocked + ` IS NULL OR ` + blocked + `<>COALESCE(` + account + `.credential_generation,1)) AND (SELECT ` + db.intelligenceSourceEnabledSQL(account, "source_config") + ` AND ` + db.intelligenceRuleAutomaticSQL(account, state, "source_config") + ` FROM intelligence_check_settings source_config WHERE id=1)`
 }
 func intelligencePage(offset, limit int) (int, int) {
 	if offset < 0 {
@@ -427,14 +438,14 @@ func intelligencePage(offset, limit int) (int, int) {
 const intelligenceAccountColumns = `a.id,a.name,COALESCE(a.credential_generation,1), s.enabled,COALESCE(a.enabled,TRUE),a.status,s.status,s.quality_paused,s.manual_revision,s.next_due_ms,s.question_cursor,s.state_json,`
 
 func (db *DB) intelligenceAccountSelect() string {
-	return intelligenceAccountColumns + db.intelligenceChannelExpr() + db.intelligenceScopeColumns("a") + "," + db.intelligenceNormalAccountSQL("a")
+	return intelligenceAccountColumns + db.intelligenceChannelExpr() + db.intelligenceScopeColumns("a") + "," + db.intelligenceNormalAccountSQL("a") + "," + intelligenceWorkspaceDeactivatedSQL("a")
 }
 
 func scanIntelligenceAccount(row interface{ Scan(...interface{}) error }, extra ...any) (IntelligenceCheckAccount, error) {
 	var a IntelligenceCheckAccount
 	var due int64
 	var raw, groups string
-	dest := []any{&a.AccountID, &a.AccountName, &a.CredentialGeneration, &a.Enabled, &a.ManualEnabled, &a.AccountStatus, &a.Status, &a.QualityPaused, &a.ManualRevision, &due, &a.QuestionCursor, &raw, &a.Channel, &a.Plan, &groups, &a.normalAccount}
+	dest := []any{&a.AccountID, &a.AccountName, &a.CredentialGeneration, &a.Enabled, &a.ManualEnabled, &a.AccountStatus, &a.Status, &a.QualityPaused, &a.ManualRevision, &due, &a.QuestionCursor, &raw, &a.Channel, &a.Plan, &groups, &a.normalAccount, &a.workspaceDeactivated}
 	err := row.Scan(append(dest, extra...)...)
 	if err == nil {
 		err = json.Unmarshal([]byte(raw), &a.State)
@@ -527,7 +538,7 @@ func (db *DB) ListIntelligenceCheckAccounts(ctx context.Context, f IntelligenceC
 				a.ConfigError = fmt.Sprintf("target group belongs to %s, account belongs to %s", target.channel, a.Channel)
 			}
 		}
-		a.AutomaticEffective = settings.Enabled && a.Enabled && a.ManualEnabled && settings.ChannelEnabled(a.Channel) && intelligenceRuleAllowsAutomatic(settings, *a, rule) && a.ConfigError == "" && (a.BlockedCredentialGeneration == nil || *a.BlockedCredentialGeneration != a.CredentialGeneration)
+		a.AutomaticEffective = settings.Enabled && a.Enabled && a.ManualEnabled && !a.workspaceDeactivated && settings.ChannelEnabled(a.Channel) && intelligenceRuleAllowsAutomatic(settings, *a, rule) && a.ConfigError == "" && (a.BlockedCredentialGeneration == nil || *a.BlockedCredentialGeneration != a.CredentialGeneration)
 		if !a.AutomaticEffective {
 			a.NextDueAt = nil
 		}

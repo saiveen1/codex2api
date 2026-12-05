@@ -133,12 +133,18 @@ func TestIntelligenceBoundProxyFailureNeverFallsBack(t *testing.T) {
 }
 
 func TestIntelligenceCredentialRejected(t *testing.T) {
-	for _, raw := range []string{`{"error":{"code":"token_revoked"}}`, `{"response":{"error":{"code":"account_deactivated"}}}`} {
+	for _, raw := range []string{
+		`{"error":{"code":"token_revoked"}}`,
+		`{"response":{"error":{"code":"account_deactivated"}}}`,
+		`{"detail":{"code":"deactivated_workspace"}}`,
+		`{"code":"workspace_deactivated"}`,
+		`{"response":{"status_details":{"error":{"code":"deactivated_workspace"}}}}`,
+	} {
 		if !intelligenceCredentialRejected([]byte(raw)) {
 			t.Fatal(raw)
 		}
 	}
-	for _, raw := range []string{`{"error":{"code":"server_error"}}`, `{"error":{"code":"token_expired"}}`, `{"output":"token_revoked"}`, `invalid JSON`} {
+	for _, raw := range []string{`{"error":{"code":"server_error"}}`, `{"error":{"code":"token_expired"}}`, `{"output":"token_revoked"}`, `{"detail":{"message":"deactivated_workspace"}}`, `invalid JSON`} {
 		if intelligenceCredentialRejected([]byte(raw)) {
 			t.Fatal("transient or generated text blocked credentials", raw)
 		}

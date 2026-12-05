@@ -540,9 +540,9 @@ func readIntelligenceStream(body io.Reader, claude bool) (result intelligenceExe
 }
 
 func intelligenceCredentialRejected(payload []byte) bool {
-	for _, path := range []string{"error.code", "response.error.code"} {
+	for _, path := range []string{"error.code", "detail.code", "code", "response.error.code", "response.status_details.error.code"} {
 		switch gjson.GetBytes(payload, path).String() {
-		case "token_revoked", "account_deactivated", "workspace_deactivated", "organization_deactivated":
+		case "token_revoked", "account_deactivated", "workspace_deactivated", "deactivated_workspace", "organization_deactivated":
 			return true
 		}
 	}

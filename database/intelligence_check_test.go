@@ -362,6 +362,7 @@ func TestIntelligenceCheckPostgres(t *testing.T) {
 	t.Run("independent_policy", TestIntelligenceCheckIndependentPolicy)
 	t.Run("narrow_scope", TestIntelligenceCheckNarrowScopeClearsQueuedFallback)
 	t.Run("normal_only", TestIntelligenceCheckNormalOnlyRule)
+	t.Run("workspace_deactivated", TestIntelligenceCheckSkipsDeactivatedWorkspace)
 	for name, run := range map[string]func(*testing.T){"source_backlog": TestIntelligenceChannelSwitchesClaimBacklog, "source_models": TestIntelligenceChannelSwitchesModelsRefreshAndClear, "source_precedence": TestIntelligenceChannelSwitchesSourcePrecedence, "source_auth_fence": TestIntelligenceChannelSwitchesAntigravityCredentialFence, "source_switches": TestIntelligenceChannelSwitchesFilterBeforeLimitAndClaim, "source_legacy": TestIntelligenceChannelSwitchesLegacySaveAndManualOverride, "source_defaults": TestIntelligenceChannelSwitchesNewAccountDefaults, "source_target": TestIntelligenceChannelSwitchesDisabledSourceDoesNotConflictWithTarget, "adaptive_lifecycle": TestIntelligenceCheckAdaptiveLifecycle, "adaptive_credentials": TestIntelligenceCheckAdaptiveCredentialFence, "adaptive_legacy": TestIntelligenceCheckAdaptiveLegacySettings, "new_defaults": TestIntelligenceCheckNewAccountDefaults, "concurrent_defaults": TestIntelligenceCheckNewAccountConcurrentSettings, "default_upgrade": TestIntelligenceCheckDefaultTriggerUpgrade, "conflict_batches": TestIntelligenceCheckTargetConflictBatches, "missing_default_target": TestIntelligenceCheckNewAccountWithMissingTarget, "settings": TestIntelligenceCheckSettingsAndMigration, "claims": TestIntelligenceCheckClaimDedupLeaseAndRetention, "ownership": TestIntelligenceCheckOwnershipManualAndConfig, "groups": TestIntelligenceCheckRestoreSurvivingGroups, "metadata": TestIntelligenceCheckSchedulerMetadataManualOverride, "due": TestIntelligenceCheckDueFiltersBarsAndDisabledPause, "queue": TestIntelligenceCheckDisabledAutomaticQueueDoesNotBlockManual, "stale_expiry": TestIntelligenceCheckExpiredOldConfigDoesNotOverwriteNewState, "promote": TestIntelligenceCheckManualPromotesExistingAutomaticQueue, "manual_groups": TestIntelligenceCheckManualGroupOwnershipIntents, "targets": TestIntelligenceCheckTargetCompatibilityPreflight, "claude_effort": TestIntelligenceCheckClaudeSnapshotEffort, "rotation": TestIntelligenceCheckQuestionRotationAfterDisablingEarlierQuestion, "restore_channel": TestIntelligenceCheckRestoreSkipsChangedGroupChannel, "pending_recovery": TestIntelligenceCheckPendingRecoveryIgnoresNewTargetRemoval, "invalid_claim": TestIntelligenceCheckClaimRejectsRemovedTargetBeforeSending, "legacy_groups": TestIntelligenceCheckRestorePreservesUnchangedLegacyMixedGroup, "snapshot_size": TestIntelligenceCheckRunSnapshotOmitsUnrelatedQuestionBank, "claim_refresh": TestIntelligenceCheckClaimRefreshesQueuedAndBusySnapshots, "bars_alloc": TestIntelligenceCheckBarsAvoidHistoryBodyAllocations, "bars_active": TestIntelligenceCheckBarsTrackActiveRun, "bars_disabled_automatic": TestIntelligenceCheckBarsAllowManualAfterDisablingAutomatic, "disabled_account": TestIntelligenceCheckAutomaticSkipsManuallyDisabledAccounts, "quota_hold": TestIntelligenceCheckQuotaHoldPostponesAutomaticChecks, "quota_hold_bar": TestIntelligenceCheckQuotaHoldBarFollowsAutomaticChecks} {
 		t.Run(name, run)
 	}
@@ -389,6 +390,69 @@ func TestIntelligenceCheckDisabledAutomaticQueueDoesNotBlockManual(t *testing.T)
 		t.Fatalf("manual task blocked by disabled automatic queue: %+v %v", r, e)
 	}
 }
+func TestIntelligenceCheckSkipsDeactivatedWorkspace(t *testing.T) {
+	db := intelligenceDB(t)
+	ctx, now := context.Background(), time.Now().UTC()
+	s, err := db.GetIntelligenceCheckSettings(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	group, err := db.CreateAccountGroup(ctx, "workspace detection", "", "", 0, 0, sql.NullInt64{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Enabled = true
+	s.Rules = []ic.Rule{{ID: "codex", Name: "Codex", Channel: "codex", GroupID: group, Automatic: true}}
+	if _, err = db.SaveIntelligenceCheckSettings(ctx, s); err != nil {
+		t.Fatal(err)
+	}
+	probe, linked, other := intelligenceAccount(t, db), intelligenceAccount(t, db), intelligenceAccount(t, db)
+	for _, id := range []int64{probe, linked, other} {
+		if err = db.SetAccountGroups(ctx, id, []int64{group}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err = db.SetError(ctx, probe, `WHAM 用量探针返回 402: {"detail": {"code": "workspace_deactivated"}}`); err != nil {
+		t.Fatal(err)
+	}
+	if err = db.SetError(ctx, other, `上游返回 402: {"detail":{"code":"deactivatedXworkspace"}}`); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := db.EnqueueDueIntelligenceChecks(ctx, now, 10); err != nil || n != 2 {
+		t.Fatalf("expected only linked and unrelated accounts queued: %d, %v", n, err)
+	}
+	if err = db.SetError(ctx, linked, "上游返回: deactivated_workspace（工作区联动，由账号 1 触发）"); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []int64{probe, linked} {
+		rows, _, err := db.ListIntelligenceCheckAccounts(ctx, IntelligenceCheckAccountFilter{AccountID: id})
+		if err != nil || len(rows) != 1 || !rows[0].Enabled || rows[0].AutomaticEffective || rows[0].NextDueAt != nil {
+			t.Fatalf("account %d: expected retained opt-in with no schedule: %+v, %v", id, rows, err)
+		}
+	}
+	bars, err := db.IntelligenceCheckBars(ctx, []int64{probe, linked})
+	if err != nil || len(bars) != 2 || bars[probe].NextDueAt != nil || bars[linked].NextDueAt != nil || bars[linked].ActiveRunID != 0 {
+		t.Fatalf("stopped accounts showed an automatic schedule: %+v, %v", bars, err)
+	}
+	participants, n, err := db.ListIntelligenceRuleParticipants(ctx, "codex", 0, 10, now, false, IntelligenceCheckPreflight{})
+	if err != nil || n != 1 || len(participants) != 1 || participants[0].AccountID != other {
+		t.Fatalf("expected only the unrelated error in preview: %+v, %d, %v", participants, n, err)
+	}
+	if r, err := db.ClaimIntelligenceCheck(ctx, "worker", now, time.Minute); err != nil || r == nil || r.AccountID != other {
+		t.Fatalf("expected only the unrelated error to be claimed: %+v, %v", r, err)
+	}
+	if r, err := db.ClaimIntelligenceCheck(ctx, "worker", now, time.Minute); err != nil || r != nil {
+		t.Fatalf("workspace-deactivated task was claimable: %+v, %v", r, err)
+	}
+	manual, err := db.EnqueueIntelligenceChecks(ctx, []int64{linked}, now)
+	if err != nil || len(manual) != 1 {
+		t.Fatal(manual, err)
+	}
+	if r, err := db.ClaimIntelligenceCheck(ctx, "worker", now, time.Minute); err != nil || r == nil || r.ID != manual[0] || r.Source != "manual" {
+		t.Fatalf("manual check did not bypass the automatic gate: %+v, %v", r, err)
+	}
+}
+
 func TestIntelligenceCheckAutomaticSkipsManuallyDisabledAccounts(t *testing.T) {
 	db := intelligenceDB(t)
 	ctx := context.Background()

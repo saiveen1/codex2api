@@ -457,7 +457,7 @@ func (db *DB) ClaimIntelligenceCheck(ctx context.Context, owner string, now time
 			}
 			policy, rule := a.resolve(s)
 			a.RuleID, a.RuleName = rule.ID, rule.Name
-			if r.Source == "automatic" && (!s.Enabled || !a.Enabled || !a.ManualEnabled || !s.ChannelEnabled(a.Channel) || !intelligenceRuleAllowsAutomatic(s, a, rule)) {
+			if r.Source == "automatic" && (!s.Enabled || !a.Enabled || !a.ManualEnabled || a.workspaceDeactivated || !s.ChannelEnabled(a.Channel) || !intelligenceRuleAllowsAutomatic(s, a, rule)) {
 				continue
 			}
 			fresh, snapshotErr := r, error(nil)
@@ -920,7 +920,7 @@ func (db *DB) IntelligenceCheckBars(ctx context.Context, ids []int64) (map[int64
 		automaticEnabled = `json_extract(config_json,'$.enabled')`
 	}
 	active := `r.status='running' OR (r.status='queued' AND (` + db.intelligenceJSONField("source") + `='manual' OR (` + db.intelligenceAutomaticSQL("acc", "a") + ` AND (SELECT ` + automaticEnabled + ` FROM intelligence_check_settings WHERE id=1))))`
-	rows, err := db.conn.QueryContext(ctx, `SELECT a.account_id,a.enabled,a.quality_paused,a.state_json,a.next_due_ms,COALESCE(acc.credential_generation,1),(COALESCE(acc.enabled,TRUE) AND (SELECT `+automaticEnabled+` AND `+db.intelligenceSourceEnabledSQL("acc", "cfg")+` AND `+db.intelligenceRuleAutomaticSQL("acc", "a", "cfg")+` FROM intelligence_check_settings cfg WHERE id=1)),COALESCE(r.id,0),COALESCE(r.status,'') FROM intelligence_check_accounts a JOIN accounts acc ON acc.id=a.account_id LEFT JOIN intelligence_check_runs r ON r.account_id=a.account_id AND r.status IN ('queued','running') AND (`+active+`) WHERE a.account_id IN (`+ph+`)`, args...)
+	rows, err := db.conn.QueryContext(ctx, `SELECT a.account_id,a.enabled,a.quality_paused,a.state_json,a.next_due_ms,COALESCE(acc.credential_generation,1),(COALESCE(acc.enabled,TRUE) AND NOT `+intelligenceWorkspaceDeactivatedSQL("acc")+` AND (SELECT `+automaticEnabled+` AND `+db.intelligenceSourceEnabledSQL("acc", "cfg")+` AND `+db.intelligenceRuleAutomaticSQL("acc", "a", "cfg")+` FROM intelligence_check_settings cfg WHERE id=1)),COALESCE(r.id,0),COALESCE(r.status,'') FROM intelligence_check_accounts a JOIN accounts acc ON acc.id=a.account_id LEFT JOIN intelligence_check_runs r ON r.account_id=a.account_id AND r.status IN ('queued','running') AND (`+active+`) WHERE a.account_id IN (`+ph+`)`, args...)
 	if err != nil {
 		return nil, err
 	}
