@@ -127,6 +127,77 @@ export function getDiagnosticError(event: DiagnosticRecord): DiagnosticRecord | 
   return diagnosticRecord(event.error) ?? diagnosticRecord(diagnosticRecord(event.attempt)?.error)
 }
 
+const messageClassLabels: Record<string, string> = {
+  generic_bad_request: '通用错误说明，具体原因未知',
+  web_search_requires_higher_reasoning_effort: 'web_search 不能与 reasoning.effort=minimal 同用',
+  image_complexity_unsupported: '图像模型不支持该复杂度参数',
+  tool_choice_not_declared: '指定的工具选择未在工具列表中声明',
+  encrypted_content_rejected: '加密内容无法解密或解码',
+  context_length_exceeded: '上下文长度超限',
+  previous_response_not_found: '未找到前一响应',
+  unsupported_parameter: '参数不受支持',
+  missing_required_parameter: '缺少必填参数',
+  invalid_json: 'JSON 格式无效',
+  rate_limited: '请求受到速率限制',
+  insufficient_quota: '额度不足',
+  invalid_api_key: 'API Key 无效',
+  overloaded: '服务过载',
+  timeout: '请求超时',
+}
+
+export function diagnosticMessageClassLabel(value: unknown): string | undefined {
+  const key = diagnosticString(value)
+  return key && Object.prototype.hasOwnProperty.call(messageClassLabels, key) ? messageClassLabels[key] : undefined
+}
+
+const transportLabels: Record<string, string> = {
+  timeout: '连接超时', canceled: '连接已取消', dns: 'DNS 解析失败', tls: 'TLS 连接失败',
+  transport: '连接错误', eof: '连接意外断流', ws_busy_acquire: '网关 WS 连接等待超时',
+}
+
+export function diagnosticEventSummary(event: DiagnosticRecord): string | undefined {
+  const decision = getDispatchDecision(event)
+  if (decision) return `${decision.dispatch}：${decision.summary}`
+  if (event.stage === 'route_not_found') return `网关未匹配到路由：${[diagnosticString(event.method), diagnosticString(event.route_shape)].filter(Boolean).join(' ') || '路径未采集'}`
+  const error = getDiagnosticError(event)
+  const message = diagnosticMessageClassLabel(error?.message_class)
+  if (message) return `已记录的错误类型：${message}。`
+  const code = diagnosticString(error?.code)
+  if (code && code !== 'other') return `已记录的错误代码：${code}。`
+  const transport = diagnosticString(diagnosticRecord(event.attempt)?.transport)
+  if (transport && Object.prototype.hasOwnProperty.call(transportLabels, transport)) return `${transportLabels[transport]}；不能据此推断上游原因。`
+  if (event.schema === 2 && diagnosticString(event.summary)) return diagnosticString(event.summary)
+  switch (error?.detail) {
+    case 'generic': return '返回了通用错误说明，具体根因未知。'
+    case 'size_limit': return '错误详情受大小限制，仅保留安全元数据。'
+    case 'unstructured_omitted': return '非结构化错误内容已省略。'
+    case 'unavailable': return '没有可用错误详情；不能据此判断上游未提供内容。'
+    default: return undefined
+  }
+}
+
+export function diagnosticContextSummary(value?: string | null, fallback?: string | null): string {
+  const parsed = parseDiagnosticContext(value)
+  if (parsed.state === 'oversize') return '诊断上下文超过前端安全读取限制，未展开。'
+  if (parsed.state === 'invalid') return '诊断上下文格式无效，无法安全解析。'
+  if (parsed.state === 'legacy') return fallback?.trim() ? `${fallback.trim()} · 历史诊断证据未采集` : '历史诊断证据未采集。'
+  const summary = diagnosticEventSummary(parsed.event)
+  if (summary) return summary
+  return fallback?.trim() ? `${fallback.trim()} · 此记录未采集完整诊断证据` : '此记录未采集诊断错误证据。'
+}
+
+export function usageUserAgentEvidence(log: { client_user_agent?: string | null; upstream_user_agent?: string | null; upstream_ua_state?: string | null; user_agent_overridden?: boolean; diagnostic_context?: string | null }) {
+  const client = log.client_user_agent?.trim() || ''
+  const upstream = log.upstream_user_agent?.trim() || ''
+  const parsed = parseDiagnosticContext(log.diagnostic_context)
+  const state = log.upstream_ua_state ?? (parsed.state === 'valid' ? parsed.event.upstream_ua_state : undefined)
+  const upstreamLabel = state === 'explicit_empty' ? '明确无上游 UA'
+    : state === 'not_observed' ? '未观测上游 UA'
+    : upstream || (state === 'observed' ? '已观测，上游 UA 值未记录' : '历史未采集上游 UA')
+  const comparable = Boolean(client && upstream && state !== 'explicit_empty' && state !== 'not_observed')
+  return { client, clientLabel: client || '未记录客户端 UA（无法判断是否发送）', upstream, upstreamLabel, comparable, same: comparable && client === upstream, overridden: comparable && log.user_agent_overridden === true }
+}
+
 /** Explanations are deliberately evidence-limited and never infer a root cause from a generic status. */
 export function diagnosticErrorNotes(error?: DiagnosticRecord): string[] {
   if (!error) return ['未记录结构化错误证据；这不表示上游一定没有提供任何内容。']
@@ -137,6 +208,8 @@ export function diagnosticErrorNotes(error?: DiagnosticRecord): string[] {
   const detail = diagnosticString(error.detail)
   const messagePresent = diagnosticBoolean(error.message_present)
   const messageClass = diagnosticString(error.message_class)
+  const messageLabel = diagnosticMessageClassLabel(messageClass)
+  if (messageLabel) notes.push(`已记录的错误类型：${messageLabel}。`)
 
   switch (detail) {
     case 'generic':
@@ -329,16 +402,22 @@ export function usageDiagnosticStatus(
   const failure = (label: string) => ({ failed: true as const, label, httpStatus: diagnosticNumber(event?.downstream_http_status) ?? log.status_code })
   if (log.upstream_error_kind === 'ws_busy_acquire' || diagnosticRecord(event?.attempt)?.transport === 'ws_busy_acquire') return failure('网关 WS 连接等待超时')
   if (!event) return failure(parsed.state === 'legacy' ? '历史未采集' : '诊断详情不可读')
+  if (event.stage === 'route_not_found') return failure('网关未匹配到路由')
+  if (event.stage === 'panic') return failure('网关内部异常')
   const error = getDiagnosticError(event)
+  const decision = getDispatchDecision(event)
+  if (decision) return failure(`${decision.dispatch} · ${decision.decision.reason === 'no_available_account' && decision.counts.some(({ code }) => code === 'account_key_denied') ? '无符合授权的可用账号' : decision.label}`)
+  const messageLabel = diagnosticMessageClassLabel(error?.message_class)
+  if (messageLabel) return failure(messageLabel)
+  const transport = diagnosticString(diagnosticRecord(event.attempt)?.transport)
+  if (transport && Object.prototype.hasOwnProperty.call(transportLabels, transport)) return failure(transportLabels[transport])
   const stage = diagnosticString(event.stage)
   const source = diagnosticString(error?.source)
   const upstream = stage?.startsWith('upstream') || source?.startsWith('upstream')
-  const decision = getDispatchDecision(event)
-  if (decision) return failure(`${decision.dispatch} · ${decision.decision.reason === 'no_available_account' && decision.counts.some(({ code }) => code === 'account_key_denied') ? '无符合授权的可用账号' : decision.label}`)
   if (upstream) return failure(error?.detail === 'generic' ? '上游未提供可定位原因' : '上游请求失败')
   if (stage === 'dispatch') return failure('调度原因未采集')
   if (source === 'downstream_response' || source === 'websocket_gateway' || stage === 'local' || stage === 'local_or_gateway' || stage === 'websocket_local_or_gateway' || stage === 'authentication') {
     return failure('网关返回错误')
   }
-  return failure('失败来源未确认')
+  return failure(stage ? '已记录失败阶段，详见诊断' : '历史诊断证据未采集')
 }

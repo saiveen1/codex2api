@@ -170,11 +170,14 @@ func TestDiagnosticHTTP200StreamFailureRetainsSubmittedContext(t *testing.T) {
 func TestDiagnosticOldAttemptSnapshotKeepsOwnSubmittedContext(t *testing.T) {
 	installDiagnosticTestSink(t)
 	c := diagnosticTestContext()
+	attachUserAgentAudit(c)
+	RecordUpstreamUserAgent(c.Request.Context(), "first-upstream/1.0")
 	beginUpstreamTrace(c.Request.Context(), &auth.Account{DBID: 1}, "", true)(&http.Response{StatusCode: 200})
 	first := []byte(`{"input":"first PRIVATE_SENTINEL"}`)
 	RecordDiagnosticWebsocketRequest(c.Request.Context(), first)
 	noteDiagnosticStreamEvent(c.Request.Context(), "error", []byte(`{"error":{"code":"invalid_parameter","message":"PRIVATE_SENTINEL"}}`))
 	old := snapshotUpstreamTrace(c.Request.Context())
+	RecordUpstreamUserAgent(c.Request.Context(), "later-upstream/1.0")
 	beginUpstreamTrace(c.Request.Context(), &auth.Account{DBID: 2}, "", true)(&http.Response{StatusCode: 200})
 	RecordDiagnosticWebsocketRequest(c.Request.Context(), []byte(`{"input":"second PRIVATE_SENTINEL"}`))
 	input := &database.UsageLogInput{AccountID: 1, StatusCode: 400, UpstreamErrorKind: "continue_thinking_error"}
@@ -183,6 +186,9 @@ func TestDiagnosticOldAttemptSnapshotKeepsOwnSubmittedContext(t *testing.T) {
 	e := decodeUsageDiagnostic(t, input)
 	if e.AccountID != 1 || e.Attempt.Index != 1 || e.Attempt.Request == nil || e.Attempt.Request.Fingerprint != diagnosticFingerprint(string(first)) || e.Error.Code != "invalid_parameter" {
 		t.Fatal("later attempt replaced the held context")
+	}
+	if e.UpstreamUAState != "" {
+		t.Fatalf("held attempt unexpectedly claimed current UA evidence: %q", e.UpstreamUAState)
 	}
 }
 
@@ -235,6 +241,141 @@ func TestDiagnosticLocalRejectPersistedOnceWithoutBilling(t *testing.T) {
 				t.Fatal("local rejection lost origin")
 			}
 		})
+	}
+}
+
+func TestDiagnosticUsagePreservesUpstreamUAObservation(t *testing.T) {
+	installDiagnosticTestSink(t)
+	db, err := database.New("sqlite", filepath.Join(t.TempDir(), "ua-diagnostic.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	h := &Handler{db: db}
+	cases := []struct {
+		name, ua, state string
+		regular         bool
+	}{
+		{"gateway-observed", "provider/1.0", "observed", false},
+		{"gateway-empty", "", "explicit_empty", false},
+		{"gateway-not-observed", "", "not_observed", false},
+		{"normal-observed", "provider/1.0", "observed", true},
+		{"normal-empty", "", "explicit_empty", true},
+		{"normal-not-observed", "", "not_observed", true},
+	}
+	r := gin.New()
+	r.Use(RequestDiagnosticMiddleware(nil, db))
+	for _, tc := range cases {
+		r.POST("/v1/"+tc.name, func(c *gin.Context) {
+			attachUserAgentAudit(c)
+			var accountID int64
+			if tc.state != "not_observed" {
+				accountID = 1
+				out, err := http.NewRequestWithContext(c.Request.Context(), http.MethodPost, "http://provider.invalid", nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				out.Header.Set("User-Agent", tc.ua)
+				RecordUpstreamUserAgent(out.Context(), out.UserAgent())
+				client := &http.Client{Transport: diagnosticRoundTripper(func(req *http.Request) (*http.Response, error) {
+					if req.UserAgent() != tc.ua || len(req.Header.Values("User-Agent")) != 1 {
+						t.Fatal("outbound User-Agent did not match the recorded header")
+					}
+					return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: http.NoBody}, nil
+				})}
+				resp, err := doTracedUpstreamRequest(client, out, &auth.Account{DBID: accountID}, "")
+				if err != nil {
+					t.Fatal(err)
+				}
+				_ = resp.Body.Close()
+			}
+			c.Status(http.StatusServiceUnavailable)
+			if tc.regular {
+				h.logUsageForRequest(c, &database.UsageLogInput{AccountID: accountID, Endpoint: "/v1/" + tc.name, StatusCode: http.StatusServiceUnavailable})
+			}
+		})
+	}
+	requestIndex := make(map[string]int, len(cases))
+	for i, tc := range cases {
+		w := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/v1/"+tc.name, nil)
+		req.Header.Set("User-Agent", "client/1.0")
+		req.Header.Set("X-Upstream-User-Agent", "PRIVATE_SENTINEL")
+		r.ServeHTTP(w, req)
+		if w.Code != http.StatusServiceUnavailable {
+			t.Fatalf("%s: unexpected wire status %d", tc.name, w.Code)
+		}
+		requestIndex[w.Header().Get("X-Codex2API-Request-ID")] = i
+	}
+	db.FlushUsageLogs()
+	rows, err := db.ListRecentUsageLogs(context.Background(), 20)
+	if err != nil || len(rows) != len(cases) {
+		t.Fatalf("got %d rows for %d requests: %v", len(rows), len(cases), err)
+	}
+	for _, row := range rows {
+		i, ok := requestIndex[row.RequestID]
+		if !ok {
+			t.Fatalf("unexpected or duplicate request ID: %q", row.RequestID)
+		}
+		delete(requestIndex, row.RequestID)
+		tc := cases[i]
+		e := decodeUsageDiagnostic(t, &database.UsageLogInput{DiagnosticContext: row.DiagnosticContext})
+		if e.UpstreamUAState != tc.state || row.ClientUserAgent != "client/1.0" || row.UpstreamUserAgent != tc.ua || row.UserAgentOverridden != (tc.state != "not_observed") {
+			t.Fatalf("%s: state=%q client=%q upstream=%q override=%v", tc.name, e.UpstreamUAState, row.ClientUserAgent, row.UpstreamUserAgent, row.UserAgentOverridden)
+		}
+	}
+}
+
+func TestDiagnosticPanicKeepsOrdinaryUsageAndAddsUnbilledTerminalRow(t *testing.T) {
+	installDiagnosticTestSink(t)
+	db, err := database.New("sqlite", filepath.Join(t.TempDir(), "panic-diagnostic.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	h := &Handler{db: db}
+	r := gin.New()
+	r.Use(api.RecoveryMiddleware(), RequestDiagnosticMiddleware(nil, db))
+	r.POST("/v1/responses", func(c *gin.Context) {
+		h.logUsageForRequest(c, &database.UsageLogInput{StatusCode: http.StatusOK, Endpoint: "/v1/responses", TotalTokens: 12})
+		panic("late test panic")
+	})
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/v1/responses", nil))
+	db.FlushUsageLogs()
+	rows, err := db.ListRecentUsageLogs(context.Background(), 10)
+	if err != nil || len(rows) != 2 || w.Code != http.StatusInternalServerError {
+		t.Fatalf("got %d rows and HTTP %d: %v", len(rows), w.Code, err)
+	}
+	normalRows := 0
+	for _, row := range rows {
+		if row.RequestID != w.Header().Get("X-Codex2API-Request-ID") {
+			t.Fatalf("row lost request lineage: %+v", row)
+		}
+		if row.StatusCode == http.StatusOK && row.InternalReason == "" && row.TotalTokens == 12 {
+			normalRows++
+			continue
+		}
+		if row.StatusCode != http.StatusInternalServerError || row.InternalReason != "dispatch_terminal_diagnostic" || row.TotalTokens != 0 || row.AccountBilled != 0 || row.UserBilled != 0 || row.UpstreamErrorKind != "panic" {
+			t.Fatalf("unexpected panic usage row: %+v", row)
+		}
+	}
+	if normalRows != 1 {
+		t.Fatalf("ordinary usage was lost or duplicated: %d rows", normalRows)
+	}
+}
+
+func TestDiagnosticNestedRejectDoesNotInheritParentUA(t *testing.T) {
+	read := installDiagnosticTestSink(t)
+	c := diagnosticTestContext()
+	attachUserAgentAudit(c)
+	parentID := GatewayRequestID(c)
+	RecordUpstreamUserAgent(c.Request.Context(), "other-request/1.0")
+	resetUpstreamRequestTrace(c)
+	noteDiagnosticWSError(c, api.NewAPIError(api.ErrCodeInvalidParameter, "PRIVATE_SENTINEL", api.ErrorTypeInvalidRequest))
+	events := read()
+	if len(events) != 1 || events[0].UpstreamUAState != "not_observed" || events[0].ParentRequestID != parentID || events[0].RequestID == parentID || GatewayRequestID(c) != parentID {
+		t.Fatalf("diagnostic borrowed audit evidence or lost the access-log parent: %+v", events)
 	}
 }
 

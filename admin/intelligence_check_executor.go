@@ -185,7 +185,9 @@ func (h *Handler) executeIntelligenceModel(ctx context.Context, account *auth.Ac
 	timezone := account.Timezone
 	account.Mu().RUnlock()
 	start := time.Now()
-	statusCode := connectionTestTransportStatus
+	requestID := proxy.NewUpstreamSessionUUID()
+	var upstreamRequestID, providerCode, providerType string
+	statusCode := 0 // Set only after receiving an actual upstream response.
 	var resp *http.Response
 	var err error
 	defer func() {
@@ -202,7 +204,7 @@ func (h *Handler) executeIntelligenceModel(ctx context.Context, account *auth.Ac
 		result.Error = truncate(sanitizeCodexTestText(result.Error, secrets), 4096)
 		result.ResponseModel = truncate(sanitizeCodexTestText(result.ResponseModel, secrets), 256)
 		result.RequestedModel = model
-		result.EffectiveContext = map[string]string{"fingerprint_mode": fingerprint, "timezone": timezone, "proxy": "direct", "transport": "http", "attempts": strconv.Itoa(proxy.UpstreamAttemptCount(ctx))}
+		result.EffectiveContext = map[string]string{"request_id": requestID, "fingerprint_mode": fingerprint, "timezone": timezone, "proxy": "direct", "transport": "http", "attempts": strconv.Itoa(proxy.UpstreamAttemptCount(ctx))}
 		if proxyURL != "" {
 			result.EffectiveContext["proxy"] = "configured"
 		}
@@ -216,7 +218,22 @@ func (h *Handler) executeIntelligenceModel(ctx context.Context, account *auth.Ac
 		if effectiveModel == "" {
 			effectiveModel = model
 		}
-		h.logConnectionTestUsage(nil, account, connectionTestUsageInput{Reason: "intelligence_check", Endpoint: connectionTestEndpoint(account), Model: model, EffectiveModel: effectiveModel, ReasoningEffort: effort, StatusCode: statusCode, DurationMs: int(result.DurationMS), InputTokens: result.InputTokens, OutputTokens: result.OutputTokens, ReasoningTokens: result.ReasoningTokens, CachedTokens: result.CachedTokens, ErrorMessage: result.Error, ViaWebsocket: result.EffectiveContext["transport"] == "websocket"})
+		ua, uaKnown := result.EffectiveContext["user_agent"]
+		if len(result.terminalPayload) != 0 {
+			providerCode = gjson.GetBytes(result.terminalPayload, "response.error.code").String()
+			if providerCode == "" {
+				providerCode = gjson.GetBytes(result.terminalPayload, "error.code").String()
+			}
+			providerType = gjson.GetBytes(result.terminalPayload, "error.type").String()
+		}
+		h.logConnectionTestUsage(nil, account, connectionTestUsageInput{
+			RequestID: requestID, UpstreamRequestID: upstreamRequestID, UpstreamUA: ua, UpstreamUAKnown: uaKnown,
+			TransportErr: err, ProviderCode: providerCode, ProviderType: providerType,
+			Reason: "intelligence_check", Endpoint: connectionTestEndpoint(account), Model: model, EffectiveModel: effectiveModel,
+			ReasoningEffort: effort, StatusCode: statusCode, DurationMs: int(result.DurationMS), InputTokens: result.InputTokens,
+			OutputTokens: result.OutputTokens, ReasoningTokens: result.ReasoningTokens, CachedTokens: result.CachedTokens,
+			ErrorMessage: result.Error, ViaWebsocket: result.EffectiveContext["transport"] == "websocket",
+		})
 	}()
 	switch {
 	case claude:
@@ -236,8 +253,13 @@ func (h *Handler) executeIntelligenceModel(ctx context.Context, account *auth.Ac
 	}
 	defer resp.Body.Close()
 	statusCode = resp.StatusCode
+	if codexTestTransport(resp.Header) != "websocket" {
+		upstreamRequestID = truncate(sanitizeCodexTestText(codexTestRequestID(resp.Header, account), codexTestSecrets(account)), 128)
+	}
 	if resp.StatusCode != http.StatusOK {
 		raw, readErr := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+		providerCode = gjson.GetBytes(raw, "error.code").String()
+		providerType = gjson.GetBytes(raw, "error.type").String()
 		result.Error = fmt.Sprintf("上游返回 %d: %s", resp.StatusCode, truncate(string(raw), 4096))
 		result.CredentialRejected = resp.StatusCode == http.StatusUnauthorized || intelligenceCredentialRejected(raw)
 		result.modelUnsupported = readErr == nil && ctx.Err() == nil && !result.CredentialRejected && intelligenceModelUnsupported(resp.StatusCode, raw, model)

@@ -3914,6 +3914,7 @@ export interface UsageLog {
   client_ip: string
   client_user_agent: string
   upstream_user_agent: string
+  upstream_ua_state?: 'observed' | 'explicit_empty' | 'not_observed' | null
   user_agent_overridden: boolean
   turn_state_overridden?: boolean
   turn_state_rewrite_note?: string

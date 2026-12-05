@@ -2,8 +2,12 @@ package proxy
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -55,6 +59,11 @@ type diagnosticEvent struct {
 	ProxyID           int64                   `json:"proxy_id,omitempty"`
 	APIKeyID          int64                   `json:"api_key_id,omitempty"`
 	Endpoint          string                  `json:"endpoint,omitempty"`
+	Method            string                  `json:"method,omitempty"`
+	RouteMatch        string                  `json:"route_match,omitempty"`
+	RouteShape        string                  `json:"route_shape,omitempty"`
+	RouteFingerprint  string                  `json:"route_fingerprint,omitempty"`
+	UpstreamUAState   string                  `json:"upstream_ua_state,omitempty"`
 	ModelFingerprint  string                  `json:"model_fingerprint,omitempty"`
 	Attempt           diagnosticAttempt       `json:"attempt"`
 	UsageAttempt      int                     `json:"usage_attempt,omitempty"`
@@ -90,6 +99,128 @@ func diagnosticEndpoint(s string) string {
 		}
 	}
 	return "other"
+}
+
+const (
+	diagnosticRouteMatched   = "matched"
+	diagnosticRouteUnmatched = "unmatched"
+)
+
+// AccessLogMethod never writes an arbitrary, client-controlled method token.
+func AccessLogMethod(method string) string {
+	switch method {
+	case http.MethodGet, http.MethodHead, http.MethodPost, http.MethodPut, http.MethodPatch,
+		http.MethodDelete, http.MethodConnect, http.MethodOptions, http.MethodTrace:
+		return method
+	default:
+		return "OTHER"
+	}
+}
+
+// AccessLogRoute uses only the registered template or a redacted unmatched shape.
+func AccessLogRoute(c *gin.Context) string {
+	if route := c.FullPath(); route != "" {
+		return route
+	}
+	return safeUnmatchedRouteShape(c.Request.URL.Path)
+}
+
+func safeUnmatchedRouteShape(path string) string {
+	// These common unsupported endpoints are safe only as exact literals.
+	switch path {
+	case "/v1/usage", "/v1/.env":
+		return path
+	}
+	// Only literal, slash-delimited gateway prefixes may survive redaction.
+	// The list is ordered with children before their parents.
+	prefix := ""
+	for _, known := range []string{
+		"/backend-api/codex/responses", "/backend-api/codex/models", "/backend-api/codex",
+		"/v1/chat/completions", "/v1/responses", "/v1/messages", "/v1/images/jobs", "/v1/images", "/v1/videos", "/v1/models", "/v1/realtime", "/v1/live", "/v1",
+		"/v1beta/models", "/v1beta", "/chat/completions", "/responses", "/messages", "/images", "/videos", "/models", "/realtime", "/live",
+		"/api/admin", "/api", "/admin", "/key-usage", "/image-studio", "/account-portal",
+	} {
+		if path == known || (strings.HasPrefix(path, known) && path[len(known)] == '/') {
+			prefix = known
+			break
+		}
+	}
+	remaining := path[len(prefix):]
+	if remaining == "" {
+		if prefix == "" {
+			return "/"
+		}
+		return prefix
+	}
+	remaining = strings.TrimPrefix(remaining, "/")
+	shape := prefix
+	for i := 0; ; i++ {
+		if i == 6 {
+			if remaining == "billing" || strings.HasSuffix(remaining, "/billing") {
+				return shape + "/*/billing"
+			}
+			return shape + "/*"
+		}
+		segment, tail, more := strings.Cut(remaining, "/")
+		shape += "/"
+		if segment == "billing" && !more {
+			shape += "billing"
+		} else if segment != "" {
+			shape += ":segment"
+		}
+		if !more {
+			return shape
+		}
+		remaining = tail
+	}
+}
+
+// A process-local key groups repeated paths without exposing a digest that can
+// be used to guess low-entropy path segments offline. Query data is never input.
+var diagnosticRouteKey = []byte(rand.Text())
+
+func populateDiagnosticRoute(c *gin.Context, e *diagnosticEvent) {
+	e.Method = AccessLogMethod(c.Request.Method)
+	if route := c.FullPath(); route != "" {
+		e.RouteMatch, e.RouteShape = diagnosticRouteMatched, route
+		return
+	}
+	e.RouteMatch = diagnosticRouteUnmatched
+	path := c.Request.URL.Path
+	e.RouteShape = safeUnmatchedRouteShape(path)
+	if e.RouteShape != path || strings.Contains(e.RouteShape, ":segment") {
+		mac := hmac.New(sha256.New, diagnosticRouteKey)
+		_, _ = io.WriteString(mac, path)
+		e.RouteFingerprint = hex.EncodeToString(mac.Sum(nil)[:12])
+	}
+}
+
+func populateTerminalDiagnosticRoute(c *gin.Context, e *diagnosticEvent) {
+	populateDiagnosticRoute(c, e)
+	if e.RouteMatch == diagnosticRouteUnmatched {
+		e.Endpoint = e.RouteShape
+		return
+	}
+	e.Endpoint = diagnosticEndpoint(e.RouteShape)
+	if e.Endpoint == "other" {
+		// Some registered wildcard routes have a known, static alias.
+		e.Endpoint = diagnosticEndpoint(c.Request.URL.Path)
+		if e.Endpoint == "other" {
+			e.Endpoint = e.RouteShape
+		}
+	}
+}
+
+// GatewayRequestID is sourced from the server trace, not an HTTP header. A
+// multiplexed WebSocket turn uses its connection's ID in the access log.
+func GatewayRequestID(c *gin.Context) string {
+	if a := upstreamTraceFromContext(c.Request.Context()); a != nil {
+		if a.parentRequestID != "" {
+			return a.parentRequestID
+		}
+		return a.requestID
+	}
+	return ""
 }
 
 func diagnosticBase(ctx context.Context, event, stage string) diagnosticEvent {
@@ -207,9 +338,10 @@ func logUsageDiagnostic(c *gin.Context, input *database.UsageLogInput) {
 	}
 	currentAttempt := 0
 	var promptCache *diagnosticPromptCache
+	currentAccount := int64(0)
 	if a.current != nil {
-		currentAttempt = a.current.diagnostic.Index
-		if !input.HiddenContinuationRound && input.TraceAttemptIndex == currentAttempt && a.current.accountID == input.AccountID {
+		currentAttempt, currentAccount = a.current.diagnostic.Index, a.current.accountID
+		if !input.HiddenContinuationRound && input.TraceAttemptIndex == currentAttempt && currentAccount == input.AccountID {
 			promptCache = a.current.diagnostic.PromptCache
 		}
 	}
@@ -249,6 +381,16 @@ func logUsageDiagnostic(c *gin.Context, input *database.UsageLogInput) {
 	e.UpstreamRequestID = diagnosticID(input.UpstreamRequestID)
 	e.AccountID, e.ProxyID, e.APIKeyID = input.AccountID, input.UpstreamProxyID, input.APIKeyID
 	e.Endpoint = diagnosticEndpoint(input.Endpoint)
+	if c.FullPath() != "" {
+		populateDiagnosticRoute(c, &e)
+	}
+	// Hidden rounds and detached snapshots may not carry an audited UA that
+	// belongs to that row; leave the state absent rather than guessing.
+	if !input.HiddenContinuationRound && input.RequestID == a.requestID && input.TraceAttemptIndex == currentAttempt && input.AccountID == currentAccount {
+		if ua, state := requestDiagnosticUpstreamUA(c, e); ua == input.UpstreamUserAgent && (state != "not_observed" || !input.UserAgentOverridden) {
+			e.UpstreamUAState = state
+		}
+	}
 	e.ModelFingerprint = diagnosticFingerprint(input.Model)
 	e.UsageAttempt, e.RetryScheduled = input.AttemptIndex, input.IsRetryAttempt
 	e.HTTPStatus, e.OutcomeStatus = c.Writer.Status(), input.StatusCode
@@ -316,11 +458,20 @@ func (w *diagnosticResponseWriter) WriteString(s string) (int, error) {
 	return n, err
 }
 
-// RequestDiagnosticMiddleware precedes body limits and rate limiting, but excludes admin/UI routes.
+// RequestDiagnosticMiddleware precedes body limits and rate limiting. Only
+// gateway API paths are eligible for usage rows; generic scans only get an access log.
 func RequestDiagnosticMiddleware(store *auth.Store, databases ...*database.DB) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		path := c.Request.URL.Path
-		if strings.HasPrefix(path, "/v1/") || strings.HasPrefix(path, "/v1beta/") || strings.HasPrefix(path, "/backend-api/codex/") || diagnosticEndpoint(path) != "other" {
+		apiPath := strings.HasPrefix(path, "/v1/") || strings.HasPrefix(path, "/v1beta/") ||
+			strings.HasPrefix(path, "/backend-api/codex/") || diagnosticEndpoint(path) != "other"
+		if !apiPath && c.FullPath() == "" {
+			switch path {
+			case "/v1", "/v1beta", "/backend-api/codex":
+				apiPath = true
+			}
+		}
+		if apiPath {
 			attachUpstreamTrace(c, store)
 			if len(databases) > 0 {
 				a := upstreamTraceFromContext(c.Request.Context())
@@ -342,9 +493,17 @@ func beginRequestDiagnostic(c *gin.Context) func() {
 	return func() {
 		if recovered := recover(); recovered != nil {
 			e := diagnosticBase(c.Request.Context(), "request_end", "panic")
-			e.Outcome, e.OutcomeStatus = "failure", 500
-			writeDiagnosticEvent(e)
-			persistDiagnosticOnlyUsage(c, e)
+			populateTerminalDiagnosticRoute(c, &e)
+			e.Outcome, e.OutcomeStatus = "failure", http.StatusInternalServerError
+			e.HTTPStatus = http.StatusInternalServerError
+			if c.Writer.Written() {
+				e.HTTPStatus = c.Writer.Status()
+			}
+			if a := upstreamTraceFromContext(c.Request.Context()); a != nil {
+				e.DurationMs = time.Since(a.started).Milliseconds()
+			}
+			c.Set(AccessLogStatusContextKey, e.OutcomeStatus)
+			recordTerminalDiagnostic(c, e)
 			panic(recovered)
 		}
 		finishRequestDiagnostic(c, writer.errorBody, writer.overflow)
@@ -368,13 +527,12 @@ func finishRequestDiagnostic(c *gin.Context, errorBody []byte, overflow bool) {
 		return
 	}
 	e := diagnosticBase(c.Request.Context(), "request_end", "completion")
-	e.Endpoint = diagnosticEndpoint(c.FullPath())
-	if e.Endpoint == "other" {
-		e.Endpoint = diagnosticEndpoint(c.Request.URL.Path)
-	}
+	populateTerminalDiagnosticRoute(c, &e)
 	e.HTTPStatus, e.OutcomeStatus = status, outcome
 	e.DurationMs = time.Since(started).Milliseconds()
-	e.Request = diagnosticIngress(c)
+	if e.RouteMatch == diagnosticRouteMatched {
+		e.Request = diagnosticIngress(c)
+	}
 	e.Error = summarizeDiagnosticError(errorBody)
 	e.Error.Source = "downstream_response"
 	if e.Request != nil {
@@ -424,8 +582,10 @@ func finishRequestDiagnostic(c *gin.Context, errorBody []byte, overflow bool) {
 			e.Error.Detail = "classified"
 		}
 	}
-	writeDiagnosticEvent(e)
-	persistDiagnosticOnlyUsage(c, e)
+	if status == http.StatusNotFound && e.RouteMatch == diagnosticRouteUnmatched {
+		e.Stage = "route_not_found"
+	}
+	recordTerminalDiagnostic(c, e)
 }
 
 func noteDiagnosticWSError(c *gin.Context, err *api.APIError) {
@@ -442,6 +602,7 @@ func noteDiagnosticWSError(c *gin.Context, err *api.APIError) {
 	a.diagnosticOutcome = api.HTTPStatusCode(err.Code)
 	a.mu.Unlock()
 	e := diagnosticBase(c.Request.Context(), "websocket_error", "websocket_local_or_gateway")
+	populateTerminalDiagnosticRoute(c, &e)
 	e.Websocket, e.Outcome, e.OutcomeStatus = true, "failure", api.HTTPStatusCode(err.Code)
 	body, _ := json.Marshal(map[string]any{"error": map[string]string{"code": string(err.Code), "type": string(err.Type)}})
 	e.Error = summarizeDiagnosticError(body)
@@ -452,8 +613,7 @@ func noteDiagnosticWSError(c *gin.Context, err *api.APIError) {
 	e.Error.Fingerprint = diagnosticFingerprint(string(err.Code) + "\x00" + err.Message)
 	e.Error.EvidenceTruncated = err.Details != nil
 	e.Request = diagnosticIngress(c)
-	writeDiagnosticEvent(e)
-	persistDiagnosticOnlyUsage(c, e)
+	recordTerminalDiagnostic(c, e)
 }
 
 // Legacy logs keep their format but no longer dump arbitrary structured bodies.

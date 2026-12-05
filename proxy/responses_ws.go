@@ -908,7 +908,7 @@ func (h *Handler) forwardResponsesWebSocketTurn(c *gin.Context, conn *websocket.
 				reqErr = firstTokenTimeoutError(currentFirstTokenTimeout())
 			}
 			kind := classifyTransportFailure(reqErr)
-			noteCodexSelectionRequestError(c, reqErr, kind, useWebsocket)
+			noteCodexSelectionRequestError(c, reqErr, kind, codexSelectionUsesWebsocket(account, useWebsocket))
 			if wsHTTPFallback.ForceHTTP() && !useWebsocket {
 				wsHTTPFallback.LogHTTPAttemptCompletion("/v1/responses", account.ID(), attempt+1, durationMs, 0, logStatusUpstreamStreamBreak)
 			}
@@ -978,12 +978,12 @@ func (h *Handler) forwardResponsesWebSocketTurn(c *gin.Context, conn *websocket.
 		}
 
 		if resp.StatusCode != http.StatusOK {
-			noteCodexSelectionFailure(c, resp.StatusCode, "upstream_http", useWebsocket)
 			ttftGuard.Stop()
 			if wsHTTPFallback.ForceHTTP() && !useWebsocket {
 				wsHTTPFallback.LogHTTPAttemptCompletion("/v1/responses", account.ID(), attempt+1, durationMs, 0, resp.StatusCode)
 			}
-			errBody, _ := io.ReadAll(io.LimitReader(resp.Body, maxUpstreamErrorBodyBytes))
+			errBody, errorReadErr := io.ReadAll(io.LimitReader(resp.Body, maxUpstreamErrorBodyBytes))
+			noteCodexSelectionHTTPFailure(c, resp.StatusCode, errBody, errorReadErr, codexSelectionUsesWebsocket(account, useWebsocket))
 			rememberContinuousRetryHTTPFailure(c.Request.Context(), resp, errBody)
 			resp.Body.Close()
 			if c.Request.Context().Err() != nil {
@@ -1541,7 +1541,7 @@ func (h *Handler) streamResponsesWSUpstream(
 	// 续链 id 失效且首包前拦下：账号无过错，不记失败也不解绑，交回外层降级重试。
 	if continuationNotFound && !contentTokenSeen && writeErr == nil && c.Request.Context().Err() == nil {
 		failure := classifyResponseFailedOutcome(terminalFailurePayload)
-		noteCodexSelectionFailure(c, failure.logStatusCode, failure.failureKind, viaWebsocket)
+		noteCodexSelectionStreamFailure(c, failure, resp.StatusCode, readErr, codexSelectionUsesWebsocket(account, viaWebsocket))
 		_ = wsReplay.Close()
 		ttftGuard.Stop()
 		resp.Body.Close()
@@ -1587,7 +1587,7 @@ func (h *Handler) streamResponsesWSUpstream(
 	}
 	outcome = OverlayGuardOutcome(outcome, reqGuard)
 	outcome = overlayContinuousRetryLocalFailure(outcome, readErr, writeErr)
-	noteCodexSelectionFailure(c, outcome.logStatusCode, outcome.failureKind, viaWebsocket)
+	noteCodexSelectionStreamFailure(c, outcome, resp.StatusCode, readErr, codexSelectionUsesWebsocket(account, viaWebsocket))
 	if fallbackLog != nil {
 		fallbackLog.LogHTTPAttemptCompletion("/v1/responses", account.ID(), fallbackAttempt, totalDuration, firstTokenMs, outcome.logStatusCode)
 	}

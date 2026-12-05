@@ -5632,7 +5632,7 @@ func (h *Handler) Responses(c *gin.Context) {
 				reqErr = firstTokenTimeoutError(currentFirstTokenTimeout())
 			}
 			kind := classifyTransportFailure(reqErr)
-			noteCodexSelectionRequestError(c, reqErr, kind, useWebsocket)
+			noteCodexSelectionRequestError(c, reqErr, kind, codexSelectionUsesWebsocket(account, useWebsocket))
 			if wsHTTPFallback.ForceHTTP() && !useWebsocket {
 				wsHTTPFallback.LogHTTPAttemptCompletion("/v1/responses", account.ID(), attempt+1, durationMs, 0, logStatusUpstreamStreamBreak)
 			}
@@ -5708,8 +5708,8 @@ func (h *Handler) Responses(c *gin.Context) {
 				wsHTTPFallback.LogHTTPAttemptCompletion("/v1/responses", account.ID(), attempt+1, durationMs, 0, resp.StatusCode)
 			}
 			retryAfter := normalizedRetryAfter(resp.Header.Get("Retry-After"))
-			errBody, _ := readUpstreamErrorBody(readCtx, resp.Body)
-			noteCodexSelectionFailure(c, resp.StatusCode, "upstream_http", useWebsocket)
+			errBody, errorReadErr := readUpstreamErrorBody(readCtx, resp.Body)
+			noteCodexSelectionHTTPFailure(c, resp.StatusCode, errBody, errorReadErr, codexSelectionUsesWebsocket(account, useWebsocket))
 			rememberContinuousRetryHTTPFailure(c.Request.Context(), resp, errBody)
 			resp.Body.Close()
 			markPinnedUpstreamResponse(c, resp)
@@ -6309,7 +6309,7 @@ func (h *Handler) Responses(c *gin.Context) {
 			}
 		}
 		outcome = overlayContinuousRetryLocalFailure(outcome, readErr, writeErr)
-		noteCodexSelectionFailure(c, outcome.logStatusCode, outcome.failureKind, useWebsocket)
+		noteCodexSelectionStreamFailure(c, outcome, resp.StatusCode, readErr, codexSelectionUsesWebsocket(account, useWebsocket))
 		if wsHTTPFallback.ForceHTTP() && !useWebsocket {
 			wsHTTPFallback.LogHTTPAttemptCompletion("/v1/responses", account.ID(), attempt+1, totalDuration, firstTokenMs, outcome.logStatusCode)
 		}
@@ -7145,8 +7145,8 @@ func (h *Handler) ResponsesCompact(c *gin.Context) {
 		}
 
 		if resp.StatusCode != http.StatusOK {
-			noteCodexSelectionFailure(c, resp.StatusCode, "upstream_http", false)
-			errBody, _ := readUpstreamErrorBody(c.Request.Context(), resp.Body)
+			errBody, errorReadErr := readUpstreamErrorBody(c.Request.Context(), resp.Body)
+			noteCodexSelectionHTTPFailure(c, resp.StatusCode, errBody, errorReadErr, false)
 			rememberContinuousRetryHTTPFailure(c.Request.Context(), resp, errBody)
 			resp.Body.Close()
 			if continuousRetryCommitExpired(c, continuousRetryProtocolResponses) {
@@ -7242,7 +7242,7 @@ func (h *Handler) ResponsesCompact(c *gin.Context) {
 			if kind == "" {
 				kind = "transport"
 			}
-			noteCodexSelectionFailure(c, http.StatusBadGateway, kind, false)
+			noteCodexSelectionResponseReadFailure(c, http.StatusBadGateway, resp.StatusCode, kind, readErr, compactViaResponses)
 			if retryable && shouldPenalizeTransportKind(kind) {
 				h.store.ReportRequestFailure(account, kind, time.Duration(totalDuration)*time.Millisecond)
 			}
@@ -7298,7 +7298,7 @@ func (h *Handler) ResponsesCompact(c *gin.Context) {
 			const eventType = "response.failed"
 			failureOutcome := classifyResponseFailedOutcome(compactFailedPayload)
 			failStatus := failureOutcome.logStatusCode
-			noteCodexSelectionFailure(c, failStatus, failureOutcome.failureKind, false)
+			noteCodexSelectionStreamFailure(c, failureOutcome, resp.StatusCode, nil, false)
 			errBody := responseFailedErrorBody(compactFailedPayload)
 
 			if !invalidEncryptedContentRetried && isInvalidEncryptedContentError(failStatus, errBody) {
@@ -7902,7 +7902,7 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 				reqErr = firstTokenTimeoutError(currentFirstTokenTimeout())
 			}
 			kind := classifyTransportFailure(reqErr)
-			noteCodexSelectionRequestError(c, reqErr, kind, useWebsocket)
+			noteCodexSelectionRequestError(c, reqErr, kind, codexSelectionUsesWebsocket(account, useWebsocket))
 			if wsHTTPFallback.ForceHTTP() && !useWebsocket {
 				wsHTTPFallback.LogHTTPAttemptCompletion("/v1/chat/completions", account.ID(), attempt+1, durationMs, 0, logStatusUpstreamStreamBreak)
 			}
@@ -7973,12 +7973,12 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 		}
 
 		if resp.StatusCode != http.StatusOK {
-			noteCodexSelectionFailure(c, resp.StatusCode, "upstream_http", useWebsocket)
 			ttftGuard.Stop()
 			if wsHTTPFallback.ForceHTTP() && !useWebsocket {
 				wsHTTPFallback.LogHTTPAttemptCompletion("/v1/chat/completions", account.ID(), attempt+1, durationMs, 0, resp.StatusCode)
 			}
-			errBody, _ := readUpstreamErrorBody(readCtx, resp.Body)
+			errBody, errorReadErr := readUpstreamErrorBody(readCtx, resp.Body)
+			noteCodexSelectionHTTPFailure(c, resp.StatusCode, errBody, errorReadErr, codexSelectionUsesWebsocket(account, useWebsocket))
 			rememberContinuousRetryHTTPFailure(c.Request.Context(), resp, errBody)
 			resp.Body.Close()
 			markPinnedUpstreamResponse(c, resp)
@@ -8516,7 +8516,7 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 			}
 		}
 		outcome = overlayContinuousRetryLocalFailure(outcome, readErr, writeErr)
-		noteCodexSelectionFailure(c, outcome.logStatusCode, outcome.failureKind, useWebsocket)
+		noteCodexSelectionStreamFailure(c, outcome, resp.StatusCode, readErr, codexSelectionUsesWebsocket(account, useWebsocket))
 		if wsHTTPFallback.ForceHTTP() && !useWebsocket {
 			wsHTTPFallback.LogHTTPAttemptCompletion("/v1/chat/completions", account.ID(), attempt+1, totalDuration, firstTokenMs, outcome.logStatusCode)
 		}

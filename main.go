@@ -497,10 +497,9 @@ func main() {
 	if err := configureTrustedProxies(r, cfg.TrustedProxies); err != nil {
 		log.Fatalf("配置可信代理失败: %v", err)
 	}
-	r.Use(api.RecoveryMiddleware())
+	configureRequestObservability(r, store, db)
 	r.Use(api.RequestContextMiddleware())
 	r.Use(api.VersionMiddleware())
-	r.Use(proxy.RequestDiagnosticMiddleware(store, db))
 	security.MaxRequestBodySize = cfg.MaxRequestBodySize
 	security.ConfigureRequestMemoryBudget(cfg.RequestMemoryBudgetBytes)
 	// 账号导入端点(multipart 文件上传)单独放宽体积上限,默认 200MB,可用
@@ -515,7 +514,6 @@ func main() {
 	}
 	configureRequestBodyMiddleware(r, int64(security.MaxRequestBodySize))
 	r.Use(api.SecurityHeadersMiddleware())
-	r.Use(loggerMiddleware())
 	r.Use(security.SecurityHeadersMiddleware())
 
 	// handler 不再接收 cfg.APIKeys
@@ -819,6 +817,12 @@ func configureTrustedProxies(r *gin.Engine, proxies []string) error {
 	return r.SetTrustedProxies(proxies)
 }
 
+func configureRequestObservability(r *gin.Engine, store *auth.Store, db *database.DB) {
+	// Access logging sees early middleware rejects and the recovered status;
+	// diagnostics unwind first to capture the panic as a terminal failure.
+	r.Use(loggerMiddleware(), api.RecoveryMiddleware(), proxy.RequestDiagnosticMiddleware(store, db))
+}
+
 // loggerMiddleware 简单日志中间件（增强版，支持敏感信息脱敏）
 func loggerMiddleware() gin.HandlerFunc {
 	return func(c *gin.Context) {
@@ -867,10 +871,14 @@ func loggerMiddleware() gin.HandlerFunc {
 			tagStr = " " + strings.Join(tags, " ")
 		}
 
+		if id := proxy.GatewayRequestID(c); id != "" {
+			tagStr += " request_id=" + id
+		}
+		method, route := proxy.AccessLogMethod(c.Request.Method), proxy.AccessLogRoute(c)
 		if emailStr != "" {
-			log.Printf("%s %s %d %v%s [%s] [%s]", c.Request.Method, c.Request.URL.Path, statusCode, latency, tagStr, emailStr, proxyStr)
+			log.Printf("%s %s %d %v%s [%s] [%s]", method, route, statusCode, latency, tagStr, emailStr, proxyStr)
 		} else {
-			log.Printf("%s %s %d %v%s", c.Request.Method, c.Request.URL.Path, statusCode, latency, tagStr)
+			log.Printf("%s %s %d %v%s", method, route, statusCode, latency, tagStr)
 		}
 	}
 }

@@ -103,6 +103,10 @@ func (h *Handler) TestConnection(c *gin.Context) {
 }
 
 func (h *Handler) testConnection(c *gin.Context, quality *qualityTestRequest) {
+	requestID := proxy.NewUpstreamSessionUUID()
+	c.Set(contextConnectionTestRequestID, requestID)
+	c.Header("X-Codex2API-Request-ID", requestID)
+	c.Request = c.Request.WithContext(proxy.WithUpstreamIdentityAudit(c.Request.Context()))
 	idStr := c.Param("id")
 	id, err := strconv.ParseInt(idStr, 10, 64)
 	if err != nil {

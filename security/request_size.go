@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 )
 
 const MaxPromptTaskClientBodySize = 512 << 10
@@ -34,7 +35,13 @@ func rejectRequestSize(c *gin.Context, limit, observed int64, stage string, lowe
 	if c.Request.ContentLength >= 0 {
 		declaredLength = &c.Request.ContentLength
 	}
-	requestID := boundedSizeMetadata(c.Writer.Header().Get("X-Request-ID"))
+	// X-Request-ID can echo an arbitrary client header. Use the server trace
+	// response header, or issue a local ID outside the API diagnostic middleware.
+	requestID := c.Writer.Header().Get("X-Codex2API-Request-ID")
+	if requestID == "" {
+		requestID = uuid.NewString()
+		c.Header("X-Codex2API-Request-ID", requestID)
+	}
 	encoding := strings.Join(parseContentEncodings(c.GetHeader("Content-Encoding")), ",")
 	if encoding == "" {
 		encoding = "identity"

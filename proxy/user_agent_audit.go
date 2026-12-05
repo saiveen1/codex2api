@@ -12,6 +12,7 @@ import (
 const maxUsageLogUserAgentLength = 2048
 
 type userAgentAuditContextKey struct{}
+type attemptUserAgentAuditContextKey struct{}
 
 type userAgentAudit struct {
 	mu                sync.RWMutex
@@ -38,9 +39,24 @@ func userAgentAuditFromContext(ctx context.Context) *userAgentAudit {
 	return audit
 }
 
+// A selection owns its UA observation even if an abandoned executor still
+// holds the previous attempt's context. The request-wide attempt count is unchanged.
+func withAttemptUserAgentAudit(ctx context.Context) context.Context {
+	return context.WithValue(ctx, attemptUserAgentAuditContextKey{}, &userAgentAudit{})
+}
+
+func upstreamUserAgentAuditTarget(ctx context.Context) *userAgentAudit {
+	if ctx != nil {
+		if audit, ok := ctx.Value(attemptUserAgentAuditContextKey{}).(*userAgentAudit); ok {
+			return audit
+		}
+	}
+	return userAgentAuditFromContext(ctx)
+}
+
 func resetUpstreamUserAgentAudit(ctx context.Context) {
 	resetUpstreamAttemptTrace(ctx)
-	if audit := userAgentAuditFromContext(ctx); audit != nil {
+	if audit := upstreamUserAgentAuditTarget(ctx); audit != nil {
 		audit.mu.Lock()
 		audit.upstreamUserAgent = ""
 		audit.upstreamKnown = false
@@ -52,7 +68,7 @@ func resetUpstreamUserAgentAudit(ctx context.Context) {
 // HTTP request or WebSocket handshake. An empty value is meaningful when the
 // WebSocket User-Agent has explicitly been disabled.
 func RecordUpstreamUserAgent(ctx context.Context, userAgent string) {
-	if audit := userAgentAuditFromContext(ctx); audit != nil {
+	if audit := upstreamUserAgentAuditTarget(ctx); audit != nil {
 		audit.mu.Lock()
 		audit.upstreamUserAgent = normalizeUsageLogUserAgent(userAgent)
 		audit.upstreamKnown = true
@@ -61,7 +77,7 @@ func RecordUpstreamUserAgent(ctx context.Context, userAgent string) {
 }
 
 func upstreamUserAgentAudit(ctx context.Context) (string, bool) {
-	audit := userAgentAuditFromContext(ctx)
+	audit := upstreamUserAgentAuditTarget(ctx)
 	if audit == nil {
 		return "", false
 	}
@@ -77,15 +93,41 @@ func attachUserAgentAudit(c *gin.Context) {
 	c.Request = c.Request.WithContext(withUserAgentAudit(c.Request.Context()))
 }
 
-func populateUserAgentMetaFromRequest(c *gin.Context, input *database.UsageLogInput) {
-	if c == nil || c.Request == nil || input == nil {
-		return
+type userAgentSnapshot struct {
+	client, upstream string
+	upstreamKnown    bool
+}
+
+func snapshotUserAgents(c *gin.Context) userAgentSnapshot {
+	if c == nil || c.Request == nil {
+		return userAgentSnapshot{}
 	}
-	clientUserAgent := normalizeUsageLogUserAgent(c.GetHeader("User-Agent"))
-	input.ClientUserAgent = clientUserAgent
-	if upstreamUserAgent, ok := upstreamUserAgentAudit(c.Request.Context()); ok {
-		input.UpstreamUserAgent = upstreamUserAgent
-		input.UserAgentOverridden = clientUserAgent != upstreamUserAgent
+	upstream, known := upstreamUserAgentAudit(c.Request.Context())
+	return userAgentSnapshot{client: normalizeUsageLogUserAgent(c.GetHeader("User-Agent")), upstream: upstream, upstreamKnown: known}
+}
+
+func (s userAgentSnapshot) upstreamState() string {
+	switch {
+	case !s.upstreamKnown:
+		return "not_observed"
+	case s.upstream == "":
+		return "explicit_empty"
+	default:
+		return "observed"
+	}
+}
+
+func (s userAgentSnapshot) apply(input *database.UsageLogInput) {
+	input.ClientUserAgent = s.client
+	if s.upstreamKnown {
+		input.UpstreamUserAgent = s.upstream
+		input.UserAgentOverridden = s.client != s.upstream
+	}
+}
+
+func populateUserAgentMetaFromRequest(c *gin.Context, input *database.UsageLogInput) {
+	if c != nil && c.Request != nil && input != nil {
+		snapshotUserAgents(c).apply(input)
 	}
 }
 

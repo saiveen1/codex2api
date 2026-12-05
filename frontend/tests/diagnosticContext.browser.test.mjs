@@ -33,7 +33,7 @@ before(async () => {
           const h = React.createElement;
           const content = window.__route ? h(Routes, null,
             h(Route, {path:'/usage', element:h(VisibleChannelsProvider, null, h(Usage))}),
-            h(Route, {path:'/api-keys', element:h(APIKeys)}),
+            h(Route, {path:'/api-keys', element:h(VisibleChannelsProvider, null, h(APIKeys))}),
             h(Route, {path:'/key-usage/:view', element:h(PublicUsage)})) : h('main', {style:{padding:16}},
             h('p', {id:'row-summary'}, diagnosticContextSummary(window.__log.diagnostic_context, window.__log.error_message)),
             h(DiagnosticDetailsButton, {log:window.__log}));

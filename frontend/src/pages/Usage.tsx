@@ -26,7 +26,7 @@ import { useToast } from '../hooks/useToast'
 import { DEFAULT_PAGE_SIZE_OPTIONS, usePersistedPageSize } from '../hooks/usePersistedPageSize'
 import type { APIKeyRow, ChartAggregation, OpsErrorSummary, SystemSettings, UsageAPIKeyStat, UsageEndpointStat, UsageLog, UsageModelStat, UsageStats, PromptFilterLog, PromptPolicyIncidentDetailResponse } from '../types'
 import { DiagnosticDetailsButton, ErrorAttemptBadges, diagnosticContextSummary } from '../components/DiagnosticDetailsDialog'
-import { usageDiagnosticStatus } from '../lib/diagnosticContext'
+import { usageDiagnosticStatus, usageUserAgentEvidence } from '../lib/diagnosticContext'
 import { cn, formatCompactEmail } from '../lib/utils'
 import { formatUsageClientIP, formatUsageNumber as formatTokens } from '../lib/usageFormat'
 import { buildModelShareData, formatSharePercent, type ModelShareMetric } from '../lib/usageInsights'
@@ -890,7 +890,7 @@ function UsageStatusCode({ log, diagnostic, onFilterStatus, onSearchRequest }: {
     } />}
   </span>
   return <DiagnosticDetailsButton log={log} onSearchRequest={onSearchRequest} trigger={
-    <button type="button" className={cn(triggerClass, 'flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5 py-1')} aria-label={`${code === 598 && log.internal_reason === 'dispatch_terminal_diagnostic' ? '内部尝试' : 'HTTP'} ${code}，${diagnostic.label}，查看诊断详情`} title={t('usage.statusErrorDetails')}>
+    <button type="button" className={cn(triggerClass, 'flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5 py-1')} aria-label={`${code === 598 || log.internal_reason === 'dispatch_terminal_diagnostic' ? '记录状态' : 'HTTP'} ${code}，${diagnostic.label}，查看诊断详情`} title={t('usage.statusErrorDetails')}>
       {badge}<span className="min-w-0 max-w-[12rem] whitespace-normal break-words text-[11px] font-medium leading-snug text-foreground">{diagnostic.label}</span>
     </button>
   } />
@@ -942,29 +942,16 @@ function UsageErrorSummaryCell({ log, mobile = false, showAction, onSearchReques
 
 function UserAgentCell({ log, mobile = false }: { log: UsageLog; mobile?: boolean }) {
   const { t } = useTranslation()
-  const clientUserAgent = log.client_user_agent?.trim() || ''
-  const upstreamUserAgent = log.upstream_user_agent?.trim() || ''
-  const hasAudit = Boolean(clientUserAgent || upstreamUserAgent || log.user_agent_overridden)
-  const upstreamLabel = upstreamUserAgent || (hasAudit ? t('usage.userAgentNotSent') : '-')
-  const statusLabel = !hasAudit
-    ? t('usage.userAgentNotRecorded')
-    : log.user_agent_overridden
-      ? t('usage.userAgentOverridden')
-      : t('usage.userAgentPreserved')
+  const ua = usageUserAgentEvidence(log)
+  const clientUserAgent = ua.client
+  const upstreamLabel = ua.upstreamLabel
+  const statusLabel = ua.overridden ? t('usage.userAgentOverridden') : ua.same ? t('usage.userAgentPreserved') : '未确认 UA 是否改写'
 
-  if (!hasAudit && !log.request_id && !log.upstream_request_id && !log.imagegen_request_id) {
-    return (
-      <div className="font-mono text-[11px] text-muted-foreground/45" title={t('usage.userAgentNotRecorded')}>
-        UA: -
-      </div>
-    )
-  }
-
-  const statusChip = hasAudit ? (
+  const statusChip = (ua.overridden || ua.same) ? (
     <Badge
       variant="outline"
       className={`ml-auto shrink-0 border-transparent px-1.5 py-0 text-[10px] font-semibold ${
-        log.user_agent_overridden
+        ua.overridden
           ? 'bg-amber-500/12 text-amber-700 dark:bg-amber-500/20 dark:text-amber-300'
           : 'bg-emerald-500/12 text-emerald-700 dark:bg-emerald-500/20 dark:text-emerald-300'
       }`}
@@ -973,7 +960,7 @@ function UserAgentCell({ log, mobile = false }: { log: UsageLog; mobile?: boolea
     </Badge>
   ) : null
   // 客户端与上游 UA 完全一致且未改写:合成一行(C=U),两行会重复同一串字符串白占行高。
-  const sameUA = !log.user_agent_overridden && Boolean(clientUserAgent) && clientUserAgent === upstreamUserAgent
+  const sameUA = !ua.overridden && ua.same
 
   const idLine = log.request_id ? (
     <div className="min-w-0 truncate text-muted-foreground" title={`Request ID: ${log.request_id}`}>
@@ -995,7 +982,7 @@ function UserAgentCell({ log, mobile = false }: { log: UsageLog; mobile?: boolea
       {idLine}
       <div className="flex min-w-0 items-center gap-1.5" title={t('usage.clientUserAgent')}>
         <span className="w-4 shrink-0 font-sans font-semibold text-muted-foreground">C</span>
-        <span className="min-w-0 truncate text-foreground/80">{clientUserAgent || '-'}</span>
+        <span className="min-w-0 truncate text-foreground/80">{ua.clientLabel}</span>
       </div>
       <div className="flex min-w-0 items-center gap-1.5" title={t('usage.upstreamUserAgent')}>
         <span className="w-4 shrink-0 font-sans font-semibold text-muted-foreground">U</span>
@@ -1010,7 +997,7 @@ function UserAgentCell({ log, mobile = false }: { log: UsageLog; mobile?: boolea
       <TooltipTrigger asChild>
         <div
           tabIndex={0}
-          aria-label={`${t('usage.clientUserAgent')}: ${clientUserAgent || '-'}; ${t('usage.upstreamUserAgent')}: ${upstreamLabel}; ${statusLabel}`}
+          aria-label={`${t('usage.clientUserAgent')}: ${ua.clientLabel}; ${t('usage.upstreamUserAgent')}: ${upstreamLabel}; ${statusLabel}`}
           className="cursor-help focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
         >
           {content}
@@ -1020,7 +1007,7 @@ function UserAgentCell({ log, mobile = false }: { log: UsageLog; mobile?: boolea
         <div className="space-y-2 text-xs">
           <div>
             <div className="font-semibold text-background/70">{t('usage.clientUserAgent')}</div>
-            <div className="mt-0.5 break-all font-mono leading-relaxed">{clientUserAgent || '-'}</div>
+            <div className="mt-0.5 break-all font-mono leading-relaxed">{ua.clientLabel}</div>
           </div>
           <div>
             <div className="font-semibold text-background/70">{t('usage.upstreamUserAgent')}</div>

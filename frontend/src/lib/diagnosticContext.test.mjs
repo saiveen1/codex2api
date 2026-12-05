@@ -16,6 +16,9 @@ import {
   getUsageResponseTiming,
   getSelectionReason,
   getWSBusyEvidence,
+  diagnosticContextSummary,
+  diagnosticEventSummary,
+  usageUserAgentEvidence,
 } from './diagnosticContext.ts'
 
 test('WS busy evidence is attempt-scoped; old or ordinary failures do not imply a detector', () => {
@@ -201,4 +204,34 @@ test('status reasons distinguish gateway decisions, generic upstream failures, S
   assert.equal(usageDiagnosticStatus(row(429, { stage: 'dispatch', decision: { reason: 'quota_exhausted', attempted: false } })).label, '未派发 · 额度耗尽')
   assert.deepEqual(usageDiagnosticStatus(row(200, { stage: 'upstream_stream', downstream_http_status: 200, outcome_status: 503, error: { source: 'upstream_stream', detail: 'generic' } })), { failed: true, label: '上游未提供可定位原因', httpStatus: 200 })
   assert.deepEqual(usageDiagnosticStatus(row(200, { outcome: 'success' })), { failed: false })
+})
+
+test('safe summaries prefer known evidence and identify selection-only history', () => {
+  const historical = JSON.stringify({ selection_reason: 'affinity' })
+  assert.match(diagnosticContextSummary(historical), /未采集/)
+  assert.match(diagnosticContextSummary(historical, 'legacy error'), /legacy error.*未采集/)
+  assert.match(usageDiagnosticStatus({ status_code: 500, diagnostic_context: historical }).label, /未采集/)
+  const event = { schema: 2, stage: 'upstream_http', summary: 'safe summary', error: { detail: 'structured', message_class: 'context_length_exceeded' } }
+  assert.match(diagnosticContextSummary(JSON.stringify(event), 'unsafe fallback'), /上下文长度超限/)
+  assert.match(diagnosticErrorNotes(event.error).join(' '), /上下文长度超限/)
+  assert.equal(usageDiagnosticStatus({ status_code: 400, diagnostic_context: JSON.stringify(event) }).label, '上下文长度超限')
+  assert.match(diagnosticEventSummary({ schema: 2, stage: 'upstream_transport', attempt: { transport: 'tls' } }), /TLS/)
+  assert.equal(diagnosticContextSummary(JSON.stringify({ schema: 2, summary: 'safe summary' }), 'fallback'), 'safe summary')
+  assert.match(diagnosticContextSummary('invalid'), /无效/)
+  assert.match(diagnosticEventSummary({ schema: 2, error: { code: 'invalid_request_error', message_class: 'web_search_requires_higher_reasoning_effort' } }), /web_search.*minimal/)
+  assert.match(diagnosticEventSummary({ schema: 2, stage: 'route_not_found', method: 'GET', route_shape: '/v1/usage' }), /GET \/v1\/usage/)
+})
+
+test('UA display distinguishes client empty, explicit upstream empty, unobserved and history', () => {
+  const base = { client_user_agent: '', upstream_user_agent: '' }
+  assert.match(usageUserAgentEvidence(base).clientLabel, /无法判断是否发送/)
+  assert.match(usageUserAgentEvidence({}).clientLabel, /无法判断是否发送/)
+  assert.equal(usageUserAgentEvidence(base).upstreamLabel, '历史未采集上游 UA')
+  assert.equal(usageUserAgentEvidence({ ...base, upstream_ua_state: 'explicit_empty' }).upstreamLabel, '明确无上游 UA')
+  assert.equal(usageUserAgentEvidence({ ...base, upstream_ua_state: 'not_observed' }).upstreamLabel, '未观测上游 UA')
+  assert.equal(usageUserAgentEvidence({ ...base, upstream_ua_state: 'observed' }).upstreamLabel, '已观测，上游 UA 值未记录')
+  assert.equal(usageUserAgentEvidence({ client_user_agent: 'C', upstream_user_agent: '', user_agent_overridden: true }).overridden, false)
+  assert.equal(usageUserAgentEvidence({ client_user_agent: 'C', upstream_user_agent: 'C' }).same, true)
+  assert.equal(usageUserAgentEvidence({ client_user_agent: 'C', upstream_user_agent: 'U', upstream_ua_state: 'not_observed' }).comparable, false)
+  assert.equal(usageUserAgentEvidence({ ...base, diagnostic_context: JSON.stringify({ upstream_ua_state: 'explicit_empty' }) }).upstreamLabel, '明确无上游 UA')
 })

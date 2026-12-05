@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"net/http"
 	"strings"
 
 	"github.com/codex2api/database"
@@ -31,6 +32,26 @@ func encodeUsageResponseTiming(timing *database.UsageResponseTiming, captureStat
 	return string(data)
 }
 
+func diagnosticRouteSummary(e diagnosticEvent) string {
+	if e.Method == "" || e.RouteShape == "" {
+		return ""
+	}
+	switch {
+	case e.Stage == "panic":
+		return fmt.Sprintf("Gateway panic · %s %s (HTTP %d)", e.Method, e.RouteShape, e.OutcomeStatus)
+	case e.Stage == "route_not_found":
+		return fmt.Sprintf("HTTP 404 · No route matched %s %s", e.Method, e.RouteShape)
+	case e.RouteMatch == diagnosticRouteUnmatched && e.OutcomeStatus >= 400:
+		prefix := fmt.Sprintf("HTTP %d on unmatched route · %s %s", e.OutcomeStatus, e.Method, e.RouteShape)
+		return diagnosticErrorSummaryWithPrefix(prefix, e.Error)
+	case e.RouteMatch == diagnosticRouteMatched && e.OutcomeStatus == http.StatusNotFound:
+		prefix := fmt.Sprintf("HTTP 404 on matched route · %s %s", e.Method, e.RouteShape)
+		return diagnosticErrorSummaryWithPrefix(prefix, e.Error)
+	default:
+		return ""
+	}
+}
+
 func encodeDiagnosticEvent(e diagnosticEvent) string {
 	e.Schema = 2
 	status := e.OutcomeStatus
@@ -40,6 +61,8 @@ func encodeDiagnosticEvent(e diagnosticEvent) string {
 	if e.Summary == "" {
 		if e.Outcome == "success" {
 			e.Summary = "Request recovered after an earlier failed attempt"
+		} else if routeSummary := diagnosticRouteSummary(e); routeSummary != "" {
+			e.Summary = routeSummary
 		} else if e.Attempt.Transport != "" {
 			e.Summary = e.Stage + " · " + e.Attempt.Transport + "; no provider explanation is inferred from a transport failure"
 		} else {
@@ -113,14 +136,44 @@ func saveDiagnosticUsageContext(input *database.UsageLogInput, e diagnosticEvent
 	writeDiagnostic(json.RawMessage(input.DiagnosticContext))
 }
 
+func requestDiagnosticUpstreamUA(c *gin.Context, e diagnosticEvent) (string, string) {
+	ctx := c.Request.Context()
+	a := upstreamTraceFromContext(ctx)
+	// A nested turn with no attempt cannot use a parent request's UA. For
+	// ordinary HTTP requests the per-request audit is authoritative.
+	if a == nil || a.requestID != e.RequestID || (a.parentRequestID != "" && e.Attempt.Index == 0) {
+		return "", "not_observed"
+	}
+	ua, observed := upstreamUserAgentAudit(ctx)
+	if !observed {
+		return "", "not_observed"
+	}
+	if ua == "" {
+		return "", "explicit_empty"
+	}
+	return ua, "observed"
+}
+
+func recordTerminalDiagnostic(c *gin.Context, e diagnosticEvent) {
+	ua, state := requestDiagnosticUpstreamUA(c, e)
+	e.UpstreamUAState = state
+	routeSummary := diagnosticRouteSummary(e)
+	if routeSummary != "" {
+		e.Summary = routeSummary
+	}
+	encoded := encodeDiagnosticEvent(e)
+	writeDiagnostic(json.RawMessage(encoded))
+	persistDiagnosticOnlyUsage(c, e, encoded, ua, routeSummary)
+}
+
 // Early rejects have no inference usage call. Store a zero-token, zero-billing row once,
 // using the existing bounded usage buffer/retention rather than a second unbounded log store.
-func persistDiagnosticOnlyUsage(c *gin.Context, e diagnosticEvent) {
+func persistDiagnosticOnlyUsage(c *gin.Context, e diagnosticEvent, encoded, ua, routeSummary string) {
 	a := upstreamTraceFromContext(c.Request.Context())
-	if a == nil || isModelCatalogRequest(c) || e.Outcome != "failure" || e.OutcomeStatus < 400 {
+	if a == nil || e.Outcome != "failure" || e.OutcomeStatus < 400 || (e.RouteMatch != diagnosticRouteUnmatched && isModelCatalogRequest(c)) {
 		return
 	}
-	terminal := e.Decision != nil && e.Event == "request_end"
+	terminal := e.Event == "request_end" && (e.Decision != nil || e.Stage == "panic")
 	a.mu.Lock()
 	db, logged := a.diagnosticDB, a.diagnosticUsageLogged
 	if db != nil && !logged {
@@ -130,16 +183,23 @@ func persistDiagnosticOnlyUsage(c *gin.Context, e diagnosticEvent) {
 	if db == nil || (logged && !terminal) {
 		return
 	}
+	if routeSummary == "" {
+		routeSummary = diagnosticErrorSummary(e.OutcomeStatus, e.Error)
+	}
+	clientUA := normalizeUsageLogUserAgent(c.Request.UserAgent())
 	input := &database.UsageLogInput{RequestID: e.RequestID, ParentRequestID: e.ParentRequestID, Endpoint: e.Endpoint,
 		StatusCode: e.OutcomeStatus, DurationMs: int(e.DurationMs), Stream: e.Stream, ViaWebsocket: e.Websocket,
-		UpstreamErrorKind: e.Stage, ErrorMessage: diagnosticErrorSummary(e.OutcomeStatus, e.Error), DiagnosticContext: encodeDiagnosticEvent(e)}
+		ClientUserAgent: clientUA, UpstreamUserAgent: ua, UserAgentOverridden: e.UpstreamUAState != "not_observed" && clientUA != ua,
+		UpstreamErrorKind: e.Stage, ErrorMessage: routeSummary, DiagnosticContext: encoded}
 	if d := e.Decision; d != nil {
 		input.Model, input.EffectiveModel, input.Channel = d.RequestedModel, d.EffectiveModel, d.Channel
 		input.InboundEndpoint = e.Endpoint
 		input.ErrorMessage, input.UpstreamErrorKind = "Gateway dispatch: "+d.Reason, d.Reason
-		if logged {
-			input.InternalReason = "dispatch_terminal_diagnostic"
-		}
+	}
+	if logged {
+		// This existing terminal marker excludes supplemental rows from request
+		// accounting; the normal row retains any billable usage.
+		input.InternalReason = "dispatch_terminal_diagnostic"
 	}
 	populateAPIKeyMetaFromContext(c, input)
 	populateClientIPFromRequest(c, input)

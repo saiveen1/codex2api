@@ -12,6 +12,7 @@ import (
 	"github.com/codex2api/auth"
 	"github.com/codex2api/database"
 	"github.com/gin-gonic/gin"
+	"github.com/tidwall/gjson"
 )
 
 func TestConnectionTestReasoningEffort(t *testing.T) {
@@ -77,6 +78,37 @@ func TestConnectionTestUsageFromClaudeAppliesCacheSemantics(t *testing.T) {
 	}
 }
 
+func TestProbeFailuresCorrelateOperatorAndIntelligenceRuns(t *testing.T) {
+	h, account, _ := newCodexDiagnosticsTestHandler(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Request-ID", "req_abcdef0123")
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = io.WriteString(w, `{"error":{"type":"permission_error","message":"permission denied"}}`)
+	})
+	h.db = newTestAdminDB(t)
+	w := serveCodexDiagnosticsTest(h)
+	manualID := w.Header().Get("X-Codex2API-Request-ID")
+	res := h.executeIntelligenceCheck(t.Context(), account, "gpt-4o-mini", "", "synthetic", true)
+	probeID := res.EffectiveContext["request_id"]
+	if manualID == "" || probeID == "" || probeID == manualID {
+		t.Fatalf("distinct request IDs missing: manual=%q probe=%q", manualID, probeID)
+	}
+	h.db.FlushUsageLogs()
+	rows, err := h.db.ListRecentUsageLogs(t.Context(), 4)
+	if err != nil || len(rows) != 2 {
+		t.Fatalf("probe rows=%d err=%v", len(rows), err)
+	}
+	want := map[string]string{manualID: internalReasonConnectionTest, probeID: "intelligence_check"}
+	for _, row := range rows {
+		if want[row.RequestID] != row.InternalReason || row.UpstreamRequestID != "req_abcdef0123" || row.StatusCode != 403 || gjson.Get(row.DiagnosticContext, "stage").String() != "upstream_http" {
+			t.Fatalf("probe correlation lost: %+v", row)
+		}
+		delete(want, row.RequestID)
+	}
+	if len(want) != 0 {
+		t.Fatalf("missing probe rows: %v", want)
+	}
+}
+
 func TestClaudeConnectionTestWritesInternalUsageLog(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	db := newTestAdminDB(t)
@@ -130,6 +162,9 @@ func TestClaudeConnectionTestWritesInternalUsageLog(t *testing.T) {
 			}
 			if got.Channel != database.UpstreamChannelClaude || got.Endpoint != "/v1/messages" || got.Model != "claude-haiku-4-5" || got.ReasoningEffort != "high" {
 				t.Fatalf("log identity = channel %q endpoint %q model %q effort %q", got.Channel, got.Endpoint, got.Model, got.ReasoningEffort)
+			}
+			if got.RequestID == "" || (tc.wantError && (gjson.Get(got.DiagnosticContext, "stage").String() != "upstream_http" || gjson.Get(got.DiagnosticContext, "error.type").String() != "rate_limit_error")) {
+				t.Fatalf("missing probe ID or rejection evidence: %q %s", got.RequestID, got.DiagnosticContext)
 			}
 			if got.ClientUserAgent != "codex2api-admin-test" || !got.Stream {
 				t.Fatalf("log metadata = ua %q stream %v", got.ClientUserAgent, got.Stream)

@@ -2,11 +2,13 @@ package admin
 
 import (
 	"context"
+	"log"
 	"strings"
 	"time"
 
 	"github.com/codex2api/auth"
 	"github.com/codex2api/database"
+	"github.com/codex2api/proxy"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
 )
@@ -22,10 +24,17 @@ const (
 	connectionTestTransportStatus = 598
 
 	contextConnectionTestLastError = "connection_test_last_error"
+	contextConnectionTestRequestID = "connection_test_request_id"
 )
 
 // connectionTestUsageInput 是探针收尾时从诊断对象抽出的记账字段。
 type connectionTestUsageInput struct {
+	RequestID         string
+	UpstreamUA        string
+	UpstreamUAKnown   bool
+	TransportErr      error
+	ProviderCode      string
+	ProviderType      string
 	Reason            string
 	Endpoint          string
 	Model             string
@@ -134,6 +143,7 @@ func connectionTestUsageFromCodex(d *codexTestDiagnostics, model string) connect
 	if d.ResponseModel != "" {
 		in.EffectiveModel = d.ResponseModel
 	}
+	in.ProviderCode, in.ProviderType = d.ErrorCode, d.ErrorType
 	in.ViaWebsocket = d.Transport == "websocket"
 	in.UpstreamRequestID = d.RequestID
 	if d.Usage != nil {
@@ -160,6 +170,7 @@ func connectionTestUsageFromClaude(d *claudeTestDiagnostics, model string) conne
 		in.EffectiveModel = d.ResponseModel
 	}
 	in.UpstreamRequestID = d.RequestID
+	in.ProviderType = d.ErrorType
 	if d.Usage == nil {
 		return in
 	}
@@ -190,13 +201,23 @@ func (h *Handler) logConnectionTestUsage(c *gin.Context, account *auth.Account, 
 		// HTTP 200 但流内失败(response.failed / error 事件 / 无输出),按流内错误归类。
 		in.UpstreamErrorKind = "stream_error"
 	}
+	observedHTTP := in.StatusCode
 	if in.StatusCode == 0 {
 		in.StatusCode = connectionTestTransportStatus
 	}
 	if in.DurationMs < 0 {
 		in.DurationMs = 0
 	}
+	if c != nil && c.Request != nil {
+		in.RequestID = c.GetString(contextConnectionTestRequestID)
+		in.UpstreamUA, in.UpstreamUAKnown = proxy.UpstreamIdentityAudit(c.Request.Context())
+	}
+	if in.RequestID == "" {
+		in.RequestID = proxy.NewUpstreamSessionUUID()
+	}
 	input := &database.UsageLogInput{
+		RequestID:            in.RequestID,
+		UpstreamUserAgent:    in.UpstreamUA,
 		AccountID:            account.ID(),
 		CredentialGeneration: account.GetCredentialGeneration(),
 		Channel:              usageChannelForAccount(account),
@@ -231,7 +252,10 @@ func (h *Handler) logConnectionTestUsage(c *gin.Context, account *auth.Account, 
 			input.ClientUserAgent = strings.TrimSpace(c.Request.UserAgent())
 		}
 	}
-	_ = h.db.InsertUsageLog(context.Background(), input)
+	proxy.AnnotateProbeFailure(input, observedHTTP, in.TransportErr, in.ProviderCode, in.ProviderType, in.UpstreamUAKnown)
+	if err := h.db.InsertUsageLog(context.Background(), input); err != nil {
+		log.Printf("failed to enqueue probe usage request_id=%s", input.RequestID)
+	}
 }
 
 // logConnectionTestTransportFailure 记录连上游前就失败的探针(拨号/代理/TLS 等)。
@@ -246,9 +270,9 @@ func (h *Handler) logConnectionTestTransportFailure(c *gin.Context, account *aut
 		Model:             model,
 		EffectiveModel:    model,
 		ReasoningEffort:   effort,
-		StatusCode:        connectionTestTransportStatus,
 		DurationMs:        int(max(int64(0), time.Since(start).Milliseconds())),
-		ErrorMessage:      msg,
+		ErrorMessage:      truncate(sanitizeCodexTestText(msg, codexTestSecrets(account)), 4096),
+		TransportErr:      err,
 		UpstreamErrorKind: "transport",
 	})
 }

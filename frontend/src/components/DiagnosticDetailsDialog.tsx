@@ -9,6 +9,8 @@ import {
   diagnosticBoolean,
   diagnosticCaptureExplanation,
   diagnosticErrorNotes,
+  diagnosticEventSummary,
+  diagnosticContextSummary,
   diagnosticIDs,
   diagnosticNumber,
   diagnosticRecord,
@@ -65,6 +67,9 @@ const enumLabels: Record<string, Record<string, string>> = {
     upstream_http: '上游 HTTP 拒绝 / upstream HTTP',
     upstream_stream: '流内失败 / upstream stream',
     upstream_transport: '连接失败 / upstream transport',
+    upstream_handshake: '上游握手失败 / upstream handshake',
+    upstream_response: '读取上游响应失败 / upstream response',
+    route_not_found: '未匹配网关路由 / route not found',
     local: '本地拒绝 / local',
     local_or_gateway: '本地或网关 / local or gateway',
     websocket_local_or_gateway: 'WebSocket 网关错误 / WS gateway',
@@ -86,6 +91,10 @@ const enumLabels: Record<string, Record<string, string>> = {
     tls: 'TLS 失败 / TLS',
     transport: '连接错误 / transport',
     eof: '意外断流 / EOF',
+    missing_terminal: '流结束但无终态', connection_reset: '对端重置连接', connection_refused: '连接被拒绝',
+    broken_pipe: '写入已关闭的连接', websocket_abnormal_close: 'WebSocket 异常关闭', websocket_policy_violation: 'WebSocket 策略关闭',
+    websocket_internal_error: 'WebSocket 服务端内部错误', websocket_read_limit: 'WebSocket 读取超过限制',
+    message_too_big: 'WebSocket 消息过大', sse_read_limit: 'SSE 读取超过限制', ws_busy_acquire: '等待网关 WS 连接超时',
     http: 'HTTP / http',
     websocket: 'WebSocket / websocket',
     ws: 'WebSocket / ws',
@@ -140,37 +149,7 @@ function asRecordList(value: unknown): DiagnosticRecord[] {
   return diagnosticArray(value).filter((item): item is DiagnosticRecord => diagnosticRecord(item) !== undefined)
 }
 
-function summaryFromEvent(event: DiagnosticRecord): string | undefined {
-  const dispatch = getDispatchDecision(event)
-  if (dispatch) return `${dispatch.dispatch}：${dispatch.summary}`
-  const summary = diagnosticString(event.summary)
-  if (summary) return summary
-  const error = getDiagnosticError(event)
-  const detail = diagnosticString(error?.detail)
-  if (detail === 'generic') return '上游返回了通用错误说明，具体根因未保存。'
-  if (detail === 'size_limit') return '错误详情受大小限制，仅保留安全元数据。'
-  if (detail === 'unstructured_omitted') return '上游非结构化错误内容已省略，保留了安全元数据。'
-  if (detail === 'unavailable') return '没有可用错误详情；不能据此判断上游未提供内容。'
-  return undefined
-}
-
-export function diagnosticContextSummary(
-  diagnosticContext?: string | null,
-  fallback?: string | null,
-): string {
-  const parsed = parseDiagnosticContext(diagnosticContext)
-  if (parsed.state === 'legacy') {
-    const legacy = '历史记录未采集诊断上下文，无法重建原始请求。'
-    return fallback?.trim() ? `${fallback.trim()} · ${legacy}` : legacy
-  }
-  if (parsed.state === 'oversize') {
-    return '诊断上下文超过前端安全读取限制，未展开。'
-  }
-  if (parsed.state === 'invalid') {
-    return '诊断上下文格式无效，无法安全解析。'
-  }
-  return summaryFromEvent(parsed.event) || fallback?.trim() || '已记录安全诊断元数据；未保存原始请求内容。'
-}
+export { diagnosticContextSummary }
 
 function DetailRow({ label, value, mono = false }: { label: string; value: ReactNode; mono?: boolean }) {
   return (
@@ -343,7 +322,7 @@ function ErrorSection({ error }: { error?: DiagnosticRecord }) {
   ].filter((item): item is { label: string; value: string } => item.value !== undefined)
 
   return (
-    <DetailSection title="安全错误证据 / safe error evidence" description="仅显示后端已允许保存的元数据，不显示原始提示词、凭据或消息正文。" defaultOpen={false}>
+    <DetailSection title="安全错误证据 / safe error evidence" description="如有采集，仅显示后端允许保存的元数据，不显示原始提示词、凭据或消息正文。" defaultOpen={false}>
       <div className="space-y-3">
         <div className="rounded-md border border-amber-500/25 bg-amber-500/5 p-2.5 text-xs leading-relaxed text-foreground">
           <div className="mb-1 flex items-center gap-1.5 font-semibold text-amber-700 dark:text-amber-300"><Info className="size-3.5" />如何理解此错误</div>
@@ -415,12 +394,11 @@ function DispatchOverview({ log, event }: { log: UsageLog; event: DiagnosticReco
   const result = getDispatchDecision(event)
   const [accountId] = diagnosticIDs([event.account_id, log.account_id])
   const stage = diagnosticString(event.stage)
-  const error = getDiagnosticError(event)
   const status = usageDiagnosticStatus(log)
   if (!result) return <div className="space-y-1.5 rounded-lg border border-border bg-card p-3 text-sm">
-    <p className="font-semibold">{status.failed ? status.label : '已记录安全诊断元数据'}</p>
+    <p className="font-semibold">{status.failed ? status.label : '已记录的诊断信息'}</p>
     <p className="text-xs text-muted-foreground">发生阶段：{stage ? formatEnum('stage', stage) : '未采集'}。{accountId ? `关联账号 #${accountId}。` : '未记录所选账号。'}</p>
-    <p className="text-xs text-muted-foreground">{error?.detail === 'generic' ? '未提供可定位的错误详情。' : summaryFromEvent(event)} 查看事件与安全证据，或按请求 ID 对照尝试记录。</p>
+    <p className="text-xs text-muted-foreground">{diagnosticEventSummary(event) ?? '此记录未采集诊断错误证据。'} 查看已记录的事件，或按请求 ID 对照尝试记录。</p>
   </div>
 
   const { decision, attempted, counts, action, dispatch, label, summary } = result
@@ -624,7 +602,7 @@ export function DiagnosticDetailsButton({ log, className, size = 'xs', variant =
   const event = parsed?.state === 'valid' ? parsed.event : undefined
   const requestId = diagnosticString(event?.request_id) ?? log.request_id
   const httpStatus = diagnosticNumber(event?.downstream_http_status) ?? log.status_code
-  const internalAttempt = log.internal_reason === 'dispatch_terminal_diagnostic' && httpStatus === 598 && diagnosticNumber(event?.downstream_http_status) === undefined
+  const internalAttempt = diagnosticNumber(event?.downstream_http_status) === undefined && (log.internal_reason === 'dispatch_terminal_diagnostic' || event?.event === 'internal_probe' || httpStatus === 598)
   const outcomeStatus = diagnosticNumber(event?.outcome_status)
   return (
     <Dialog open={open} onOpenChange={setOpen}>
@@ -637,7 +615,7 @@ export function DiagnosticDetailsButton({ log, className, size = 'xs', variant =
       <DialogContent className="grid-cols-[minmax(0,1fr)] motion-reduce:animate-none sm:max-w-3xl">
         <DialogHeader className="pr-5 text-left">
           <DialogTitle>诊断详情</DialogTitle>
-          <DialogDescription>{internalAttempt ? '内部尝试' : 'HTTP'} {httpStatus}{outcomeStatus && outcomeStatus !== httpStatus ? ` · 业务终态 ${outcomeStatus}` : ''} · 仅显示安全诊断元数据</DialogDescription>
+          <DialogDescription>{internalAttempt ? '记录状态' : 'HTTP'} {httpStatus}{outcomeStatus && outcomeStatus !== httpStatus ? ` · 业务终态 ${outcomeStatus}` : ''} · 仅显示安全诊断元数据</DialogDescription>
         </DialogHeader>
         <DiagnosticDetailsContent log={log} actions={
           <DiagnosticActions key={requestId} requestId={requestId} keyId={log.api_key_id} onSearchRequest={onSearchRequest ? (id) => { setOpen(false); onSearchRequest(id) } : undefined} />
