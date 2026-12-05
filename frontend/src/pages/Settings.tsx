@@ -3110,6 +3110,7 @@ export default function Settings() {
       codex_telemetry_enabled: cacheNormalized.codex_telemetry_enabled ?? false,
       codex_telemetry_timing_debug: cacheNormalized.codex_telemetry_timing_debug ?? false,
       import_usage_probe_enabled: cacheNormalized.import_usage_probe_enabled ?? true,
+      error_diagnostics_enabled: cacheNormalized.error_diagnostics_enabled ?? true,
       billing_tier_policy: normalizeBillingTierPolicyValue(cacheNormalized.billing_tier_policy),
       first_token_mode: 'loose',
       models_list_read_max_bytes:
@@ -3282,6 +3283,7 @@ export default function Settings() {
     usage_log_mode: 'full',
     usage_log_batch_size: 200,
     usage_log_flush_interval_seconds: 5,
+    error_diagnostics_enabled: true,
     stream_flush_policy: 'immediate',
     stream_flush_interval_ms: 20,
     first_token_mode: 'loose',
@@ -3767,18 +3769,28 @@ export default function Settings() {
       // Plan rules have their own Save button. A full-form save must not replay a stale rule map.
       delete payload.codex_plan_model_allowlists
       delete payload.codex_model_auto_sync_mode
+      // Error diagnostics has its own autosave switch; never replay it from the full form.
+      delete payload.error_diagnostics_enabled
       // 失控防护字段只走自动保存：整表单提交会把手动打开页面时读到的陈旧快照
       // 连同新 generation 一起上送，可能覆盖其他管理员刚改过、甚至刚关闭的 guard。
       const updated = await api.updateSettings(payload)
       // 手动保存成功后以服务器响应更新表单，但必须保留当前本地的 guard 字段，
       // 防止保存期间或之前通过 autosave 生效的新 guard 值被手动响应里的旧 guard 字段冲回。
-      const safeMerged = preserveOutputGuardFields(updated, settingsFormRef.current)
+      const current = settingsFormRef.current
+      const safeMerged = {
+        ...preserveOutputGuardFields(updated, current),
+        error_diagnostics_enabled: current.error_diagnostics_enabled,
+      }
       setPersistedSettings(commitSettingsForm(safeMerged))
       // 手动保存同样刷新"最后一次服务器确认"快照，后续自动保存失败时不会
       // 回滚到这次手动保存之前的旧值。这里只把非 guard 字段从表单复制到确认快照；
       // 若响应中的 generation 大于确认快照，则同步采纳服务器 guard 字段与 generation，
       // 否则保留确认快照中已有的 guard 字段，避免把在途 autosave 的未确认 guard 值带进快照。
-      confirmedSettingsRef.current = preserveConfirmedGuardFields(settingsFormRef.current, confirmedSettingsRef.current, updated)
+      const confirmed = confirmedSettingsRef.current
+      confirmedSettingsRef.current = {
+        ...preserveConfirmedGuardFields(settingsFormRef.current, confirmed, updated),
+        error_diagnostics_enabled: confirmed?.error_diagnostics_enabled ?? updated.error_diagnostics_enabled ?? true,
+      }
       const branding = {
         site_name: updated.site_name,
         site_logo: updated.site_logo,
@@ -4480,7 +4492,7 @@ export default function Settings() {
     { tab: 'general', tabLabel: t('settings.nav.general'), sectionId: 'settings-traffic', title: t('settings.trafficProtection'), keywords: 'traffic 流量 并发 rpm 重试 retry 429 冷却 cooldown 调度 scheduler 引擎' },
     { tab: 'general', tabLabel: t('settings.nav.general'), sectionId: 'settings-traffic', title: t('settings.accountDefaults.title'), keywords: 'account defaults concurrency timezone fixed proxy 账号 默认值 并发 时区' },
     { tab: 'general', tabLabel: t('settings.nav.general'), sectionId: 'settings-traffic', title: t('settings.continuousRetryHTTP400'), keywords: 'http 400 continuous retry 持续重试' },
-    { tab: 'general', tabLabel: t('settings.nav.general'), sectionId: 'settings-runtime', title: t('settings.runtimeOptimization'), keywords: 'runtime 运行时 日志 usage log 输出护栏 output guard github' },
+    { tab: 'general', tabLabel: t('settings.nav.general'), sectionId: 'settings-runtime', title: t('settings.runtimeOptimization'), keywords: 'runtime 运行时 日志 usage log 错误诊断 error diagnostics 输出护栏 output guard github' },
     { tab: 'general', tabLabel: t('settings.nav.general'), sectionId: 'settings-storage', title: t('settings.imageStorage'), keywords: 'storage 存储 图片 清理 cleanup s3 r2' },
     { tab: 'general', tabLabel: t('settings.nav.general'), sectionId: 'settings-security', title: t('settings.security'), keywords: 'security 安全 密钥 admin secret prompt 过滤' },
     { tab: 'general', tabLabel: t('settings.nav.general'), sectionId: 'settings-reference', title: t('settings.apiEndpoints'), keywords: 'api endpoints 端点 文档 /v1/responses /v1/messages' },
@@ -7274,6 +7286,13 @@ export default function Settings() {
                         max={300}
                         value={settingsForm.usage_log_flush_interval_seconds}
                         onValueChange={(value) => setSettingsForm(f => ({ ...f, usage_log_flush_interval_seconds: value }))}
+                      />
+                    </SettingField>
+                    <SettingField label={t('settings.errorDiagnostics')} description={t('settings.errorDiagnosticsDesc')} layout="switch">
+                      <Switch
+                        aria-label={t('settings.errorDiagnostics')}
+                        checked={settingsForm.error_diagnostics_enabled}
+                        onCheckedChange={(checked) => autoSaveBooleanField('error_diagnostics_enabled', checked)}
                       />
                     </SettingField>
                     <SettingField label={t('settings.billingTierPolicy')} description={t('settings.billingTierPolicyDesc')} channels={CHANNELS_CODEX_ONLY}>

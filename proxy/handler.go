@@ -6385,9 +6385,6 @@ func (h *Handler) Responses(c *gin.Context) {
 			h.store.BindSessionAffinityWithGuard(affinityKey, account, proxyURL, affinityGuard)
 		}
 		logStatusCode := outcome.logStatusCode
-		if logStatusCode != http.StatusOK {
-			c.Set(AccessLogStatusContextKey, logStatusCode)
-		}
 		if outcome.logStatusCode != http.StatusOK {
 			log.Printf("流异常结束 (account %d, /v1/responses, status %d): %s，已转发约 %d 字符", account.ID(), outcome.logStatusCode, outcome.failureMessage, deltaCharCount)
 			if deltaCharCount > 0 {
@@ -6420,6 +6417,8 @@ func (h *Handler) Responses(c *gin.Context) {
 				continue
 			}
 		}
+		// Only a terminal attempt can override the request's final HTTP status.
+		if logStatusCode != http.StatusOK { c.Set(AccessLogStatusContextKey, logStatusCode) }
 
 		if outcome.guardTripped {
 			if !downstreamWrote && !c.Writer.Written() {

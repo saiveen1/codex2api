@@ -96,7 +96,13 @@ func (r *continuousRetryReplay) Write(data []byte) (int, error) {
 		r.file = file
 		if r.memory.Len() > 0 {
 			if err := writeAll(r.file, r.memory.Bytes()); err != nil {
-				_ = r.Close()
+				// The memory copy is still valid; discard only the failed spill.
+				_ = r.file.Close()
+				r.file = nil
+				if r.filePath != "" {
+					_ = os.Remove(r.filePath)
+					r.filePath = ""
+				}
 				return 0, errContinuousRetryReplayStorage
 			}
 			r.memory = bytes.Buffer{}

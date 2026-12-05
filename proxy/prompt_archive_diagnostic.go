@@ -25,6 +25,7 @@ func diagnosticAdmittedBody(c *gin.Context) []byte {
 type promptArchiveReceipt struct {
 	Status          string `json:"status"`
 	RecordID        int64  `json:"record_id,omitempty"`
+	CaptureID       string `json:"capture_id,omitempty"`
 	SubmittedDigest string `json:"submitted_digest,omitempty"`
 	ErrorDigest     string `json:"error_digest,omitempty"`
 	SubmittedStatus string `json:"submitted_status,omitempty"`
@@ -61,6 +62,9 @@ func attachPromptArchive(c *gin.Context, input *database.UsageLogInput) {
 	if c == nil || input == nil || (input.StatusCode < 400 && input.UpstreamErrorKind == "" && input.ErrorMessage == "") {
 		return
 	}
+	if a := failureCapture(c); a != nil && !input.IsRetryAttempt && !input.HiddenContinuationRound && a.captureID == input.RequestID {
+		a.failureRow.Store(true)
+	}
 	value, _ := c.Get(promptArchiveReceiptKey)
 	r, ok := value.(promptArchiveReceipt)
 	if !ok {
@@ -70,7 +74,7 @@ func attachPromptArchive(c *gin.Context, input *database.UsageLogInput) {
 	if raw == "" {
 		raw = `{"schema":2}`
 	}
-	if r.RecordID > 0 {
+	if r.RecordID > 0 || r.CaptureID != "" {
 		e := gjson.Parse(raw)
 		r.SubmittedDigest = e.Get("attempt.request.archive_digest").String()
 		r.ErrorDigest = e.Get("error.archive_digest").String()

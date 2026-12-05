@@ -88,8 +88,10 @@ func withResponsesWSStreamID(payload []byte, streamID string) []byte {
 }
 
 func writeResponsesWSErrorForContext(c *gin.Context, conn *websocket.Conn, err *api.APIError) error {
+	writeErr := writeResponsesWSRecordedError(c, conn, err, c.GetString(responsesWSStreamContextKey), responsesWSWriteTimeout)
+	// Archive the emitted frame before creating the usage row that points to it.
 	noteDiagnosticWSError(c, err)
-	return writeResponsesWSRecordedError(c, conn, err, c.GetString(responsesWSStreamContextKey), responsesWSWriteTimeout)
+	return writeErr
 }
 
 // Each lane gets frame-local Gin state, headers and an inert HTTP writer:

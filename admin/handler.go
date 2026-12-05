@@ -10039,6 +10039,7 @@ type settingsResponse struct {
 	UsageLogMode                       string                           `json:"usage_log_mode"`
 	UsageLogBatchSize                  int                              `json:"usage_log_batch_size"`
 	UsageLogFlushIntervalSeconds       int                              `json:"usage_log_flush_interval_seconds"`
+	ErrorDiagnosticsEnabled            bool                             `json:"error_diagnostics_enabled"`
 	StreamFlushPolicy                  string                           `json:"stream_flush_policy"`
 	StreamFlushIntervalMS              int                              `json:"stream_flush_interval_ms"`
 	FirstTokenMode                     string                           `json:"first_token_mode"`
@@ -10229,6 +10230,7 @@ type updateSettingsReq struct {
 	UsageLogMode                        *string                          `json:"usage_log_mode"`
 	UsageLogBatchSize                   *int                             `json:"usage_log_batch_size"`
 	UsageLogFlushIntervalSeconds        *int                             `json:"usage_log_flush_interval_seconds"`
+	ErrorDiagnosticsEnabled             *bool                            `json:"error_diagnostics_enabled"`
 	StreamFlushPolicy                   *string                          `json:"stream_flush_policy"`
 	StreamFlushIntervalMS               *int                             `json:"stream_flush_interval_ms"`
 	FirstTokenMode                      *string                          `json:"first_token_mode"`
@@ -11113,6 +11115,7 @@ func (h *Handler) GetSettings(c *gin.Context) {
 		UsageLogMode:                        h.db.GetUsageLogMode(),
 		UsageLogBatchSize:                   h.db.GetUsageLogBatchSize(),
 		UsageLogFlushIntervalSeconds:        h.db.GetUsageLogFlushIntervalSeconds(),
+		ErrorDiagnosticsEnabled:             h.store.ErrorDiagnosticsEnabled(),
 		StreamFlushPolicy:                   runtimeCfg.StreamFlushPolicy,
 		StreamFlushIntervalMS:               runtimeCfg.StreamFlushIntervalMS,
 		FirstTokenMode:                      runtimeCfg.FirstTokenMode,
@@ -11312,6 +11315,22 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 	defer h.settingsUpdateMu.Unlock()
 	if req.ImportTrainingOptOutEnabled != nil {
 		h.updateImportTrainingOptOut(c, req)
+		return
+	}
+	if req.ErrorDiagnosticsEnabled != nil {
+		enabled := *req.ErrorDiagnosticsEnabled
+		req.ErrorDiagnosticsEnabled = nil
+		if !reflect.ValueOf(req).IsZero() {
+			writeError(c, http.StatusBadRequest, "错误诊断设置必须单独保存")
+			return
+		}
+		if err := h.db.SaveErrorDiagnosticsEnabled(c.Request.Context(), enabled); err != nil {
+			log.Printf("保存错误诊断设置失败: %v", err)
+			writeError(c, http.StatusInternalServerError, "保存错误诊断设置失败")
+			return
+		}
+		h.store.SetErrorDiagnosticsEnabled(enabled)
+		h.GetSettings(c)
 		return
 	}
 	if req.ResponseCacheConfigGeneration != nil {
@@ -13241,6 +13260,7 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 		UsageLogMode:                        usageLogMode,
 		UsageLogBatchSize:                   usageLogBatchSize,
 		UsageLogFlushIntervalSeconds:        usageLogFlushIntervalSeconds,
+		ErrorDiagnosticsEnabled:             h.store.ErrorDiagnosticsEnabled(),
 		StreamFlushPolicy:                   runtimeCfg.StreamFlushPolicy,
 		StreamFlushIntervalMS:               runtimeCfg.StreamFlushIntervalMS,
 		FirstTokenMode:                      runtimeCfg.FirstTokenMode,

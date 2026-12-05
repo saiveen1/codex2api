@@ -1,9 +1,11 @@
 import { createContext, useContext, useEffect, useRef, useState } from 'react'
 import { AdminAPIError, api } from '../api'
-import type { DiagnosticRecord, PromptArchiveState } from '../lib/diagnosticContext'
+import { isReadablePromptArchive, type DiagnosticRecord, type PromptArchiveState, type ReadablePromptArchive } from '../lib/diagnosticContext'
 import { Button } from '@/components/ui/button'
 
-const archiveNotices: Record<Exclude<PromptArchiveState['status'], 'recorded'>, string> = {
+const archiveNotices: Record<Exclude<PromptArchiveState['status'], 'recorded' | 'failure_only'>, string> = {
+  invalid_capture_id: '失败请求诊断未提供有效的采集 ID。',
+  diagnostics_off: '该请求未归档：独立的失败请求诊断开关未开启；这不表示提示词检查已关闭。',
   legacy: '历史记录未提供归档状态；无法判断是否归档。',
   invalid_record_id: '诊断标记为已归档，但没有有效的归档记录 ID。',
   inspection_off: '该请求未归档：提示词检查未开启。',
@@ -18,6 +20,7 @@ const archiveNotices: Record<Exclude<PromptArchiveState['status'], 'recorded'>, 
 export const DiagnosticArchiveLifetime = createContext<AbortSignal | undefined>(undefined)
 
 const partLabels = { input: '客户端原始请求正文', submitted: '上游实发原文', error_raw: '错误原文' }
+const failureOnlyNotFound = '没有可用的失败请求归档 (404)。请求可能仍在处理、最终成功后已丢弃，或归档已过期、被排除或不可用；无法确定具体原因。'
 type SecondaryPart = 'submitted' | 'error_raw'
 type ArchiveLoad =
   | { state: 'loading' }
@@ -45,7 +48,7 @@ async function copyArchiveText(raw: string) {
   }
 }
 
-function ArchivedText({ recordId, part, digest, label = partLabels[part] }: { recordId: number; label?: string } & (
+function ArchivedText({ recordId, part, digest, label = partLabels[part] }: { recordId: number | string; label?: string } & (
   { part: 'input'; digest?: never } | { part: SecondaryPart; digest: string }
 )) {
   const [result, setResult] = useState<ArchiveLoad>({ state: 'loading' })
@@ -65,7 +68,7 @@ function ArchivedText({ recordId, part, digest, label = partLabels[part] }: { re
     }, error => {
       if (signal.aborted) return
       const status = error instanceof AdminAPIError ? error.status : undefined
-      const message = status === 404 ? `归档中未找到${label} (404)。`
+      const message = status === 404 ? (typeof recordId === 'string' ? failureOnlyNotFound : `归档中未找到${label} (404)。`)
         : status === 401 ? '需要管理员身份验证 (401) 才能读取归档。'
           : status === 403 ? '没有读取此归档的权限 (403)。'
             : `无法读取归档中的${label}。`
@@ -95,17 +98,17 @@ export function DiagnosticArchiveInput({ archive }: { archive: PromptArchiveStat
   return (
     <section aria-label={partLabels.input} className="min-w-0 space-y-1.5 text-left">
       <h3 className="text-sm font-semibold">{partLabels.input}</h3>
-      {archive.status === 'recorded'
-        ? <ArchivedText key={archive.recordId} recordId={archive.recordId} part="input" />
+      {isReadablePromptArchive(archive)
+        ? <ArchivedText key={`${archive.status}:${archive.recordId}`} recordId={archive.recordId} part="input" />
         : <p className="text-xs text-muted-foreground">{archiveNotices[archive.status]}</p>}
     </section>
   )
 }
 
 export function DiagnosticArchiveExport({ archive, event, usageId }: {
-  archive: Extract<PromptArchiveState, { status: 'recorded' }>; event: DiagnosticRecord; usageId: number
+  archive: ReadablePromptArchive; event: DiagnosticRecord; usageId: number
 }) {
-  const [state, setState] = useState<'idle' | 'loading' | 'failed'>('idle')
+  const [state, setState] = useState<'idle' | 'loading' | 'failed' | 'not_found'>('idle')
   const active = useRef<AbortController | null>(null)
   const lifetime = useContext(DiagnosticArchiveLifetime)
   useEffect(() => () => active.current?.abort(), [])
@@ -127,10 +130,10 @@ export function DiagnosticArchiveExport({ archive, event, usageId }: {
       const a = document.createElement('a'); a.href = url; a.download = `request-${archive.recordId}-usage-${usageId}.json`
       a.click(); setTimeout(() => URL.revokeObjectURL(url), 1000)
       setState('idle')
-    } catch { if (!controller.signal.aborted) setState('failed') }
+    } catch (error) { if (!controller.signal.aborted) setState(archive.status === 'failure_only' && error instanceof AdminAPIError && error.status === 404 ? 'not_found' : 'failed') }
     finally { lifetime?.removeEventListener('abort', abort); active.current = null }
   }
-  return <div className="flex items-center gap-2"><Button type="button" size="xs" variant="outline" disabled={state === 'loading'} onClick={() => void download()}>{state === 'loading' ? '正在读取归档…' : '导出本次诊断（含原文）'}</Button>{state === 'failed' && <span role="alert" className="text-xs">读取失败，未导出文件。</span>}</div>
+  return <div className="flex items-center gap-2"><Button type="button" size="xs" variant="outline" disabled={state === 'loading'} onClick={() => void download()}>{state === 'loading' ? '正在读取归档…' : '导出本次诊断（含原文）'}</Button>{state === 'failed' && <span role="alert" className="text-xs">读取失败，未导出文件。</span>}{state === 'not_found' && <span role="alert" className="text-xs">{failureOnlyNotFound} 未导出文件。</span>}</div>
 }
 
 function archivePartNotice(status?: string): string {
@@ -152,14 +155,14 @@ export function DiagnosticArchiveError({ archive, source }: { archive: PromptArc
     : source === 'downstream_response' || source === 'websocket_gateway' ? '网关错误原文' : partLabels.error_raw
   return <div className="space-y-1.5">
     <p className="text-xs font-medium">{label}</p>
-    {archive.status === 'recorded' && archivePartNotice(archive.errorStatus) && <p className="text-xs text-muted-foreground">{archivePartNotice(archive.errorStatus)}</p>}
-    {archive.status === 'recorded' && archive.errorDigest
+    {isReadablePromptArchive(archive) && archivePartNotice(archive.errorStatus) && <p className="text-xs text-muted-foreground">{archivePartNotice(archive.errorStatus)}</p>}
+    {isReadablePromptArchive(archive) && archive.errorDigest
       ? <ArchivedText key={`${archive.recordId}:${archive.errorDigest}:${label}`} recordId={archive.recordId} part="error_raw" digest={archive.errorDigest} label={label} />
       : <p className="text-xs text-muted-foreground">没有此失败记录可读取的{label}。</p>}
   </div>
 }
 
-function SubmittedDisclosure({ recordId, digest, requestEncoding }: { recordId: number; digest: string; requestEncoding?: string }) {
+function SubmittedDisclosure({ recordId, digest, requestEncoding }: { recordId: number | string; digest: string; requestEncoding?: string }) {
   const [expanded, setExpanded] = useState(false)
   return (
     <details className="min-w-0" onToggle={event => setExpanded(event.currentTarget.open)}>
@@ -173,8 +176,8 @@ function SubmittedDisclosure({ recordId, digest, requestEncoding }: { recordId: 
 }
 
 export function DiagnosticArchiveSubmitted({ archive, requestEncoding }: { archive: PromptArchiveState; requestEncoding?: string }) {
-  if (archive.status !== 'recorded' || !archive.submittedDigest) {
-    return <p className="text-xs text-muted-foreground">{(archive.status === 'recorded' && archivePartNotice(archive.submittedStatus)) || '没有该次尝试可读取的上游实发原文。'}</p>
+  if (!isReadablePromptArchive(archive) || !archive.submittedDigest) {
+    return <p className="text-xs text-muted-foreground">{(isReadablePromptArchive(archive) && archivePartNotice(archive.submittedStatus)) || '没有该次尝试可读取的上游实发原文。'}</p>
   }
   return <SubmittedDisclosure key={`${archive.recordId}:${archive.submittedDigest}`} recordId={archive.recordId} digest={archive.submittedDigest} requestEncoding={requestEncoding} />
 }

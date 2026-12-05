@@ -4152,6 +4152,7 @@ type Store struct {
 	usageProbeConcurrency              atomic.Int64 // 用量探针并行度
 	usageProbeResponsesFallbackEnabled atomic.Bool
 	importUsageProbeDisabled           atomic.Bool
+	errorDiagnosticsDisabled           atomic.Bool
 	autoUnbindDeactivatedProxyDisabled atomic.Bool
 	recoveryProbeInterval              atomic.Int64 // 恢复探测最小间隔（ns）
 	backgroundRefreshWakeCh            chan struct{}
@@ -5011,6 +5012,7 @@ func NewStore(db *database.DB, tc cache.TokenCache, settings *database.SystemSet
 	s.SetUsageProbeConcurrency(settings.UsageProbeConcurrency)
 	s.SetUsageProbeResponsesFallbackEnabled(settings.UsageProbeResponsesFallbackEnabled)
 	s.SetImportUsageProbeEnabled(settings.ImportUsageProbeEnabled == nil || *settings.ImportUsageProbeEnabled)
+	s.SetErrorDiagnosticsEnabled(settings.ErrorDiagnosticsEnabled == nil || *settings.ErrorDiagnosticsEnabled)
 	s.SetRecoveryProbeInterval(time.Duration(settings.RecoveryProbeIntervalMinutes) * time.Minute)
 	s.autoCleanUnauthorized.Store(settings.AutoCleanUnauthorized)
 	s.autoCleanRateLimited.Store(settings.AutoCleanRateLimited)

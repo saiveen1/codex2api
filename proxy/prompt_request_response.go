@@ -22,6 +22,8 @@ const (
 )
 
 type promptResponseCapture struct {
+	diagnostic           *promptBodyArchive
+	outcomeOnly          bool
 	traceUsage           *promptRequestTraceUsage
 	mode                 string
 	body                 []byte
@@ -174,6 +176,10 @@ func (r *promptResponseCapture) observeSSELine(line []byte) {
 }
 
 func (r *promptResponseCapture) observeEvent(payload []byte) {
+	r.diagnostic.observeDelivery(payload)
+	if r.outcomeOnly {
+		return
+	}
 	if len(payload) > promptResponseFrameLimit {
 		r.truncated = true
 		r.observeResponsesStatus(gjson.GetBytes(payload, "type").String(), gjson.Result{})
@@ -415,6 +421,10 @@ func (r *promptResponseCapture) observeAnthropicBlock(block gjson.Result, index 
 
 func (r *promptResponseCapture) observeJSON() {
 	if r.bodyOverflow || !gjson.ValidBytes(r.body) {
+		return
+	}
+	r.diagnostic.observeDelivery(r.body)
+	if r.outcomeOnly {
 		return
 	}
 	root := gjson.ParseBytes(r.body)

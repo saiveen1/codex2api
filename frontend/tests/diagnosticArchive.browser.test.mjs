@@ -198,6 +198,64 @@ test('archive unavailable, legacy, invalid ID and HTTP failures are distinct and
   }
 })
 
+test('failure-only UUID loads, copies and exports complete originals through the admin route', async t => {
+  const captureId = '12345678-1234-4abc-8def-123456789abc'
+  const base = `/api/admin/prompt-filter/requests/${encodeURIComponent(captureId)}/diagnostic-input`
+  const receipt = { status: 'failure_only', capture_id: captureId, submitted_digest: submittedDigest, error_digest: errorDigest }
+  const { page, dialog, button, respond } = await fixture(t, log({ ...event, prompt_archive: receipt }))
+  const ingress = full('\r\n原始 input\r\n\u0000 tail')
+  const submitted = full('AP+A/w==', 'base64')
+  const error = full('上游错误\r\n  exact')
+  await button.click()
+  await page.waitForFunction(() => window.__calls.length === 2)
+  const calls = await page.evaluate(() => window.__calls.map(({ url, key }) => ({ url, key })))
+  assert.deepEqual(calls.map(call => call.url).sort(), [base, `${base}?part=error_raw&digest=${errorDigest}`].sort())
+  assert.ok(calls.every(call => call.key === 'fixture-admin-key'))
+  await respond(calls.findIndex(call => call.url === base), 200, ingress)
+  await respond(calls.findIndex(call => call.url.includes('part=error_raw')), 200, error)
+  const archive = archiveRegion(dialog)
+  assert.equal(await archive.getByRole('region', { name: '客户端原始请求正文内容' }).textContent(), ingress.text)
+  await archive.getByRole('button', { name: '复制客户端原始请求正文' }).click()
+  assert.equal(await page.evaluate(() => window.__copied), ingress.text)
+  await failureRegion(dialog).getByRole('button', { name: '复制上游错误原文' }).click()
+  assert.equal(await page.evaluate(() => window.__copied), error.text)
+  await dialog.getByText('上游实发原文', { exact: true }).click()
+  await respond(2, 200, submitted)
+  assert.equal(await page.evaluate(() => window.__calls[2].url), `${base}?part=submitted&digest=${submittedDigest}`)
+  await dialog.getByRole('button', { name: '复制上游实发原文 (Base64)' }).click()
+  assert.equal(await page.evaluate(() => window.__copied), submitted.text)
+  const download = page.waitForEvent('download')
+  await dialog.getByRole('button', { name: '导出本次诊断（含原文）' }).click()
+  await page.waitForFunction(() => window.__calls.length === 6)
+  for (const [index, body] of [[3, ingress], [4, submitted], [5, error]]) await respond(index, 200, body)
+  const stream = await (await download).createReadStream()
+  const chunks = []; for await (const chunk of stream) chunks.push(chunk)
+  const exported = JSON.parse(Buffer.concat(chunks).toString())
+  assert.equal(exported.archive_id, captureId)
+  assert.deepEqual([exported.ingress, exported.submitted, exported.error_raw], [ingress, submitted, error])
+  assert.deepEqual(Buffer.from(exported.submitted.text, 'base64'), Buffer.from([0, 255, 128, 255]))
+})
+
+test('recovered or pending failure-only archive 404 and disabled diagnostics do not guess or search by time', async t => {
+  const captureId = '12345678-1234-4abc-8def-123456789abc'
+  const receipt = { status: 'failure_only', capture_id: captureId }
+  const { page, dialog, button, respond, setLog } = await fixture(t, log({ ...event, prompt_archive: receipt }))
+  await button.click()
+  await respond(0, 404, { error: 'not found' })
+  const archive = archiveRegion(dialog)
+  await archive.getByText(/没有可用的失败请求归档.*404/).waitFor()
+  assert.match(await archive.innerText(), /仍在处理.*最终成功后已丢弃.*过期.*排除.*不可用.*无法确定/)
+  await dialog.getByRole('button', { name: '导出本次诊断（含原文）' }).click()
+  await respond(1, 404, { error: 'not found' })
+  await dialog.getByRole('alert').filter({ hasText: '未导出文件' }).waitFor()
+  await setLog(log({ ...event, prompt_archive: { status: 'diagnostics_off' } }))
+  await archive.getByText(/独立的失败请求诊断开关未开启.*不表示提示词检查已关闭/).waitFor()
+  assert.deepEqual(await page.evaluate(() => window.__calls.map(call => call.url)), [
+    `/api/admin/prompt-filter/requests/${captureId}/diagnostic-input`,
+    `/api/admin/prompt-filter/requests/${captureId}/diagnostic-input`,
+  ])
+})
+
 test('changing a digest or closing the dialog aborts and discards stale archive responses', async t => {
   const { page, dialog, button, setLog, respond } = await fixture(t, log(event))
   const nextDigest = 'c'.repeat(64)

@@ -137,6 +137,9 @@ func (db *DB) ensurePromptRequestTable(ctx context.Context) error {
 	if err := db.ensurePromptDiagnosticBodies(ctx); err != nil {
 		return err
 	}
+	if err := db.ensureFailureDiagnosticEvidence(ctx); err != nil {
+		return err
+	}
 	if err := db.ensurePromptRequestTraceExports(ctx); err != nil {
 		return err
 	}
@@ -174,17 +177,12 @@ func (db *DB) InsertPromptRequest(ctx context.Context, input PromptRequestBody) 
 		input.ConversationGroup = singlePromptRequestGroup
 	}
 	err := db.withWriteTx(ctx, func(tx *sql.Tx) error {
-		if !db.isSQLite() && input.APIKeyID > 0 {
-			if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock_shared(hashtextextended('prompt-request-recording:' || $1::bigint::text, 0))`, input.APIKeyID); err != nil {
-				return err
-			}
+		if err := db.lockPromptRequestRecording(ctx, tx, input.APIKeyID); err != nil {
+			return err
 		}
-		var excluded bool
-		if input.APIKeyID > 0 {
-			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM api_keys WHERE id=$1 AND prompt_request_excluded=TRUE)`,
-				input.APIKeyID).Scan(&excluded); err != nil {
-				return err
-			}
+		excluded, err := promptDiagnosticKeyExcluded(ctx, tx, input.APIKeyID)
+		if err != nil {
+			return err
 		}
 		if excluded {
 			return nil
@@ -349,6 +347,9 @@ func (db *DB) PurgeExpiredPromptRequests(ctx context.Context, now time.Time) err
 			return err
 		}
 		if deleted < batchSize {
+			if err := db.purgeFailureDiagnosticEvidence(ctx, cutoff, days); err != nil {
+				return err
+			}
 			return db.purgePromptTaskClientSnapshots(ctx, cutoff, days)
 		}
 	}

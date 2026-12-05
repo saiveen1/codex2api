@@ -17,11 +17,7 @@ const promptRequestAction = "prompt_request_action"
 // RecordModelRequest captures the admitted payload and downstream reply on authenticated routes.
 func (h *Handler) RecordModelRequest(c *gin.Context) {
 	rawBody, _ := rawRequestBodyFromContext(c)
-	if !h.preparePromptArchive(c, rawBody) {
-		c.Next()
-		return
-	}
-	finish := h.beginPromptRequest(c, rawBody, c.GetHeader("Content-Type"), "http")
+	finish := h.beginModelRecording(c, rawBody, c.GetHeader("Content-Type"), "http")
 	writer := c.Writer
 	if capture := promptResponseFromContext(c); capture != nil {
 		c.Writer = &promptResponseWriter{ResponseWriter: writer, capture: capture}
@@ -36,9 +32,52 @@ func (h *Handler) RecordModelRequest(c *gin.Context) {
 			status = reported
 		}
 		finish(status)
+		if !c.GetBool("diagnostic_active") { // Standalone routes without the outer diagnostic middleware.
+			finishFailureArchive(c, requestArchiveFailed(c, status))
+		}
 	}()
 	c.Next()
 	returned = true
+}
+
+// Full Prompt history and failure diagnostics have independent admission.
+func (h *Handler) beginModelRecording(c *gin.Context, body []byte, contentType, transport string) func(int) {
+	// Some transports reuse the outer request. A new logical turn must not
+	// inherit a previous turn's capture or an opt-out's old writer.
+	c.Set(failureCaptureKey, nil)
+	c.Set(promptResponseCaptureKey, nil)
+	if promptArchiveFromContext(c.Request.Context()) != nil {
+		c.Request = c.Request.WithContext(context.WithValue(c.Request.Context(), promptArchiveKey{}, (*promptBodyArchive)(nil)))
+	}
+	if h.preparePromptArchive(c, body) {
+		return h.beginPromptRequest(c, body, contentType, transport)
+	}
+	if body == nil && c.Request.ContentLength != 0 {
+		c.Set(promptArchiveReceiptKey, promptArchiveReceipt{Status: "body_unavailable"})
+		return func(int) {}
+	}
+	return h.beginFailureOnlyRecording(c, body, transport)
+}
+
+func (h *Handler) beginFailureOnlyRecording(c *gin.Context, body []byte, transport string) func(int) {
+	a := h.startFailureCapture(c, body, 0)
+	if a == nil {
+		return func(int) {}
+	}
+	capture := &promptResponseCapture{outcomeOnly: true, diagnostic: a}
+	if transport == "websocket" {
+		capture.mode = transport
+	}
+	c.Set(promptResponseCaptureKey, capture)
+	return func(status int) {
+		if capture.mode == "json" {
+			capture.observeJSON()
+		}
+		if capture.writeFailed {
+			a.delivered("failure", diagnosticError{})
+		}
+		c.Set(promptResponseCaptureKey, nil)
+	}
 }
 
 func (h *Handler) promptRequestRecordingEnabled() bool {
@@ -69,6 +108,10 @@ func (h *Handler) beginPromptRequest(c *gin.Context, body []byte, contentType, t
 	if err != nil {
 		c.Set(promptArchiveReceiptKey, promptArchiveReceipt{Status: "write_failed"})
 		log.Printf("[prompt-requests] could not persist request on %s: %T", c.FullPath(), err)
+		// A Prompt history write failure must not suppress independent failure capture.
+		if h.errorDiagnosticsEnabled() {
+			return h.beginFailureOnlyRecording(c, body, transport)
+		}
 		return func(int) {}
 	}
 	if id == 0 { // InsertPromptRequest only skips an explicitly excluded key.
@@ -77,8 +120,8 @@ func (h *Handler) beginPromptRequest(c *gin.Context, body []byte, contentType, t
 	}
 	c.Set(promptArchiveReceiptKey, promptArchiveReceipt{Status: "recorded", RecordID: id})
 	c.Set(promptRequestRecordID, id)
-	c.Request = c.Request.WithContext(context.WithValue(c.Request.Context(), promptArchiveKey{}, &promptBodyArchive{handler: h, id: id}))
-	capture := &promptResponseCapture{chatReplyClassified: chat}
+	a := h.startFailureCapture(c, body, id)
+	capture := &promptResponseCapture{chatReplyClassified: chat, diagnostic: a}
 	if h.cfg.PromptTraceExport.Enabled() {
 		capture.traceUsage = &promptRequestTraceUsage{}
 	}

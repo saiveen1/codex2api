@@ -19,6 +19,7 @@ import {
   getDiagnosticError,
   getDiagnosticFailureEvidence,
   getDiagnosticPromptArchive,
+  isReadablePromptArchive,
   getDiagnosticRequestComparison,
   getDiagnosticRequestScopes,
   getDispatchDecision,
@@ -542,7 +543,7 @@ function DiagnosticDetailsContent({ log, parsed, archive, actions }: {
           <RequestComparisonSide label={comparison.submitted.state === 'observed' ? '该次尝试的上游实发' : '该次尝试的出站采集'} evidence={comparison.submitted} />
         </div>
         <DiagnosticArchiveSubmitted archive={archive} requestEncoding={diagnosticString(attempt?.request_encoding)} />
-        {archive.status === 'recorded' && <DiagnosticArchiveExport key={`${archive.recordId}:${archive.submittedDigest}:${archive.errorDigest}`} archive={archive} event={event} usageId={log.id} />}
+        {isReadablePromptArchive(archive) && <DiagnosticArchiveExport key={`${archive.status}:${archive.recordId}:${archive.submittedDigest}:${archive.errorDigest}`} archive={archive} event={event} usageId={log.id} />}
       </section>}
       {attemptBadges}
       {actions}
@@ -554,7 +555,7 @@ function DiagnosticDetailsContent({ log, parsed, archive, actions }: {
           <DetailRow label="记录的图片资产数" value={text(event.asset_count)} mono />
           <DetailRow label="执行 ID" value={text(event.execution_id)} mono />
           {webReplyText ? <DetailRow label={webReply?.truncated === true ? '上游回复（脱敏、已截断）' : '上游回复（脱敏）'} value={webReplyText} />
-            : webErrorCode === 'upstream_text_reply' && <EmptyHint text={archive?.status === 'recorded' && archive.errorDigest ? '此 Web 执行摘要未保存上游回复内容。' : '上游返回了文字，未交付图片。原文未保存在此 Web 执行摘要中，无法据此判断上游为何只返回文字。'} />}
+            : webErrorCode === 'upstream_text_reply' && <EmptyHint text={archive && isReadablePromptArchive(archive) && archive.errorDigest ? '此 Web 执行摘要未保存上游回复内容。' : '上游返回了文字，未交付图片。原文未保存在此 Web 执行摘要中，无法据此判断上游为何只返回文字。'} />}
         </div>
       </DetailSection>}
       <DispatchOverview log={log} event={event} />

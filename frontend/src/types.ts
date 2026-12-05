@@ -2626,6 +2626,7 @@ export interface SystemSettings {
   usage_log_mode: 'full' | 'errors' | 'off' | string
   usage_log_batch_size: number
   usage_log_flush_interval_seconds: number
+  error_diagnostics_enabled: boolean
   stream_flush_policy: 'immediate' | 'coalesce' | string
   stream_flush_interval_ms: number
   first_token_mode: 'strict' | 'loose' | string

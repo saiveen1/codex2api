@@ -508,6 +508,7 @@ func beginRequestDiagnostic(c *gin.Context) func() {
 				e.DurationMs = time.Since(a.started).Milliseconds()
 			}
 			c.Set(AccessLogStatusContextKey, e.OutcomeStatus)
+			finishFailureArchive(c, true)
 			recordTerminalDiagnostic(c, e)
 			panic(recovered)
 		}
@@ -521,6 +522,7 @@ func finishRequestDiagnostic(c *gin.Context, errorBody []byte, overflow bool) {
 	}
 	a := upstreamTraceFromContext(c.Request.Context())
 	if a == nil {
+		finishFailureArchive(c, requestArchiveFailed(c, c.Writer.Status()))
 		return
 	}
 	a.mu.Lock()
@@ -528,7 +530,10 @@ func finishRequestDiagnostic(c *gin.Context, errorBody []byte, overflow bool) {
 	decision, dispatchStream := a.dispatchDecision, a.dispatchStream
 	a.mu.Unlock()
 	status := c.Writer.Status()
-	if !failed && status < 400 && decision == nil {
+	capture := failureCapture(c)
+	archiveFailed := requestArchiveFailed(c, status)
+	if !failed && status < 400 && decision == nil && (capture == nil || !archiveFailed || capture.supplementalStatus.Load() >= 400) {
+		finishFailureArchive(c, archiveFailed)
 		return
 	}
 	e := diagnosticBase(c.Request.Context(), "request_end", "completion")
@@ -592,6 +597,21 @@ func finishRequestDiagnostic(c *gin.Context, errorBody []byte, overflow bool) {
 	if status == http.StatusNotFound && e.RouteMatch == diagnosticRouteUnmatched {
 		e.Stage = "route_not_found"
 	}
+	if capture != nil && archiveFailed {
+		e.Outcome = "failure"
+		if e.OutcomeStatus < 400 {
+			e.OutcomeStatus = http.StatusBadGateway
+			if reported := c.GetInt(AccessLogStatusContextKey); reported >= 400 {
+				e.OutcomeStatus = reported
+			} else if c.Request.Context().Err() != nil {
+				e.OutcomeStatus = logStatusClientClosed
+			}
+		}
+		if terminal, observed := capture.delivery(); terminal == "failure" && observed.ArchiveDigest != "" && e.Error.ArchiveDigest == "" {
+			e.Error = observed
+		}
+	}
+	finishFailureArchive(c, archiveFailed)
 	recordTerminalDiagnostic(c, e)
 }
 
@@ -618,6 +638,9 @@ func noteDiagnosticWSError(c *gin.Context, err *api.APIError) {
 	e.Error.MessagePresent, e.Error.MessageBytes = err.Message != "", len(err.Message)
 	e.Error.MessageClass = diagnosticMessageClass(err.Message)
 	e.Error.Fingerprint = diagnosticFingerprint(string(err.Code) + "\x00" + err.Message)
+	if terminal, observed := failureCapture(c).delivery(); terminal == "failure" {
+		e.Error.ArchiveDigest, e.Error.ArchiveStatus = observed.ArchiveDigest, observed.ArchiveStatus
+	}
 	e.Error.EvidenceTruncated = err.Details != nil
 	e.Request = diagnosticIngress(c)
 	recordTerminalDiagnostic(c, e)

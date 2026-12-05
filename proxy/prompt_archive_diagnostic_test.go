@@ -156,9 +156,8 @@ func TestPromptArchiveDispositionAndPrivateError(t *testing.T) {
 	errorBody := []byte(`{"error":{"code":"invalid_request_error","message":"synthetic upstream detail"}}`)
 	e := summarizeDiagnosticError(errorBody)
 	rememberPromptUpstreamError(c.Request.Context(), &e, errorBody)
-	finish(400)
-	if got, err := h.db.PromptDiagnosticBody(t.Context(), recordID, "error_raw", e.ArchiveDigest); err != nil || !bytes.Equal(got, errorBody) {
-		t.Fatalf("private evidence %q, %v", got, err)
+	if _, err := h.db.PromptDiagnosticBody(t.Context(), recordID, "error_raw", e.ArchiveDigest); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatal("attempt was published before final failure", err)
 	}
 	large := append(bytes.Repeat([]byte("x"), maxUpstreamErrorBodyBytes+24), []byte("UNMODIFIED TAIL\x00")...)
 	prefix, err := readUpstreamErrorBody(c.Request.Context(), bytes.NewReader(large))
@@ -167,6 +166,11 @@ func TestPromptArchiveDispositionAndPrivateError(t *testing.T) {
 	}
 	largeEvidence := summarizeDiagnosticError(prefix)
 	rememberPromptUpstreamError(c.Request.Context(), &largeEvidence, prefix)
+	finish(400)
+	finishFailureArchive(c, true)
+	if got, err := h.db.PromptDiagnosticBody(t.Context(), recordID, "error_raw", e.ArchiveDigest); err != nil || !bytes.Equal(got, errorBody) {
+		t.Fatalf("private evidence changed: %v", err)
+	}
 	if got, err := h.db.PromptDiagnosticBody(t.Context(), recordID, "error_raw", largeEvidence.ArchiveDigest); err != nil || !bytes.Equal(got, large) {
 		t.Fatal("upstream error tail was not preserved", err)
 	}

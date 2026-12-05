@@ -5832,6 +5832,8 @@
     "usageLogBatchSizeDesc": "Write logs to the database once the buffer reaches this size (1~1000; 200~500 recommended for 5k RPM).",
     "usageLogFlushInterval": "Log Flush Interval",
     "usageLogFlushIntervalDesc": "When the batch size is not reached, write at least once every N seconds (1~300).",
+    "errorDiagnostics": "Error Diagnostics",
+    "errorDiagnosticsDesc": "When enabled, diagnostic data is discarded if the request ultimately succeeds. If it ultimately fails, the original request and diagnostics for each attempt are kept. This does not affect full Prompt archiving.",
     "billingTierPolicy": "Billing Tier Policy",
     "billingTierPolicyDesc": "actual treats the requested tier as a billing ceiling: an upstream-reported cheaper tier may lower the bill, but an observation can never raise it; requested always bills the explicit request intent. Note: on the ChatGPT OAuth path upstream may always report default even when Fast is actually applied — the reported value alone cannot prove a request was not accelerated.",
     "billingTierPolicyActual": "Upstream only lowers",

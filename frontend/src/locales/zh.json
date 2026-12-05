@@ -5826,6 +5826,8 @@
     "usageLogBatchSizeDesc": "缓冲达到该条数后批量写入数据库（1~1000，5kRPM 建议 200~500）。",
     "usageLogFlushInterval": "日志刷新间隔",
     "usageLogFlushIntervalDesc": "未达到批量大小时，最多等待多少秒写入一次（1~300）。",
+    "errorDiagnostics": "错误诊断",
+    "errorDiagnosticsDesc": "开启后，请求最终成功时丢弃诊断数据；最终失败时保留原始请求和各次尝试的诊断信息。不影响 Prompt 完整归档。",
     "billingTierPolicy": "Tier 计费策略",
     "billingTierPolicyDesc": "actual 以请求 Tier 为计费上限，仅在上游回传更便宜档位时降价，绝不因上游回传而升价；requested 始终按请求意图计费。注意：ChatGPT OAuth 路径上游可能恒回传 default，即使 Fast 实际已生效——回传值不能单独证明请求未被加速。",
     "billingTierPolicyActual": "上游只降不升",

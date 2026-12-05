@@ -2,15 +2,13 @@ package proxy
 
 import (
 	"context"
-	"database/sql"
-	"errors"
 	"sync"
-	"time"
 )
 
 type promptArchiveKey struct{}
 
 type promptBodyArchive struct {
+	failureEvidence
 	handler  *Handler
 	id       int64
 	mu       sync.Mutex
@@ -37,6 +35,9 @@ func (a *promptBodyArchive) rememberHTTP(prefix []byte, digest, status string) {
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if a.settled {
+		return
+	}
 	a.lastHTTP.first, a.lastHTTP.size = &prefix[0], len(prefix)
 	a.lastHTTP.digest, a.lastHTTP.status = digest, status
 }
@@ -61,20 +62,7 @@ func archivePromptBody(ctx context.Context, part string, body []byte) (string, s
 	if a == nil {
 		return "", ""
 	}
-	if !a.handler.promptRequestRecordingEnabled() {
-		return "", "recording_stopped"
-	}
-	// Preserve the evidence even if the downstream client just disconnected.
-	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-	defer cancel()
-	digest, err := a.handler.db.SavePromptDiagnosticBody(writeCtx, a.id, part, body)
-	if errors.Is(err, sql.ErrNoRows) {
-		return "", "no_longer_visible"
-	}
-	if err != nil {
-		return "", "write_failed"
-	}
-	return digest, "recorded"
+	return a.stage(part, body)
 }
 
 type upstreamHandshakeEvidence interface{ UpstreamHandshakeBody() ([]byte, bool) }

@@ -429,5 +429,7 @@ func (h *Handler) finishCodexSelectionAttempt(c *gin.Context, retry bool) {
 	attachPromptArchive(c, input)
 	if err := h.db.InsertUsageLog(context.Background(), input); err != nil {
 		log.Printf("failed to enqueue selection attempt diagnostic (request_id=%q attempt=%d)", diagnosticID(input.RequestID), input.AttemptIndex)
+	} else if a := failureCapture(c); !retry && a != nil && a.captureID == e.RequestID {
+		a.supplementalStatus.Store(int32(e.OutcomeStatus))
 	}
 }

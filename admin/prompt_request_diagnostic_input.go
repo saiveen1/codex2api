@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"unicode/utf8"
 
+	"github.com/codex2api/database"
 	"github.com/gin-gonic/gin"
 )
 
@@ -26,41 +27,52 @@ type promptRequestDiagnosticInput struct {
 // This is an admin archive reader, not the metadata renderer. Never parse,
 // normalize, redact, or clip an archived body; invalid UTF-8 is reversible.
 func (h *Handler) GetPromptRequestDiagnosticInput(c *gin.Context) {
-	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	lookupID := c.Param("id")
+	id, idErr := strconv.ParseInt(lookupID, 10, 64)
+	numeric := idErr == nil && id > 0
 	q, qerr := url.ParseQuery(c.Request.URL.RawQuery)
-	if err != nil || id <= 0 || qerr != nil || len(q["part"]) > 1 || len(q["digest"]) > 1 {
+	if (!numeric && !database.IsFailureDiagnosticCaptureID(lookupID)) || qerr != nil || len(q["part"]) > 1 || len(q["digest"]) > 1 {
 		writeError(c, http.StatusBadRequest, "Invalid archive lookup")
 		return
 	}
-	var body []byte
-	switch part := q.Get("part"); part {
+	part, digest := q.Get("part"), q.Get("digest")
+	switch part {
 	case "", "ingress":
 		if len(q["digest"]) != 0 {
 			writeError(c, http.StatusBadRequest, "Unexpected input digest")
 			return
 		}
-		r, ok := h.loadPromptRequest(c)
-		if !ok {
-			return
-		}
-		body = r.Body
+		part = "ingress"
 	case "submitted", "error_raw":
-		digest := q.Get("digest")
 		if !diagnosticPartDigest.MatchString(digest) {
 			writeError(c, http.StatusBadRequest, "Invalid archive body digest")
 			return
 		}
-		body, err = h.db.PromptDiagnosticBody(c.Request.Context(), id, part, digest)
-		if errors.Is(err, sql.ErrNoRows) {
-			writeError(c, http.StatusNotFound, "Archived body not found")
-			return
-		}
-		if err != nil {
-			writeInternalError(c, err)
-			return
-		}
 	default:
 		writeError(c, http.StatusBadRequest, "Invalid archive body part")
+		return
+	}
+	ctx := c.Request.Context()
+	var body []byte
+	var err error
+	notFound := "Archived body not found"
+	switch {
+	case !numeric:
+		body, err = h.db.FailureDiagnosticBody(ctx, lookupID, part, digest)
+	case part == "ingress":
+		var r database.PromptRequestBody
+		r, err = h.db.GetPromptRequest(ctx, id)
+		body = r.Body
+		notFound = "Request record not found"
+	default:
+		body, err = h.db.PromptDiagnosticBody(ctx, id, part, digest)
+	}
+	if errors.Is(err, sql.ErrNoRows) {
+		writeError(c, http.StatusNotFound, notFound)
+		return
+	}
+	if err != nil {
+		writeError(c, http.StatusInternalServerError, "Could not read archived body")
 		return
 	}
 	view := promptRequestDiagnosticInput{Encoding: "utf-8"}

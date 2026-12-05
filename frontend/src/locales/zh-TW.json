@@ -5950,6 +5950,8 @@
     "usageLogBatchSizeDesc": "緩衝區達到此筆數後批次寫入資料庫（1~1000，5k RPM 建議 200~500）。",
     "usageLogFlushInterval": "日誌寫入間隔",
     "usageLogFlushIntervalDesc": "未達到批次大小時，最多等待幾秒寫入一次（1~300）。",
+    "errorDiagnostics": "錯誤診斷",
+    "errorDiagnosticsDesc": "開啟後，請求最終成功時會捨棄診斷資料；最終失敗時會保留原始請求與各次嘗試的診斷資訊。不影響 Prompt 完整封存。",
     "billingTierPolicy": "Tier 計費策略",
     "billingTierPolicyDesc": "actual 以請求 Tier 為計費上限，僅在上游回傳較便宜檔位時降價，絕不因上游回傳而漲價；requested 始終依請求意圖計費。注意：ChatGPT OAuth 路徑上游可能恆回傳 default，即使 Fast 實際已生效——回傳值無法單獨證明請求未被加速。",
     "billingTierPolicyActual": "上游只降不漲",

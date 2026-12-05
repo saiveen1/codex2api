@@ -317,8 +317,20 @@ func (h *Handler) forwardResponsesWebSocketTurn(c *gin.Context, conn *websocket.
 	// The lane's parent context belongs to the connection; each turn owns a fresh budget.
 	c.Request = c.Request.WithContext(withNewWSBusyWaitBudget(c.Request.Context()))
 	c.Set(promptArchiveReceiptKey, nil)
+	c.Set(failureCaptureKey, nil)
 	defer releasePromptRequestFrameBody(c)
-	defer finishRequestDiagnostic(c, nil, false)
+	defer func() {
+		if v := recover(); v != nil {
+			finishFailureArchive(c, true)
+			panic(v)
+		}
+		if a := failureCapture(c); returnErr != nil && a != nil {
+			if state, _ := a.delivery(); state == "" {
+				a.delivered("failure", diagnosticError{})
+			}
+		}
+		finishRequestDiagnostic(c, nil, false)
+	}()
 	reservation, admitted := security.TryAcquireRequestMemory(int64(len(rawPayload)))
 	if !admitted {
 		apiErr := api.NewAPIError(api.ErrCodeServiceUnavailable, "Request memory capacity exhausted, please retry later", api.ErrorTypeServer)
@@ -340,8 +352,8 @@ func (h *Handler) forwardResponsesWebSocketTurn(c *gin.Context, conn *websocket.
 	if options != nil && options.clientFrame != nil {
 		ingressFrame = options.clientFrame
 	}
-	if h.preparePromptArchive(c, ingressFrame) {
-		finish := h.beginPromptRequest(c, ingressFrame, "application/json", "websocket")
+	{
+		finish := h.beginModelRecording(c, ingressFrame, "application/json", "websocket")
 		defer func() {
 			if returnErr != nil && c.GetString(promptRequestAction) != "block" {
 				markPromptRequestAction(c, "error")

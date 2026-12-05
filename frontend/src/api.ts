@@ -1,4 +1,5 @@
 import type { ProxySubscriptionEngine, ProxySubscriptionInput, ProxySubscription, ProxySubscriptionsView } from './types'
+import { isDiagnosticCaptureId } from './lib/diagnosticContext'
 import { intelligenceQuery, type IntelligenceSettings, type IntelligenceAccount, type IntelligenceRun, type IntelligenceRunSummary, type IntelligenceBar, type IntelligenceRuleParticipant, type IntelligencePage } from './lib/intelligenceCheck.ts'
 import { qualityTestFilterQuery, type QualityTestJob, type QualityTestJobsFilter, type QualityTestJobsResponse, type QualityTestPrompt } from './lib/qualityTest.ts'
 import type {
@@ -1670,10 +1671,11 @@ export const api = {
     }),
   getPromptRequest: (id: number, signal?: AbortSignal) =>
     request<PromptRequestDetail>(`/prompt-filter/requests/${id}`, { signal }),
-  getPromptRequestDiagnosticInput: (id: number, signal: AbortSignal, evidence?: { part: 'submitted' | 'error_raw'; digest: string }) => {
+  getPromptRequestDiagnosticInput: (id: number | string, signal: AbortSignal, evidence?: { part: 'submitted' | 'error_raw'; digest: string }) => {
+    if (!(typeof id === 'number' ? Number.isSafeInteger(id) && id > 0 : isDiagnosticCaptureId(id))) throw new Error('Invalid diagnostic archive ID')
     const search = evidence ? `?${new URLSearchParams(evidence)}` : ''
     return request<{ text: string; encoding: 'utf-8' | 'base64'; truncated: false }>(
-      `/prompt-filter/requests/${id}/diagnostic-input${search}`, { method: 'GET', signal },
+      `/prompt-filter/requests/${encodeURIComponent(String(id))}/diagnostic-input${search}`, { method: 'GET', signal },
     )
   },
   getPromptRequestImage: (id: number, index: number, signal?: AbortSignal) =>

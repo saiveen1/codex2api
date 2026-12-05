@@ -190,6 +190,20 @@ test('prompt archive lookup requires explicit recorded status and a positive saf
   assert.deepEqual(archive({ status: 'recorded', record_id: 7 }), { status: 'recorded', recordId: 7, submittedDigest: undefined, errorDigest: undefined })
 })
 
+test('failure-only receipts require a canonical UUID and preserve attempt evidence', () => {
+  const capture_id = '12345678-1234-4abc-8def-123456789abc'
+  const digest = 'a'.repeat(64)
+  const archive = prompt_archive => getDiagnosticPromptArchive(parseDiagnosticContext(JSON.stringify({ prompt_archive })))
+  assert.deepEqual(archive({ status: 'failure_only', capture_id, submitted_digest: digest, error_digest: digest, submitted_status: 'partial', error_status: 'transport_prefix' }), {
+    status: 'failure_only', recordId: capture_id, submittedDigest: digest, errorDigest: digest, submittedStatus: 'partial', errorStatus: 'transport_prefix',
+  })
+  for (const invalid of [undefined, 123, '', capture_id.toUpperCase(), `${capture_id}\n`, ` ${capture_id}`, `${capture_id}/../41`, '41']) {
+    assert.deepEqual(archive({ status: 'failure_only', capture_id: invalid, record_id: 41 }), { status: 'invalid_capture_id' })
+  }
+  assert.deepEqual(archive({ status: 'diagnostics_off', record_id: 41, capture_id }), { status: 'diagnostics_off' })
+  assert.deepEqual(archive({ status: 'recorded', record_id: 41, capture_id }), { status: 'recorded', recordId: 41, submittedDigest: undefined, errorDigest: undefined })
+})
+
 test('only exact SHA-256 digests from the archive identify submitted and error originals', () => {
   const submitted_digest = 'ab01'.repeat(16)
   const error_digest = 'dea0'.repeat(16)

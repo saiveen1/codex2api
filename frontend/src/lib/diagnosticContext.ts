@@ -122,9 +122,21 @@ export function getDiagnosticRequestScopes(event: DiagnosticRecord): DiagnosticR
   }
 }
 
-export type PromptArchiveState =
-  | { status: 'recorded'; recordId: number; submittedDigest?: string; errorDigest?: string; submittedStatus?: string; errorStatus?: string }
-  | { status: 'legacy' | 'invalid_record_id' | 'inspection_off' | 'scope_limited' | 'key_excluded' | 'write_failed' | 'body_unavailable' | 'not_reached' | 'unavailable' }
+type ArchiveEvidence = { submittedDigest?: string; errorDigest?: string; submittedStatus?: string; errorStatus?: string }
+export type ReadablePromptArchive = ArchiveEvidence & (
+  | { status: 'recorded'; recordId: number }
+  | { status: 'failure_only'; recordId: string }
+)
+export type PromptArchiveState = ReadablePromptArchive
+  | { status: 'legacy' | 'invalid_record_id' | 'invalid_capture_id' | 'diagnostics_off' | 'inspection_off' | 'scope_limited' | 'key_excluded' | 'write_failed' | 'body_unavailable' | 'not_reached' | 'unavailable' }
+
+export function isDiagnosticCaptureId(value: unknown): value is string {
+  return typeof value === 'string' && value.length === 36 && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(value)
+}
+
+export function isReadablePromptArchive(archive: PromptArchiveState): archive is ReadablePromptArchive {
+  return archive.status === 'recorded' || archive.status === 'failure_only'
+}
 
 function diagnosticArchiveDigest(value: unknown): string | undefined {
   return typeof value === 'string' && value.length === 64 && !/[^a-f0-9]/.test(value) ? value : undefined
@@ -138,17 +150,23 @@ export function getDiagnosticPromptArchive(parsed: DiagnosticContextParseResult)
   const archive = diagnosticRecord(parsed.event.prompt_archive)
   const status = archive?.status
   switch (status) {
-    case 'recorded': {
-      const [recordId] = diagnosticIDs([archive?.record_id])
-      if (recordId === undefined) return { status: 'invalid_record_id' }
+    case 'recorded':
+    case 'failure_only': {
+      const [numericId] = diagnosticIDs([archive?.record_id])
+      if (status === 'recorded' && numericId === undefined) return { status: 'invalid_record_id' }
+      if (status === 'failure_only' && !isDiagnosticCaptureId(archive?.capture_id)) return { status: 'invalid_capture_id' }
+      const identity = status === 'recorded'
+        ? { status, recordId: numericId! } as const
+        : { status, recordId: archive!.capture_id as string } as const
       return {
-        status, recordId,
+        ...identity,
         submittedDigest: diagnosticArchiveDigest(archive?.submitted_digest),
         errorDigest: diagnosticArchiveDigest(archive?.error_digest),
         ...(typeof archive?.submitted_status === 'string' && { submittedStatus: archive.submitted_status }),
         ...(typeof archive?.error_status === 'string' && { errorStatus: archive.error_status }),
       }
     }
+    case 'diagnostics_off':
     case 'inspection_off':
     case 'scope_limited':
     case 'key_excluded':

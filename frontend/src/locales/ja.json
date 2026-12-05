@@ -5640,6 +5640,8 @@
     "usageLogBatchSizeDesc": "バッファがこの件数に達するとデータベースへ一括書き込みします（1〜1000、5k RPM 環境では 200〜500 を推奨）。",
     "usageLogFlushInterval": "ログフラッシュ間隔",
     "usageLogFlushIntervalDesc": "バッチサイズに達していない場合でも、最大でこの秒数ごとに書き込みを行います（1〜300）。",
+    "errorDiagnostics": "エラー診断",
+    "errorDiagnosticsDesc": "有効にすると、リクエストが最終的に成功した場合は診断データを破棄し、最終的に失敗した場合は元のリクエストと各試行の診断情報を保存します。Prompt の完全アーカイブには影響しません。",
     "billingTierPolicy": "Tier 課金ポリシー",
     "billingTierPolicyDesc": "actual はリクエストされた Tier を課金上限とし、アップストリームからより安価なティアが返された場合のみ値下げし、返却値によって値上げすることはありません。requested は常にリクエストの指定どおりに課金します。注意：ChatGPT OAuth 経路では、Fast が実際に適用されていてもアップストリームが常に default を返す場合があるため、返却値だけでは高速化されていないことの証明にはなりません。",
     "billingTierPolicyActual": "アップストリームは値下げのみ",

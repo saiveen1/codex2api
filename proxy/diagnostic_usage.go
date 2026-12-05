@@ -173,7 +173,8 @@ func persistDiagnosticOnlyUsage(c *gin.Context, e diagnosticEvent, encoded, ua, 
 	if a == nil || e.Outcome != "failure" || e.OutcomeStatus < 400 || (e.RouteMatch != diagnosticRouteUnmatched && isModelCatalogRequest(c)) {
 		return
 	}
-	terminal := e.Event == "request_end" && (e.Decision != nil || e.Stage == "panic")
+	capture := failureCapture(c)
+	terminal := e.Event == "request_end" && (e.Decision != nil || e.Stage == "panic" || (capture != nil && !capture.failureRow.Load()))
 	a.mu.Lock()
 	db, logged := a.diagnosticDB, a.diagnosticUsageLogged
 	if db != nil && !logged {

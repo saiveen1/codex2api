@@ -70,6 +70,31 @@ func (db *DB) ensurePromptRequestExclusions(ctx context.Context) error {
 	return err
 }
 
+// PromptDiagnosticKeyExcluded reports the explicit recording opt-out for one key.
+// SaveFailureDiagnostic rechecks it under the write transaction before publishing.
+func (db *DB) PromptDiagnosticKeyExcluded(ctx context.Context, id int64) (bool, error) {
+	return promptDiagnosticKeyExcluded(ctx, db.conn, id)
+}
+
+func promptDiagnosticKeyExcluded(ctx context.Context, reader interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}, id int64) (bool, error) {
+	if id <= 0 {
+		return false, nil
+	}
+	var excluded bool
+	err := reader.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM api_keys WHERE id=$1 AND prompt_request_excluded=TRUE)`, id).Scan(&excluded)
+	return excluded, err
+}
+
+func (db *DB) lockPromptRequestRecording(ctx context.Context, tx *sql.Tx, id int64) error {
+	if db.isSQLite() || id <= 0 {
+		return nil
+	}
+	_, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock_shared(hashtextextended('prompt-request-recording:' || $1::bigint::text, 0))`, id)
+	return err
+}
+
 func (db *DB) SetPromptRequestExcludedKeys(ctx context.Context, ids []int64) ([]PromptRequestKeyRecording, error) {
 	requested := make(map[int64]bool, len(ids))
 	for _, id := range ids {
@@ -129,6 +154,10 @@ func (db *DB) SetPromptRequestExcludedKeys(ctx context.Context, ids []int64) ([]
 			}
 			if exclude {
 				if err := hidePromptRequestsForKey(ctx, tx, key.ID); err != nil {
+					return err
+				}
+				if _, err := tx.ExecContext(ctx, `UPDATE failure_diagnostic_evidence SET recording_hidden=TRUE
+					WHERE part='ingress' AND api_key_id=$1 AND recording_hidden=FALSE`, key.ID); err != nil {
 					return err
 				}
 			}

@@ -1426,6 +1426,7 @@ func (db *DB) migrate(ctx context.Context) error {
 				usage_probe_responses_fallback_enabled BOOLEAN DEFAULT TRUE,
 				import_usage_probe_enabled BOOLEAN DEFAULT TRUE,
 				import_training_opt_out_enabled BOOLEAN NOT NULL DEFAULT FALSE,
+				error_diagnostics_enabled BOOLEAN NOT NULL DEFAULT TRUE,
 				recovery_probe_interval_minutes INT DEFAULT 30,
 			scheduler_mode VARCHAR(20) DEFAULT 'round_robin',
 			response_cache_local_max_bytes BIGINT NOT NULL DEFAULT 67108864,
@@ -1526,6 +1527,7 @@ func (db *DB) migrate(ctx context.Context) error {
 	ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS usage_probe_responses_fallback_enabled BOOLEAN DEFAULT TRUE;
 	ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS import_usage_probe_enabled BOOLEAN DEFAULT TRUE;
 	ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS import_training_opt_out_enabled BOOLEAN NOT NULL DEFAULT FALSE;
+	ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS error_diagnostics_enabled BOOLEAN NOT NULL DEFAULT TRUE;
 	ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS recovery_probe_interval_minutes INT DEFAULT 30;
 	ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS background_quiet_hours TEXT DEFAULT '[]';
 	ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS scheduler_mode VARCHAR(20) DEFAULT 'round_robin';
@@ -2610,6 +2612,7 @@ type SystemSettings struct {
 	UsageLogMode                       string
 	UsageLogBatchSize                  int
 	UsageLogFlushIntervalSeconds       int
+	ErrorDiagnosticsEnabled            *bool // nil defaults to true; write via SaveErrorDiagnosticsEnabled.
 	StreamFlushPolicy                  string
 	StreamFlushIntervalMS              int
 	FirstTokenMode                     string
@@ -2935,7 +2938,7 @@ func (db *DB) GetSystemSettings(ctx context.Context) (*SystemSettings, error) {
 		       COALESCE(background_quiet_hours, '[]'),
 		       COALESCE(claude_oauth_keepalive_enabled, false),
 		       import_training_opt_out_enabled, codex_plan_model_allowlists, codex_model_auto_sync_mode,
-		       COALESCE(disable_chat_completions, false)
+		       COALESCE(disable_chat_completions, false), error_diagnostics_enabled
 			FROM system_settings WHERE id = 1
 		`).Scan(
 		&s.SiteName, &s.SiteLogo,
@@ -3027,6 +3030,7 @@ func (db *DB) GetSystemSettings(ctx context.Context) (*SystemSettings, error) {
 		&s.AutoResetCreditsOnExhaustionEnabled,
 		&s.CodexWSDownstreamKeepaliveSlots, &s.BackgroundQuietHours, &s.ClaudeOAuthKeepaliveEnabled,
 		&s.ImportTrainingOptOutEnabled, &codexPlanModelAllowlists, &s.CodexModelAutoSyncMode, &s.DisableChatCompletions,
+		&s.ErrorDiagnosticsEnabled,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
