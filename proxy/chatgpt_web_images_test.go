@@ -23,13 +23,14 @@ import (
 )
 
 type webFixture struct {
-	handler *Handler
-	key     *database.APIKeyRow
-	account *auth.Account
-	db      *database.DB
-	dbPath  string
-	calls   atomic.Int32
-	checks  atomic.Int32
+	handler            *Handler
+	key                *database.APIKeyRow
+	account            *auth.Account
+	db                 *database.DB
+	dbPath             string
+	calls              atomic.Int32
+	checks             atomic.Int32
+	alternateAccountID atomic.Int64
 }
 
 func newWebFixture(t *testing.T, respond func(http.ResponseWriter, *http.Request, chatGPTWebRequest)) *webFixture {
@@ -53,7 +54,11 @@ func newWebFixture(t *testing.T, respond func(http.ResponseWriter, *http.Request
 			w.WriteHeader(400)
 			return
 		}
-		if body.AccessToken != "fixture-access-token" || body.AccountID != f.account.ID() || body.ChatGPTAccountID != "fixture-upstream-account" {
+		wantAccount := f.account.ID()
+		if strings.HasSuffix(body.ExecutionID, "-alt") {
+			wantAccount = f.alternateAccountID.Load()
+		}
+		if body.AccessToken != "fixture-access-token" || body.AccountID != wantAccount || body.ChatGPTAccountID != "fixture-upstream-account" {
 			t.Error("account snapshot changed")
 		}
 		if body.CredentialRevision != chatGPTWebHash(body.AccessToken) {

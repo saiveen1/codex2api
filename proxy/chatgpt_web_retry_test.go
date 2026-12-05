@@ -85,6 +85,7 @@ func TestChatGPTWebSafeFailureSwitchesAccountOnce(t *testing.T) {
 				_ = enc.Encode(chatGPTWebEvent{Type: "error", Stage: "preparing", Code: tc.code, HTTPStatus: 429, NotSubmitted: tc.proof, ResultUnknown: tc.unknown})
 			})
 			other := readyWebSchedulingAccount(t, f, webAdmissionGroup(t, f, "retry reserve"), nil)
+			f.alternateAccountID.Store(other.ID())
 			limits := f.key.Limits
 			limits.ModelRequestLimits = []database.APIKeyModelRequestLimit{{ID: "web-image", Model: "gpt-image-2", Window: "week", MaxRequests: 1, Timezone: "UTC", ResetWeekday: 1, ResetTime: "00:00"}}
 			webAdmissionKey(t, f, nil, limits)
