@@ -476,23 +476,32 @@ func webOpaqueID(value string) string {
 }
 
 func (h *Handler) runChatGPTWebImage(c *gin.Context, cfg chatGPTWebConfig, req chatGPTWebRequest, stream bool) (imageCallResult, string, error) {
+	var usage []*database.UsageLogInput
+	defer func() {
+		if len(usage) == 2 {
+			usage[0].IsRetryAttempt = true
+		}
+		for _, row := range usage {
+			h.logUsageForRequest(c, row)
+		}
+	}()
 	alternate := req
 	alternate.ExecutionID += "-alt"
 	// A replay must find the original alternate, not start another submission.
 	if _, err := h.db.GetChatGPTWebExecution(c.Request.Context(), alternate.ExecutionID, requestAPIKeyID(c)); err == nil {
-		result, err := h.runChatGPTWebImageAttempt(c, cfg, alternate, stream, 2)
+		result, err := h.runChatGPTWebImageAttempt(c, cfg, alternate, stream, 2, &usage)
 		return result, alternate.ExecutionID, err
 	} else if !errors.Is(err, sql.ErrNoRows) {
 		return imageCallResult{}, req.ExecutionID, &chatGPTWebFailure{"internal_error", http.StatusInternalServerError, false}
 	}
-	result, err := h.runChatGPTWebImageAttempt(c, cfg, req, stream, 1)
+	result, err := h.runChatGPTWebImageAttempt(c, cfg, req, stream, 1, &usage)
 	var failure *webExecutionFailure
 	if !errors.As(err, &failure) || !failure.notSubmitted || c.Request.Context().Err() != nil {
 		return result, req.ExecutionID, err
 	}
 	c.Set(chatGPTWebExcludedAccount, failure.accountID)
 	defer c.Set(chatGPTWebExcludedAccount, int64(0))
-	other, otherErr := h.runChatGPTWebImageAttempt(c, cfg, alternate, stream, 2)
+	other, otherErr := h.runChatGPTWebImageAttempt(c, cfg, alternate, stream, 2, &usage)
 	var otherFailure *webExecutionFailure
 	if otherErr != nil && !errors.As(otherErr, &otherFailure) {
 		// No alternate execution was created; report the original evidence.
@@ -501,7 +510,7 @@ func (h *Handler) runChatGPTWebImage(c *gin.Context, cfg chatGPTWebConfig, req c
 	return other, alternate.ExecutionID, otherErr
 }
 
-func (h *Handler) runChatGPTWebImageAttempt(c *gin.Context, cfg chatGPTWebConfig, req chatGPTWebRequest, stream bool, attempt int) (result imageCallResult, runErr error) {
+func (h *Handler) runChatGPTWebImageAttempt(c *gin.Context, cfg chatGPTWebConfig, req chatGPTWebRequest, stream bool, attempt int, usage *[]*database.UsageLogInput) (result imageCallResult, runErr error) {
 	ctx := c.Request.Context()
 	now := time.Now()
 	owner := NewUpstreamSessionUUID()
@@ -625,7 +634,7 @@ func (h *Handler) runChatGPTWebImageAttempt(c *gin.Context, cfg chatGPTWebConfig
 			}
 			cancel()
 		}
-		logInput := &database.UsageLogInput{Channel: database.UpstreamChannelChatGPTWeb, AccountID: account.ID(), Model: req.Model, Endpoint: c.Request.URL.Path, InboundEndpoint: c.Request.URL.Path, UpstreamEndpoint: "/backend-api/f/conversation", StatusCode: status, DurationMs: int(time.Since(started).Milliseconds()), Stream: stream, AttemptIndex: attempt, IsRetryAttempt: attempt > 1}
+		logInput := &database.UsageLogInput{Channel: database.UpstreamChannelChatGPTWeb, AccountID: account.ID(), Model: req.Model, Endpoint: c.Request.URL.Path, InboundEndpoint: c.Request.URL.Path, UpstreamEndpoint: "/backend-api/f/conversation", StatusCode: status, DurationMs: int(time.Since(started).Milliseconds()), Stream: stream, AttemptIndex: attempt}
 		if runErr != nil {
 			logInput.ErrorMessage = chatGPTWebErrorMessage(code)
 			logInput.UpstreamErrorKind = "chatgpt_web"
@@ -648,7 +657,7 @@ func (h *Handler) runChatGPTWebImageAttempt(c *gin.Context, cfg chatGPTWebConfig
 		}
 		contextJSON, _ := json.Marshal(diagnostic)
 		logInput.DiagnosticContext = string(contextJSON)
-		h.logUsageForRequest(c, logInput)
+		*usage = append(*usage, logInput)
 	}()
 	if existing == nil {
 		if err := ConsumeAPIKeyModelRequestQuota(ctx, req.Model); err != nil {

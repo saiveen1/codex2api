@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"database/sql"
 	"encoding/json"
 	"net/http"
 	"strings"
@@ -109,6 +110,16 @@ func TestChatGPTWebSafeFailureSwitchesAccountOnce(t *testing.T) {
 			usage, err := f.db.GetAPIKeyModelRequestUsage(t.Context(), f.key.ID, f.key.Limits.ModelRequestLimits, time.Now())
 			if err != nil || len(usage) != 1 || usage[0].Used != 1 {
 				t.Fatalf("alternate should share one logical Key request: %+v, %v", usage, err)
+			}
+			f.db.FlushUsageLogs()
+			conn, err := sql.Open("sqlite", f.dbPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			var count, retryFailures int
+			if err := conn.QueryRow(`SELECT count(*), SUM(CASE WHEN status_code=429 AND attempt_index=1 AND is_retry_attempt THEN 1 WHEN status_code=200 AND attempt_index=2 AND NOT is_retry_attempt THEN 1 ELSE 0 END) FROM usage_logs WHERE channel='chatgpt_web'`).Scan(&count, &retryFailures); err != nil || count != 2 || retryFailures != 2 {
+				t.Fatalf("unexpected usage markers: %d/%d, %v", retryFailures, count, err)
 			}
 		})
 	}
