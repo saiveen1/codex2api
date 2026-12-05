@@ -10,6 +10,7 @@ from contract import SafeError, safe_id
 
 POINTER = re.compile(r"(?:file-service|sediment)://([A-Za-z0-9_-]{1,160})")
 REAL_FILE = re.compile(r"\bfile_00000000[a-f0-9]{24}\b")
+REPLY_EVIDENCE_LIMIT = 4096
 
 
 def failure(payload):
@@ -43,6 +44,7 @@ class Conversation:
         self.document, self.last_path = {}, None
         self.error, self.text_terminal, self.terminal = None, False, False
         self.output_moderated = False
+        self.visible_reply, self.reply_truncated = "", False
 
     def feed(self, event):
         if not isinstance(event, dict):
@@ -100,7 +102,7 @@ class Conversation:
         except (KeyError, IndexError, ValueError, TypeError):
             return
 
-    def inspect(self, payload):
+    def inspect(self, payload, *, capture_reply=True):
         if not isinstance(payload, dict):
             return
         if payload.get("conversation_id"):
@@ -124,11 +126,15 @@ class Conversation:
         if role == "assistant" and terminal and message.get("recipient", "all") == "all" and content.get("content_type") == "text":
             parts = [p.strip() for p in content.get("parts", []) if isinstance(p, str) and p.strip()]
             self.text_terminal = bool(parts)
-            self.output_moderated = (message.get("channel") in (None, "final", "commentary")
-                                     and not metadata.get("is_visually_hidden_from_conversation")
-                                     and " ".join(parts).replace("’", "'").startswith(
-                                         "We're so sorry, but the image we created may violate our guardrails "
-                                         "around nudity, sexuality, or erotic content."))
+            visible = (message.get("channel") in (None, "final", "commentary")
+                       and not metadata.get("is_visually_hidden_from_conversation"))
+            reply = " ".join(parts) if visible else ""
+            self.output_moderated = reply.replace("’", "'").startswith(
+                "We're so sorry, but the image we created may violate our guardrails "
+                "around nudity, sexuality, or erotic content.")
+            if capture_reply and reply:
+                self.visible_reply = reply[:REPLY_EVIDENCE_LIMIT]
+                self.reply_truncated = len(reply) > REPLY_EVIDENCE_LIMIT
         if metadata.get("async_task_id"):
             self.task_id = safe_id(metadata["async_task_id"])
         if role != "tool":
@@ -150,9 +156,10 @@ class Conversation:
     def conversation(self, payload):
         if payload.get("conversation_id"):
             self.inspect({"conversation_id": payload["conversation_id"]})
-        for node in (payload.get("mapping") or {}).values():
+        # A recovered conversation can include old or alternate branches.
+        for node_id, node in (payload.get("mapping") or {}).items():
             if isinstance(node, dict):
-                self.inspect(node)
+                self.inspect(node, capture_reply=node_id == payload.get("current_node"))
         self.inspect(payload)
 
     def tasks(self, payload):

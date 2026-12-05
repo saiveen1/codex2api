@@ -149,7 +149,7 @@ async function pageFixture(t, route, width = 1280, { failCatalog = false, webIma
     if (webImageFailure) Object.assign(log, {
       endpoint: '/v1/images/generations', request_id: 'fixture-web-request', status_code: 400,
       upstream_error_kind: 'chatgpt_web', error_message: 'The upstream returned text instead of an image',
-      diagnostic_context: JSON.stringify({ schema: 2, provider: 'chatgpt_web', execution_id: 'fixture-web-execution', outcome: 'failed', last_confirmed_stage: 'submitted', asset_count: 0, error_code: 'upstream_text_reply' }),
+      diagnostic_context: JSON.stringify({ schema: 2, provider: 'chatgpt_web', execution_id: 'fixture-web-execution', outcome: 'failed', last_confirmed_stage: 'submitted', asset_count: 0, error_code: 'upstream_text_reply', ...(webImageFailure === 'with-reply' ? { upstream_reply: { text: 'I could not find the source image.', truncated: true } } : {}) }),
     })
     let catalogChecks = 0
     window.fetch = async (url, options = {}) => {
@@ -224,16 +224,21 @@ test('Team 503 status opens admin diagnostics with the error column hidden on de
 })
 
 test('Web image error summary opens saved failure evidence with status visible on desktop and mobile', async t => {
-  for (const width of [1280, 390]) {
-    const page = await pageFixture(t, '/usage', width, { webImageFailure: true })
+  for (const [width, webImageFailure, detail] of [[1280, 'with-reply', 'I could not find the source image.'], [390, true, '原文未保存']]) {
+    const page = await pageFixture(t, '/usage', width, { webImageFailure })
     await page.getByRole('button', { name: /HTTP 400.*Web 生图失败/ }).waitFor()
     const error = page.getByRole('button', { name: /chatgpt_web.*错误详情.*上游返回文字，未交付图片/ })
     await error.click()
     const dialog = page.getByRole('dialog')
-    for (const evidence of ['HTTP 400', 'The upstream returned text instead of an image', 'upstream_text_reply', '已提交上游 (submitted)', 'fixture-web-execution', '原文未保存']) {
+    for (const evidence of ['HTTP 400', 'The upstream returned text instead of an image', 'upstream_text_reply', '已提交上游 (submitted)', 'fixture-web-execution', detail]) {
       await dialog.getByText(evidence, { exact: false }).first().waitFor()
     }
-    assert.match(await dialog.innerText(), /记录的图片资产数\s+0/)
+    const contents = await dialog.innerText()
+    assert.match(contents, /记录的图片资产数\s+0/)
+    if (webImageFailure === 'with-reply') {
+      assert.match(contents, /上游回复（脱敏、已截断）/)
+      assert.doesNotMatch(contents, /原文未保存/)
+    }
   }
 })
 

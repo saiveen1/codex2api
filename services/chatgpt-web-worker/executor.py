@@ -126,7 +126,10 @@ class Executor:
                                           "content_policy_violation", "image_output_moderated", "upstream_text_reply"} and not state.assets
                 saved_stage = "result_unknown" if error.unknown else ("failed" if not fenced or terminal else stage)
                 self.ledger.update(execution_id, stage=saved_stage, error=error.code, unknown=int(error.unknown))
-            yield error.event(stage)
+            event = error.event(stage)
+            if error.code in {"upstream_text_reply", "image_output_moderated"} and state.visible_reply:
+                event.update(reply_text=state.visible_reply, reply_truncated=state.reply_truncated)
+            yield event
         finally:
             if backend:
                 await backend.transport.close()

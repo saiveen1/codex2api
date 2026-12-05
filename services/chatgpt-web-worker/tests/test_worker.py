@@ -684,6 +684,25 @@ async def test_terminal_image_moderation_notice(tmp_path, moderated, hidden):
     events, ledger = await execute(tmp_path, script)
     assert events[-1]['code'] == ('image_output_moderated' if moderated and not hidden else 'upstream_text_reply')
     assert events[-1]['http_status'] == 400 and ledger.get('exec-1')['stage'] == 'failed'
+    if hidden:
+        assert 'reply_text' not in events[-1]
+    else:
+        assert events[-1]['reply_text'] == notice and not events[-1]['reply_truncated']
+    assert notice not in str(ledger.public('exec-1'))
+
+
+async def test_text_reply_evidence_from_current_recovered_node_is_bounded(tmp_path):
+    notice = '未找到可用的参考图。' * 500
+    def node(text):
+        return {'message': {'author': {'role': 'assistant'}, 'channel': 'final', 'end_turn': True,
+                            'content': {'content_type': 'text', 'parts': [text]}}}
+    script = Script(sse({'conversation_id': 'conv-1'}))
+    script.conversation = {'current_node': 'current', 'mapping': {
+        'current': node(notice), 'other': node('unrelated previous branch')}}
+    events, _ = await execute(tmp_path, script)
+    assert events[-1]['code'] == 'upstream_text_reply'
+    assert events[-1]['reply_text'] == notice[:4096]
+    assert events[-1]['reply_truncated']
 
 
 async def test_partial_image_then_error_is_not_completed(tmp_path):

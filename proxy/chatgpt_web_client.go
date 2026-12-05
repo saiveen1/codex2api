@@ -165,6 +165,8 @@ type chatGPTWebEvent struct {
 	HTTPStatus     int              `json:"http_status"`
 	OriginStatus   int              `json:"origin_status"`
 	Reason         string           `json:"reason"`
+	ReplyText      string           `json:"reply_text,omitempty"`
+	ReplyTruncated bool             `json:"reply_truncated,omitempty"`
 	ResultUnknown  bool             `json:"result_unknown"`
 	UsageKnown     bool             `json:"usage_known"`
 }

@@ -472,6 +472,8 @@ function DiagnosticDetailsContent({ log, actions }: { log: UsageLog; actions: Re
 
   const event = parsed.event
   const webErrorCode = event.provider === 'chatgpt_web' ? diagnosticString(event.error_code) : undefined
+  const webReply = diagnosticRecord(event.upstream_reply)
+  const webReplyText = webErrorCode ? diagnosticString(webReply?.text) : undefined
   const selection = getSelectionReason(event)
   const promptCache = getPromptCacheDiagnostic(event)
   const busy = getWSBusyEvidence(event)
@@ -512,7 +514,8 @@ function DiagnosticDetailsContent({ log, actions }: { log: UsageLog; actions: Re
           <DetailRow label="最后确认阶段" value={event.last_confirmed_stage === 'submitted' ? '已提交上游 (submitted)' : text(event.last_confirmed_stage)} />
           <DetailRow label="记录的图片资产数" value={text(event.asset_count)} mono />
           <DetailRow label="执行 ID" value={text(event.execution_id)} mono />
-          {webErrorCode === 'upstream_text_reply' && <EmptyHint text="上游返回了文字，未交付图片。原文未保存，无法判断上游为何只返回文字。" />}
+          {webReplyText ? <DetailRow label={webReply?.truncated === true ? '上游回复（脱敏、已截断）' : '上游回复（脱敏）'} value={webReplyText} />
+            : webErrorCode === 'upstream_text_reply' && <EmptyHint text="上游返回了文字，未交付图片。原文未保存，无法判断上游为何只返回文字。" />}
         </div>
       </DetailSection>}
       <DispatchOverview log={log} event={event} />

@@ -554,6 +554,7 @@ func (h *Handler) runChatGPTWebImage(c *gin.Context, cfg chatGPTWebConfig, req c
 	started := time.Now()
 	submitted := false
 	imageValidated := false
+	var replyEvidence map[string]any
 	defer func() {
 		status := 200
 		code := ""
@@ -599,7 +600,11 @@ func (h *Handler) runChatGPTWebImage(c *gin.Context, cfg chatGPTWebConfig, req c
 				outcome = "unconfirmed"
 			}
 		}
-		contextJSON, _ := json.Marshal(map[string]any{"schema": 2, "request_id": snapshotUpstreamTrace(ctx).RequestID, "account_id": account.ID(), "provider": database.UpstreamChannelChatGPTWeb, "execution_id": execution.ID, "usage_known": false, "outcome": outcome, "last_confirmed_stage": lastStage, "asset_count": len(execution.AssetIDs), "error_code": code, "result_unknown": unknown, "validated_image": imageValidated})
+		diagnostic := map[string]any{"schema": 2, "request_id": snapshotUpstreamTrace(ctx).RequestID, "account_id": account.ID(), "provider": database.UpstreamChannelChatGPTWeb, "execution_id": execution.ID, "usage_known": false, "outcome": outcome, "last_confirmed_stage": lastStage, "asset_count": len(execution.AssetIDs), "error_code": code, "result_unknown": unknown, "validated_image": imageValidated}
+		if replyEvidence != nil {
+			diagnostic["upstream_reply"] = replyEvidence
+		}
+		contextJSON, _ := json.Marshal(diagnostic)
 		logInput.DiagnosticContext = string(contextJSON)
 		h.logUsageForRequest(c, logInput)
 	}()
@@ -749,6 +754,7 @@ func (h *Handler) runChatGPTWebImage(c *gin.Context, cfg chatGPTWebConfig, req c
 				}
 				log.Printf("[ChatGPTWeb] account_id=%d verification_reason=%s origin_http=%d", req.AccountID, reason, event.OriginStatus)
 			}
+			replyEvidence = chatGPTWebReplyEvidence(event, req, cfg.secret)
 			return result, chatGPTWebFailureFromEvent(event)
 		default:
 			return result, &chatGPTWebFailure{"worker_protocol_error", 502, true}

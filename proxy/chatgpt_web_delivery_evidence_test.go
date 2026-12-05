@@ -5,10 +5,48 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/tidwall/gjson"
 )
+
+func TestChatGPTWebTextReplyStoredOnlyInAdminDiagnostic(t *testing.T) {
+	const reason = "I could not find the source image."
+	const prompt = "private echoed prompt"
+	const signedURL = "https://example.invalid/private?signature=fixture-sig"
+	f := newWebFixture(t, func(w http.ResponseWriter, r *http.Request, req chatGPTWebRequest) {
+		enc := json.NewEncoder(w)
+		_ = enc.Encode(chatGPTWebEvent{Type: "stage", Stage: "submitted", ConversationID: "fixture"})
+		_ = enc.Encode(chatGPTWebEvent{Type: "error", Code: "upstream_text_reply", HTTPStatus: 400,
+			ReplyText: strings.Join([]string{reason, req.Prompt, signedURL, req.AccessToken, r.Header.Get("Authorization"), "\u202e", strings.Repeat("图", 600)}, " ")})
+	})
+	r := f.request(t, "/v1/images/generations", `{"prompt":"private echoed prompt"}`, "same")
+	body := r.Body.String()
+	if r.Code != 400 || gjson.Get(body, "error.code").String() != "upstream_text_reply" || strings.Contains(body, reason) || strings.Contains(body, "reply_text") {
+		t.Fatal(body)
+	}
+	f.db.FlushUsageLogs()
+	raw, err := sql.Open("sqlite", f.dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	var diagnostic, publicMessage string
+	if err := raw.QueryRow(`SELECT diagnostic_context,error_message FROM usage_logs WHERE account_id=? AND status_code=400`, f.account.ID()).Scan(&diagnostic, &publicMessage); err != nil {
+		t.Fatal(err)
+	}
+	reply := gjson.Get(diagnostic, "upstream_reply.text").String()
+	if !strings.HasPrefix(reply, reason) || !strings.Contains(reply, "[redacted URL]") || utf8.RuneCountInString(reply) != 512 || !gjson.Get(diagnostic, "upstream_reply.truncated").Bool() || strings.Contains(publicMessage, reason) {
+		t.Fatalf("incorrect reply evidence: %s / %q", diagnostic, publicMessage)
+	}
+	for _, unwanted := range []string{prompt, signedURL, "fixture-sig", "\u202e", "fixture-worker-secret-123", "fixture-access-token"} {
+		if strings.Contains(reply, unwanted) || strings.Contains(body, unwanted) {
+			t.Errorf("leaked %q", unwanted)
+		}
+	}
+}
 
 func TestChatGPTWebMultiAssetTerminalEvidence(t *testing.T) {
 	for _, tc := range []struct {
