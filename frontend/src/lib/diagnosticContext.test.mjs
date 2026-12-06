@@ -9,6 +9,7 @@ import {
   usageDiagnosticStatus,
   diagnosticErrorNotes,
   getDiagnosticError,
+  readArchivedErrorFields,
   getDiagnosticFailureEvidence,
   getDiagnosticPromptArchive,
   getDiagnosticRequestComparison,
@@ -139,6 +140,14 @@ test('prompt cache diagnostics open for successful requests and reject raw ident
   assert.deepEqual(usageDiagnosticStatus({ status_code: 200, diagnostic_context: JSON.stringify({ prompt_cache: cache }) }), { failed: false, hasPromptCache: true })
 })
 
+test('reads actual message, param and code from archived envelopes, never from echoed input', () => {
+  const error = { message: '  Unsupported MIME type.\nUse a supported type.  ', param: 'input[0].content[1].file_data', code: 'invalid_value' }
+  for (const envelope of [{ response: { error } }, { error }, { response: { status_details: { error } } }, { detail: [{ msg: error.message, param: error.param, code: error.code }] }]) {
+    assert.deepEqual(readArchivedErrorFields(JSON.stringify(envelope)), error)
+  }
+  for (const raw of ['not JSON', '{', 'null', JSON.stringify({ input: [error] })]) assert.equal(readArchivedErrorFields(raw), undefined)
+})
+
 test('generic, omitted, and unavailable evidence retain their distinct meanings', () => {
   assert.match(
     diagnosticErrorNotes({ detail: 'generic' }).join('\n'),
@@ -146,7 +155,7 @@ test('generic, omitted, and unavailable evidence retain their distinct meanings'
   )
   assert.match(
     diagnosticErrorNotes({ source: 'upstream_http', detail: 'generic', message_present: true, message_class: 'message_omitted' }).join('\n'),
-    /上游曾提供错误消息.*已因隐私保护省略/,
+    /上游曾提供错误消息.*索引摘要/,
   )
   assert.match(
     diagnosticErrorNotes({ detail: 'unavailable' }).join('\n'),
@@ -154,7 +163,7 @@ test('generic, omitted, and unavailable evidence retain their distinct meanings'
   )
   assert.match(
     diagnosticErrorNotes({ code_redacted: true }).join('\n'),
-    /已被脱敏.*不是未提供/,
+    /code 未写入索引摘要/,
   )
 })
 

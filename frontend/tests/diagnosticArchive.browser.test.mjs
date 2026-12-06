@@ -102,16 +102,93 @@ async function fixture(t, initialLog) {
 }
 
 const archiveRegion = dialog => dialog.getByRole('region', { name: '客户端原始请求正文', exact: true })
-const failureRegion = dialog => dialog.getByRole('region', { name: '已记录的错误' })
+const failureRegion = dialog => dialog.getByRole('region', { name: '已记录的错误', exact: true })
+const simpleRegion = dialog => dialog.getByRole('region', { name: '客户端传入', exact: true })
+const selectDetail = dialog => dialog.getByRole('button', { name: '详细版', exact: true }).click()
+
+test('simple and detailed views preserve archived evidence without refetching and reset on reopen', async t => {
+  const { page, dialog, button, respond } = await fixture(t, log(event))
+  const sentinel = 'FIXTURE_BINARY_SENTINEL_123456789'
+  const ingress = JSON.stringify({ model: 'fixture', input: [{ role: 'user', content: [
+    { type: 'input_text', text: '分析这个附件' },
+    { type: 'input_file', filename: 'sample.ida', file_data: `data:application/octet-stream;base64,${sentinel}` },
+  ] }] })
+  const message = 'Unsupported MIME type application/octet-stream.'
+  const param = 'input[0].content[1].file_data'
+  const rawError = JSON.stringify({ type: 'response.failed', response: { error: { message, param, code: 'invalid_value' } } })
+  await button.click()
+  const simple = dialog.getByRole('button', { name: '简单版', exact: true })
+  const detail = dialog.getByRole('button', { name: '详细版', exact: true })
+  assert.equal(await simple.getAttribute('aria-pressed'), 'true')
+  assert.equal(await detail.getAttribute('aria-pressed'), 'false')
+  await page.waitForFunction(() => window.__calls.length === 2)
+  const urls = await page.evaluate(() => window.__calls.map(call => call.url))
+  assert.deepEqual([...urls].sort(), [inputUrl, errorUrl].sort())
+  await respond(urls.indexOf(inputUrl), 200, full(ingress))
+  await respond(urls.indexOf(errorUrl), 200, full(rawError))
+  const error = failureRegion(dialog)
+  const input = simpleRegion(dialog)
+  await error.getByText(message, { exact: true }).waitFor()
+  for (const text of [param, 'invalid_value']) assert.equal(await error.getByText(text, { exact: true }).isVisible(), true)
+  for (const text of ['分析这个附件', 'sample.ida', 'application/octet-stream']) assert.equal(await input.getByText(text, { exact: false }).first().isVisible(), true)
+  assert.equal(await error.evaluate((node, inputNode) => Boolean(node.compareDocumentPosition(inputNode) & Node.DOCUMENT_POSITION_FOLLOWING), await input.elementHandle()), true)
+  assert.doesNotMatch(await dialog.innerText(), /fixture-linked-request|查看同一请求的记录|安全 JSON|请求形状|导出本次诊断|查看完整错误帧|FIXTURE_BINARY_SENTINEL/)
+  assert.equal(await dialog.locator('pre').count(), 0)
+  assert.equal(await archiveRegion(dialog).count(), 0)
+
+  await detail.click()
+  assert.equal(await simple.getAttribute('aria-pressed'), 'false')
+  assert.equal(await detail.getAttribute('aria-pressed'), 'true')
+  assert.equal(await archiveRegion(dialog).getByRole('region', { name: '客户端原始请求正文内容' }).textContent(), ingress)
+  await error.getByText('查看完整错误帧', { exact: true }).click()
+  assert.equal(await error.getByRole('region', { name: '上游错误原文内容' }).textContent(), rawError)
+  await error.getByRole('button', { name: '复制上游错误原文' }).click()
+  assert.equal(await page.evaluate(() => window.__copied), rawError)
+  assert.equal(await page.evaluate(() => window.__calls.length), 2)
+  await simple.click()
+  assert.equal(await simple.getAttribute('aria-pressed'), 'true')
+  assert.equal(await detail.getAttribute('aria-pressed'), 'false')
+  assert.equal(await input.getByText('分析这个附件', { exact: false }).first().isVisible(), true)
+  assert.doesNotMatch(await dialog.innerText(), /FIXTURE_BINARY_SENTINEL|查看完整错误帧|fixture-linked-request/)
+  await detail.click()
+  assert.equal(await page.evaluate(() => window.__calls.length), 2)
+  await page.keyboard.press('Escape')
+  await dialog.waitFor({ state: 'hidden' })
+  await button.click()
+  assert.equal(await simple.getAttribute('aria-pressed'), 'true')
+  assert.equal(await detail.getAttribute('aria-pressed'), 'false')
+})
+
+test('simple view preserves plain and binary archived error fallbacks', async t => {
+  for (const errorBody of [full('plain upstream error fixture'), full('AP+A/w==', 'base64')]) {
+    const { page, dialog, button, respond } = await fixture(t, log(event))
+    await button.click()
+    await page.waitForFunction(() => window.__calls.length === 2)
+    const urls = await page.evaluate(() => window.__calls.map(call => call.url))
+    await respond(urls.indexOf(inputUrl), 200, full('fixture input'))
+    await respond(urls.indexOf(errorUrl), 200, errorBody)
+    if (errorBody.encoding === 'base64') {
+      await failureRegion(dialog).getByText('错误体是二进制数据，详细版可查看和复制完整字节。').waitFor()
+      assert.doesNotMatch(await dialog.innerText(), /AP\+A\/w==/)
+      await selectDetail(dialog)
+    }
+    await failureRegion(dialog).getByText(errorBody.text, { exact: true }).waitFor()
+    assert.equal(await dialog.getByText('查看完整错误帧', { exact: true }).count(), 0)
+  }
+})
 
 test('failed detail shows and copies complete originals separately from safe JSON', async t => {
-  const { page, dialog, button, respond } = await fixture(t, log(event))
+  const reported = { ...event, error: { source: 'upstream_stream', detail: 'structured', code: 'invalid_value', message_present: true, message_class: 'message_omitted', param_redacted: true } }
+  const { page, dialog, button, respond } = await fixture(t, log(reported))
   const prompt = '\r\n  exact archive prompt  \n![literal](https://archive-img.test/markdown)\n<img src="https://archive-img.test/html">\n' + 'long body\n'.repeat(8000) + 'end of body  '
-  const rawError = '  private upstream error fixture\r\n<img src="https://archive-img.test/error">  '
+  const param = 'input[0].content[1].file_data'
+  const message = 'Unsupported MIME type application/octet-stream.\n<img src="https://archive-img.test/error">'
+  const rawError = JSON.stringify({ type: 'response.failed', response: { error: { code: 'invalid_value', type: 'invalid_request_error', param, message } } }, null, 2) + '\r\n'
   const submitted = 'KLUv/Q==' // Original Zstandard magic bytes in Base64.
   assert.equal(await page.evaluate(() => window.__calls.length), 0)
   await button.focus()
   await page.keyboard.press('Enter')
+  await selectDetail(dialog)
   const archive = archiveRegion(dialog)
   await archive.getByText(/正在读取/).waitFor()
   await page.waitForFunction(() => window.__calls.length === 2)
@@ -122,15 +199,22 @@ test('failed detail shows and copies complete originals separately from safe JSO
   await respond(calls.findIndex(call => call.url === errorUrl), 200, full(rawError))
   assert.equal(await archive.getByRole('region', { name: '客户端原始请求正文内容' }).textContent(), prompt)
   const error = failureRegion(dialog)
+  assert.equal(await error.getByLabel('错误消息', { exact: true }).textContent(), message)
+  assert.equal(await error.getByText(param, { exact: true }).isVisible(), true)
+  await error.getByText('查看完整错误帧', { exact: true }).click()
   assert.equal(await error.getByRole('region', { name: '上游错误原文内容' }).textContent(), rawError)
   await archive.getByRole('button', { name: '复制客户端原始请求正文' }).click()
   assert.equal(await page.evaluate(() => window.__copied), prompt)
   await error.getByRole('button', { name: '复制上游错误原文' }).click()
   assert.equal(await page.evaluate(() => window.__copied), rawError)
-  assert.match(await error.innerText(), /web_search.*minimal/)
+  assert.match(await error.innerText(), /application\/octet-stream/)
   assert.match(await error.innerText(), /来源：上游流/)
   assert.equal(await dialog.locator('img').count(), 0)
-  assert.equal(await archive.evaluate(node => node.previousElementSibling?.getAttribute('data-slot')), 'dialog-header')
+  assert.equal(await error.evaluate((node, archiveNode) => Boolean(node.compareDocumentPosition(archiveNode) & Node.DOCUMENT_POSITION_FOLLOWING), await archive.elementHandle()), true)
+  await dialog.getByText('错误索引与指纹', { exact: false }).first().click()
+  assert.doesNotMatch(await dialog.innerText(), /隐私保护省略|message_omitted|已脱敏 \/ withheld/)
+  await dialog.getByRole('button', { name: '查看本次错误原文' }).click()
+  assert.equal(await error.evaluate(node => document.activeElement === node), true)
   const comparison = dialog.getByRole('region', { name: '推理与工具对照' })
   assert.match(await comparison.innerText(), /客户端入站\s+推理强度：minimal\s+工具类型：web_search: 1/)
   assert.match(await comparison.innerText(), /该次尝试的上游实发\s+推理强度：high\s+工具类型：function: 2/)
@@ -155,20 +239,21 @@ test('failed detail shows and copies complete originals separately from safe JSO
   await dialog.getByText('有记录安排重试，具体命中规则未记录。').waitFor()
   assert.equal(await dialog.evaluate(node => node.scrollWidth <= node.clientWidth), true)
   await dialog.getByText(/安全 JSON \/ safe JSON disclosure/).click()
-  assert.deepEqual(JSON.parse(await dialog.locator('pre').textContent()), event)
+  assert.deepEqual(JSON.parse(await dialog.locator('pre').textContent()), reported)
   await dialog.getByRole('button', { name: '复制安全 JSON' }).click()
-  assert.equal(await page.evaluate(() => window.__copied), JSON.stringify(event))
-  assert.doesNotMatch(await page.locator('#row-summary').textContent(), /exact archive prompt|private upstream error fixture/)
+  assert.equal(await page.evaluate(() => window.__copied), JSON.stringify(reported))
+  assert.doesNotMatch(await page.locator('#row-summary').textContent(), /exact archive prompt|Unsupported MIME type/)
   await dialog.getByRole('button', { name: '查看同一请求的记录' }).click()
   await dialog.waitFor({ state: 'hidden' })
   assert.equal(await page.evaluate(() => window.__searched), 'fixture-linked-request')
-  assert.doesNotMatch(await page.locator('body').textContent(), /exact archive prompt|private upstream error fixture/)
+  assert.doesNotMatch(await page.locator('body').textContent(), /exact archive prompt|Unsupported MIME type/)
 })
 
 test('archive unavailable, legacy, invalid ID and HTTP failures are distinct and never guessed', async t => {
   const { page, dialog, button, setLog, respond } = await fixture(t, log({ schema: 2, outcome: 'success', prompt_archive: event.prompt_archive }))
   await button.click()
   await dialog.waitFor()
+  await selectDetail(dialog)
   assert.equal(await archiveRegion(dialog).count(), 0)
   const archive = archiveRegion(dialog)
   await setLog(log(undefined, 400))
@@ -194,6 +279,9 @@ test('archive unavailable, legacy, invalid ID and HTTP failures are distinct and
     await respond(index, status, { error: 'unsafe error payload' })
     await archive.getByText(label).waitFor()
     assert.doesNotMatch(await archive.innerText(), /unsafe error payload/)
+    await dialog.getByRole('button', { name: '简单版', exact: true }).click()
+    assert.doesNotMatch(await simpleRegion(dialog).innerText(), /unsafe error payload|partial text must not appear/)
+    await selectDetail(dialog)
     assert.equal(await page.evaluate(index => window.__calls[index].url, index), `/api/admin/prompt-filter/requests/${record_id}/diagnostic-input`)
   }
 })
@@ -207,6 +295,7 @@ test('failure-only UUID loads, copies and exports complete originals through the
   const submitted = full('AP+A/w==', 'base64')
   const error = full('上游错误\r\n  exact')
   await button.click()
+  await selectDetail(dialog)
   await page.waitForFunction(() => window.__calls.length === 2)
   const calls = await page.evaluate(() => window.__calls.map(({ url, key }) => ({ url, key })))
   assert.deepEqual(calls.map(call => call.url).sort(), [base, `${base}?part=error_raw&digest=${errorDigest}`].sort())
@@ -241,6 +330,7 @@ test('recovered or pending failure-only archive 404 and disabled diagnostics do 
   const receipt = { status: 'failure_only', capture_id: captureId }
   const { page, dialog, button, respond, setLog } = await fixture(t, log({ ...event, prompt_archive: receipt }))
   await button.click()
+  await selectDetail(dialog)
   await respond(0, 404, { error: 'not found' })
   const archive = archiveRegion(dialog)
   await archive.getByText(/没有可用的失败请求归档.*404/).waitFor()
@@ -260,6 +350,7 @@ test('changing a digest or closing the dialog aborts and discards stale archive 
   const { page, dialog, button, setLog, respond } = await fixture(t, log(event))
   const nextDigest = 'c'.repeat(64)
   await button.click()
+  await selectDetail(dialog)
   await page.waitForFunction(() => window.__calls.length === 2)
   const oldError = await page.evaluate(url => window.__calls.findIndex(call => call.url === url), errorUrl)
   const oldInput = await page.evaluate(url => window.__calls.findIndex(call => call.url === url), inputUrl)
@@ -278,6 +369,7 @@ test('changing a digest or closing the dialog aborts and discards stale archive 
   await page.waitForFunction(index => window.__calls[index].signal.aborted, oldInput)
   await respond(oldInput, 401, { error: 'stale permissions' })
   await button.click()
+  await selectDetail(dialog)
   await page.waitForFunction(() => window.__calls.length === 5)
   const reopenedInput = await page.evaluate(url => window.__calls.findLastIndex(call => call.url === url), inputUrl)
   await respond(reopenedInput, 200, full(''))

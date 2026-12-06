@@ -1,7 +1,8 @@
-import { createContext, useContext, useEffect, useRef, useState } from 'react'
+import { createContext, useContext, useEffect, useMemo, useRef, useState } from 'react'
 import { AdminAPIError, api } from '../api'
-import { isReadablePromptArchive, type DiagnosticRecord, type PromptArchiveState, type ReadablePromptArchive } from '../lib/diagnosticContext'
+import { isReadablePromptArchive, readArchivedErrorFields, type DiagnosticRecord, type PromptArchiveState, type ReadablePromptArchive } from '../lib/diagnosticContext'
 import { Button } from '@/components/ui/button'
+import { DiagnosticSimpleClientInput } from './DiagnosticSimpleClientInput'
 
 const archiveNotices: Record<Exclude<PromptArchiveState['status'], 'recorded' | 'failure_only'>, string> = {
   invalid_capture_id: '失败请求诊断未提供有效的采集 ID。',
@@ -48,7 +49,24 @@ async function copyArchiveText(raw: string) {
   }
 }
 
-function ArchivedText({ recordId, part, digest, label = partLabels[part] }: { recordId: number | string; label?: string } & (
+function ErrorBody({ text, label, detailed }: { text: string; label: string; detailed: boolean }) {
+  const fields = useMemo(() => readArchivedErrorFields(text), [text])
+  const original = <div role="region" aria-label={`${label}内容`} tabIndex={0} className="max-h-64 overflow-auto whitespace-pre-wrap rounded-md border p-2.5 font-geist-mono text-xs [overflow-wrap:anywhere]">{text}</div>
+  if (!fields) {
+    if (detailed || text.length <= 600) return original
+    return <p className="whitespace-pre-wrap text-sm [overflow-wrap:anywhere]">{text.slice(0, 600)}… <span className="text-muted-foreground">（错误预览，详细版可看全文）</span></p>
+  }
+  return <>
+    <p aria-label="错误消息" className="max-h-48 overflow-auto whitespace-pre-wrap text-sm font-medium [overflow-wrap:anywhere]">{fields.message}</p>
+    <dl className="flex flex-wrap gap-x-5 gap-y-1 text-xs [overflow-wrap:anywhere]">
+      {fields.param && <div><dt className="inline text-muted-foreground">出错参数：</dt><dd className="inline font-geist-mono">{fields.param}</dd></div>}
+      {fields.code && <div><dt className="inline text-muted-foreground">错误码：</dt><dd className="inline font-geist-mono">{fields.code}</dd></div>}
+    </dl>
+    {detailed && <details><summary className="cursor-pointer text-xs">查看完整错误帧</summary>{original}</details>}
+  </>
+}
+
+function ArchivedText({ recordId, part, digest, label = partLabels[part], detailed = true }: { recordId: number | string; label?: string; detailed?: boolean } & (
   { part: 'input'; digest?: never } | { part: SecondaryPart; digest: string }
 )) {
   const [result, setResult] = useState<ArchiveLoad>({ state: 'loading' })
@@ -80,26 +98,29 @@ function ArchivedText({ recordId, part, digest, label = partLabels[part] }: { re
   if (result.state === 'loading') return <p role="status" className="text-xs text-muted-foreground">正在读取{label}…</p>
   if (result.state === 'error') return <p role="status" className="text-xs text-muted-foreground">{result.message}</p>
   const binary = result.encoding === 'base64'
+  if (!detailed && part === 'input') return <DiagnosticSimpleClientInput text={result.text} encoding={result.encoding} />
+  if (!detailed && binary) return <p className="text-sm">错误体是二进制数据，详细版可查看和复制完整字节。</p>
   return <>
     {binary && <p className="text-xs text-muted-foreground">原始字节以可还原的 Base64 显示和复制。</p>}
-    {result.text === '' ? <p className="text-xs text-muted-foreground">归档正文为空。</p> : (
+    {result.text === '' ? <p className="text-xs text-muted-foreground">归档正文为空。</p> : part === 'error_raw' && !binary ? <ErrorBody text={result.text} label={label} detailed={detailed} /> : (
       <div role="region" aria-label={`${label}内容`} tabIndex={0} className="max-h-48 overflow-auto whitespace-break-spaces rounded-md border border-border bg-muted/25 p-2.5 font-geist-mono text-xs leading-relaxed [overflow-wrap:anywhere] focus-visible:outline-2 focus-visible:outline-ring">{result.text}</div>
     )}
-    <div className="flex flex-wrap items-center gap-2">
+    {detailed && <div className="flex flex-wrap items-center gap-2">
       <Button type="button" variant="outline" size="xs" onClick={() => {
         void copyArchiveText(result.text).then(() => setCopyResult('已复制。'), () => setCopyResult('无法复制，请手动选中正文。'))
       }}>复制{label}{binary ? ' (Base64)' : ''}</Button>
       {copyResult && <span role="status" className="text-xs text-muted-foreground">{copyResult}</span>}
-    </div>
+    </div>}
   </>
 }
 
-export function DiagnosticArchiveInput({ archive }: { archive: PromptArchiveState }) {
+export function DiagnosticArchiveInput({ archive, detailed }: { archive: PromptArchiveState; detailed: boolean }) {
+  const heading = detailed ? partLabels.input : '客户端传入'
   return (
-    <section aria-label={partLabels.input} className="min-w-0 space-y-1.5 text-left">
-      <h3 className="text-sm font-semibold">{partLabels.input}</h3>
+    <section aria-label={heading} className="min-w-0 space-y-1.5 text-left">
+      <h3 className="text-sm font-semibold">{heading}</h3>
       {isReadablePromptArchive(archive)
-        ? <ArchivedText key={`${archive.status}:${archive.recordId}`} recordId={archive.recordId} part="input" />
+        ? <ArchivedText key={`${archive.status}:${archive.recordId}`} recordId={archive.recordId} part="input" detailed={detailed} />
         : <p className="text-xs text-muted-foreground">{archiveNotices[archive.status]}</p>}
     </section>
   )
@@ -150,15 +171,15 @@ function archivePartNotice(status?: string): string {
   }
 }
 
-export function DiagnosticArchiveError({ archive, source }: { archive: PromptArchiveState; source?: string }) {
+export function DiagnosticArchiveError({ archive, source, detailed }: { archive: PromptArchiveState; source?: string; detailed: boolean }) {
   const label = source === 'upstream_http' || source === 'upstream_stream' || source === 'upstream_handshake' ? '上游错误原文'
     : source === 'downstream_response' || source === 'websocket_gateway' ? '网关错误原文' : partLabels.error_raw
   return <div className="space-y-1.5">
-    <p className="text-xs font-medium">{label}</p>
+    <h3 className="text-sm font-semibold">{label}</h3>
     {isReadablePromptArchive(archive) && archivePartNotice(archive.errorStatus) && <p className="text-xs text-muted-foreground">{archivePartNotice(archive.errorStatus)}</p>}
     {isReadablePromptArchive(archive) && archive.errorDigest
-      ? <ArchivedText key={`${archive.recordId}:${archive.errorDigest}:${label}`} recordId={archive.recordId} part="error_raw" digest={archive.errorDigest} label={label} />
-      : <p className="text-xs text-muted-foreground">没有此失败记录可读取的{label}。</p>}
+      ? <ArchivedText key={`${archive.recordId}:${archive.errorDigest}:${label}`} recordId={archive.recordId} part="error_raw" digest={archive.errorDigest} label={label} detailed={detailed} />
+      : <p className="text-xs text-muted-foreground">没有此失败记录可读取的{label}。{!isReadablePromptArchive(archive) && archiveNotices[archive.status]}</p>}
   </div>
 }
 

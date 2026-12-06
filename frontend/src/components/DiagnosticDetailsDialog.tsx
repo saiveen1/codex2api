@@ -1,4 +1,4 @@
-import { useState, type ReactElement, type ReactNode } from 'react'
+import { useRef, useState, type ReactElement, type ReactNode } from 'react'
 import { Link } from 'react-router-dom'
 import { useTranslation } from 'react-i18next'
 import { DiagnosticArchiveError, DiagnosticArchiveExport, DiagnosticArchiveInput, DiagnosticArchiveLifetime, DiagnosticArchiveSubmitted } from './DiagnosticArchiveInput'
@@ -330,15 +330,15 @@ function RequestComparisonSide({ label, evidence }: { label: string; evidence: R
   </div>
 }
 
-function ErrorSection({ error }: { error?: DiagnosticRecord }) {
+function ErrorSection({ error, showOriginal }: { error?: DiagnosticRecord; showOriginal?: () => void }) {
   const evidence = asRecordList(error?.evidence)
   const fields = [
     { label: 'detail', value: diagnosticString(error?.detail) },
     { label: 'source', value: diagnosticString(error?.source) },
-    { label: 'code', value: diagnosticBoolean(error?.code_redacted) ? '已脱敏 / withheld' : diagnosticString(error?.code) },
-    { label: 'type', value: diagnosticBoolean(error?.type_redacted) ? '已脱敏 / withheld' : diagnosticString(error?.type) },
-    { label: 'param', value: diagnosticBoolean(error?.param_redacted) ? '已脱敏 / withheld' : diagnosticString(error?.param) },
-    { label: 'message class', value: diagnosticString(error?.message_class) },
+    { label: 'code', value: diagnosticBoolean(error?.code_redacted) ? undefined : diagnosticString(error?.code) },
+    { label: 'type', value: diagnosticBoolean(error?.type_redacted) ? undefined : diagnosticString(error?.type) },
+    { label: 'param', value: diagnosticBoolean(error?.param_redacted) ? undefined : diagnosticString(error?.param) },
+    { label: 'message class', value: error?.message_class === 'message_omitted' ? undefined : diagnosticString(error?.message_class) },
     { label: 'error fingerprint', value: diagnosticString(error?.fingerprint) },
     { label: 'body format', value: diagnosticString(error?.body_format) },
     { label: 'body bytes', value: diagnosticNumber(error?.body_bytes) !== undefined ? formatBytes(error?.body_bytes) : undefined },
@@ -347,12 +347,12 @@ function ErrorSection({ error }: { error?: DiagnosticRecord }) {
   ].filter((item): item is { label: string; value: string } => item.value !== undefined)
 
   return (
-    <DetailSection title="安全错误证据 / safe error evidence" description="如有采集，仅显示后端允许保存的元数据，不显示原始提示词、凭据或消息正文。" defaultOpen={false}>
+    <DetailSection title="错误索引与指纹" description="用于对照不同尝试，不是错误原文。" defaultOpen={false}>
       <div className="space-y-3">
-        <div className="rounded-md border border-amber-500/25 bg-amber-500/5 p-2.5 text-xs leading-relaxed text-foreground">
+        {showOriginal ? <Button size="sm" variant="outline" onClick={showOriginal}>查看本次错误原文</Button> : <div className="rounded-md border border-amber-500/25 bg-amber-500/5 p-2.5 text-xs leading-relaxed text-foreground">
           <div className="mb-1 flex items-center gap-1.5 font-semibold text-amber-700 dark:text-amber-300"><Info className="size-3.5" />如何理解此错误</div>
           <ul className="list-disc space-y-1 pl-4 text-muted-foreground">{diagnosticErrorNotes(error).map((note) => <li key={note}>{note}</li>)}</ul>
-        </div>
+        </div>}
         {fields.length > 0 ? <div className="grid gap-2 sm:grid-cols-2">{fields.map((item) => <DetailRow key={item.label} label={item.label} value={item.value} mono />)}</div> : <EmptyHint text="未记录结构化错误字段；不能据此断言上游没有提供任何内容。" />}
         <details className="rounded-md border border-border/70 bg-muted/10 p-2.5">
           <summary className="cursor-pointer text-xs font-semibold text-foreground">安全证据路径 / evidence{diagnosticBoolean(error?.evidence_truncated) ? '（已截断 / truncated）' : ''}</summary>
@@ -477,8 +477,8 @@ export function ErrorAttemptBadges({ log, parsed, className, explainRetry = fals
   )
 }
 
-function DiagnosticDetailsContent({ log, parsed, archive, actions }: {
-  log: UsageLog; parsed: DiagnosticContextParseResult; archive?: PromptArchiveState; actions: ReactNode
+function DiagnosticDetailsContent({ log, parsed, archive, actions, showOriginal }: {
+  log: UsageLog; parsed: DiagnosticContextParseResult; archive?: PromptArchiveState; actions: ReactNode; showOriginal?: () => void
 }) {
   const { t } = useTranslation()
   const attemptBadges = archive ? <ErrorAttemptBadges log={log} parsed={parsed} explainRetry /> : null
@@ -503,7 +503,6 @@ function DiagnosticDetailsContent({ log, parsed, archive, actions }: {
   const error = getDiagnosticError(event)
   const scopes = getDiagnosticRequestScopes(event)
   const comparison = getDiagnosticRequestComparison(scopes)
-  const failure = archive ? getDiagnosticFailureEvidence(event) : undefined
   const captureStatus = diagnosticString(event.capture_status)
   const captureExplanation = diagnosticCaptureExplanation(captureStatus)
   const attemptCaptureExplanation = diagnosticCaptureExplanation(scopes.requestCapture)
@@ -530,12 +529,6 @@ function DiagnosticDetailsContent({ log, parsed, archive, actions }: {
 
   return (
     <div className="space-y-3">
-      {failure && archive && <section aria-label="已记录的错误" className="space-y-1.5 border-t border-border pt-3 text-left">
-        <h3 className="text-sm font-semibold">已记录的错误</h3>
-        <DiagnosticArchiveError archive={archive} source={diagnosticString(error?.source)} />
-        <p className="break-words text-sm">{failure.summary}</p>
-        <p className="text-xs text-muted-foreground">来源：{failure.sourceLabel}</p>
-      </section>}
       {archive && <section aria-label="推理与工具对照" className="space-y-2 text-left">
         <h3 className="text-sm font-semibold">推理与工具对照</h3>
         <div className="grid gap-2 sm:grid-cols-2">
@@ -614,7 +607,7 @@ function DiagnosticDetailsContent({ log, parsed, archive, actions }: {
         description={comparison.submitted.state === 'observed' ? '来自该次尝试的传输请求；不表示上游已收到或接受。' : requestEvidenceNotices[comparison.submitted.state]}
         shape={scopes.outbound}
       />
-      <ErrorSection error={error} />
+      <ErrorSection error={error} showOriginal={showOriginal} />
 
       <details className="rounded-lg border border-border bg-muted/10">
         <summary className="cursor-pointer px-3 py-2.5 text-xs font-semibold text-foreground">安全 JSON / safe JSON disclosure</summary>
@@ -654,10 +647,13 @@ export function DiagnosticDetailsButton({ log, className, size = 'xs', variant =
   trigger?: ReactElement
   onSearchRequest?: (id: string) => void
 }) {
+  const errorPanel = useRef<HTMLElement>(null)
   const [session, setSession] = useState<AbortController | null>(null)
   const open = session !== null
+  const [detailed, setDetailed] = useState(false)
   function setOpen(next: boolean) {
-    if (!next) session?.abort()
+    if (next) setDetailed(false)
+    else session?.abort()
     setSession(next ? new AbortController() : null)
   }
   const parsed = open ? parseDiagnosticContext(log.diagnostic_context) : undefined
@@ -665,6 +661,8 @@ export function DiagnosticDetailsButton({ log, className, size = 'xs', variant =
   const archive = parsed && usageDiagnosticStatus(log, parsed).failed ? getDiagnosticPromptArchive(parsed) : undefined
   const requestId = diagnosticString(event?.request_id) ?? log.request_id
   const scopeKey = `${log.id}:${requestId ?? ''}`
+  const failure = event && archive ? getDiagnosticFailureEvidence(event) : undefined
+  const hasOriginal = archive && isReadablePromptArchive(archive) && Boolean(archive.errorDigest)
   const httpStatus = diagnosticNumber(event?.downstream_http_status) ?? log.status_code
   const internalAttempt = diagnosticNumber(event?.downstream_http_status) === undefined && (log.internal_reason === 'dispatch_terminal_diagnostic' || event?.event === 'internal_probe' || httpStatus === 598)
   const outcomeStatus = diagnosticNumber(event?.outcome_status)
@@ -682,8 +680,17 @@ export function DiagnosticDetailsButton({ log, className, size = 'xs', variant =
           <DialogTitle>诊断详情</DialogTitle>
           <DialogDescription>{internalAttempt ? '记录状态' : 'HTTP'} {httpStatus}{outcomeStatus && outcomeStatus !== httpStatus ? ` · 业务终态 ${outcomeStatus}` : ''}</DialogDescription>
         </DialogHeader>
-        {archive && <DiagnosticArchiveInput key={scopeKey} archive={archive} />}
-        {parsed && <DiagnosticDetailsContent key={scopeKey} log={log} parsed={parsed} archive={archive} actions={
+        <div role="group" aria-label="诊断视图" className="flex w-fit gap-1 rounded-md border p-1">
+          {([false, true] as const).map(value => <Button key={String(value)} type="button" size="sm" variant={detailed === value ? 'secondary' : 'ghost'} aria-pressed={detailed === value} onClick={() => setDetailed(value)}>{value ? '详细版' : '简单版'}</Button>)}
+        </div>
+        {failure && event && archive && <section key={`error:${scopeKey}`} ref={errorPanel} tabIndex={-1} aria-label="已记录的错误" className="space-y-2 text-left">
+          <DiagnosticArchiveError archive={archive} source={diagnosticString(getDiagnosticError(event)?.source)} detailed={detailed} />
+          {!hasOriginal && <p className="break-words text-sm">日志摘要：{failure.summary}</p>}
+          <p className="text-xs text-muted-foreground">来源：{failure.sourceLabel}</p>
+        </section>}
+        {!detailed && !failure && parsed && <p className="text-sm">{archive ? `日志摘要：${log.error_message || '没有可读取的错误消息。'}` : '这条记录未标为失败。'}</p>}
+        {archive && <DiagnosticArchiveInput key={`input:${scopeKey}`} archive={archive} detailed={detailed} />}
+        {detailed && parsed && <DiagnosticDetailsContent key={scopeKey} log={log} parsed={parsed} archive={archive} showOriginal={hasOriginal ? () => { errorPanel.current?.focus(); errorPanel.current?.scrollIntoView({ block: 'start' }) } : undefined} actions={
           <DiagnosticActions key={requestId} requestId={requestId} keyId={log.api_key_id} onSearchRequest={onSearchRequest ? (id) => { setOpen(false); onSearchRequest(id) } : undefined} />
         } />}
       </DialogContent>

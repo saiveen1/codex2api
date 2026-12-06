@@ -322,7 +322,22 @@ export function usageUserAgentEvidence(log: { client_user_agent?: string | null;
   return { client, clientLabel: client || '未记录客户端 UA（无法判断是否发送）', upstream, upstreamLabel, comparable, same: comparable && client === upstream, overridden: comparable && log.user_agent_overridden === true }
 }
 
-/** Explanations are deliberately evidence-limited and never infer a root cause from a generic status. */
+// Only called on the authenticated archive response, never on a usage-list row.
+export function readArchivedErrorFields(raw: string) {
+  let root: DiagnosticRecord | undefined
+  try { root = diagnosticRecord(JSON.parse(raw)) } catch { return undefined }
+  if (!root) return undefined
+  const response = diagnosticRecord(root.response)
+  const error = [response?.error, diagnosticRecord(response?.status_details)?.error, root.error,
+    Array.isArray(root.detail) ? root.detail[0] : root.detail, Array.isArray(root.errors) ? root.errors[0] : undefined,
+  ].map(diagnosticRecord).find(Boolean) ?? root
+  const message = [error.message, error.error_description, error.errorMessage, error.msg, error.detail, error.error, error.title]
+    .find((v): v is string => typeof v === 'string' && v.trim() !== '')
+  if (!message) return undefined
+  return { message, param: diagnosticString(error.param), code: diagnosticString(error.code) }
+}
+
+/** These notes describe only the summary, not whether a private archive exists. */
 export function diagnosticErrorNotes(error?: DiagnosticRecord): string[] {
   if (!error) return ['未记录结构化错误证据；这不表示上游一定没有提供任何内容。']
 
@@ -348,10 +363,10 @@ export function diagnosticErrorNotes(error?: DiagnosticRecord): string[] {
       notes.push('没有可用的错误详情；这不表示上游一定没有提供任何内容。')
       break
     case 'size_limit':
-      notes.push('错误详情受大小限制，仅保留可安全保存的元数据。')
+      notes.push('错误摘要达到大小限制；这不是原始错误体。')
       break
     case 'unstructured_omitted':
-      notes.push(`${origin}返回了非结构化错误内容，原文已省略以避免保存不安全内容。`)
+      notes.push(`${origin}返回了非结构化内容；此处只列摘要字段。`)
       break
     case 'invalid':
       notes.push('错误详情无法按预期结构解析；请结合安全证据和请求形状排查。')
@@ -360,17 +375,17 @@ export function diagnosticErrorNotes(error?: DiagnosticRecord): string[] {
 
   if (messagePresent && messageClass === 'message_omitted') {
     notes.push(origin
-      ? `${origin}曾提供错误消息，但安全证据中的原始消息已因隐私保护省略；这不表示${origin}没有提供消息。`
-      : '记录表明曾有错误消息（来源未记录），但安全证据中的原始消息已因隐私保护省略。')
+      ? `${origin}曾提供错误消息。此处是索引摘要，不含消息正文。`
+      : '记录表明曾有错误消息（来源未记录），此摘要不含正文。')
   }
   if (diagnosticBoolean(error.code_redacted)) {
-    notes.push(`${origin}错误 code 已被脱敏（withheld），不是未提供。`)
+    notes.push(`${origin}错误 code 未写入索引摘要，不表示原文没有此字段。`)
   }
   if (diagnosticBoolean(error.type_redacted)) {
-    notes.push(`${origin}错误 type 已被脱敏（withheld），不是未提供。`)
+    notes.push(`${origin}错误 type 未写入索引摘要，不表示原文没有此字段。`)
   }
   if (diagnosticBoolean(error.param_redacted)) {
-    notes.push(`${origin}错误 param 已被脱敏（withheld），不是未提供。`)
+    notes.push(`${origin}错误 param 未写入索引摘要，不表示原文没有此字段。`)
   }
 
   return notes.length > 0 ? notes : ['已记录安全错误元数据；未从该记录推断未保存的上游内容。']

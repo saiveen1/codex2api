@@ -85,10 +85,12 @@ const event = {
 test('diagnostic dialog distinguishes actual submitted context, final evidence and copies safe JSON', async t => {
   const raw = JSON.stringify(event)
   const { page, dialog } = await fixture(t, raw)
+  assert.equal(await dialog.getByRole('button', { name: '简单版', exact: true }).getAttribute('aria-pressed'), 'true')
+  await dialog.getByRole('button', { name: '详细版', exact: true }).click()
   assert.match(await page.locator('#row-summary').innerText(), /通用错误/)
   await dialog.getByText(/入站请求形状 \/ ingress request shape/).click()
   await dialog.getByText(/实发请求形状 \/ submitted upstream request shape/).click()
-  await dialog.getByText(/安全错误证据 \/ safe error evidence/).click()
+  await dialog.getByText(/错误索引与指纹/).click()
   assert.equal(await dialog.getByText('ingress-fingerprint', { exact: true }).isVisible(), true)
   assert.equal(await dialog.getByText('outbound-fingerprint', { exact: true }).isVisible(), true)
   assert.match(await dialog.innerText(), /上游错误说明为通用文本/)
@@ -106,6 +108,8 @@ test('diagnostic dialog distinguishes actual submitted context, final evidence a
 test('historical and malformed diagnostics explain their limitations without crashing', async t => {
   for (const [raw, expected] of [[undefined, /历史记录未采集诊断上下文/], ['broken JSON', /诊断上下文无效/], ['x'.repeat(25000), /诊断上下文过大/]]) {
     const { dialog } = await fixture(t, raw)
+    assert.equal(await dialog.getByRole('button', { name: '简单版', exact: true }).getAttribute('aria-pressed'), 'true')
+    await dialog.getByRole('button', { name: '详细版', exact: true }).click()
     assert.match(await dialog.innerText(), expected)
   }
 })
@@ -113,7 +117,8 @@ test('historical and malformed diagnostics explain their limitations without cra
 test('mobile local error shows gateway evidence instead of missing attempt evidence', async t => {
   const local = { ...event, stage: 'local_or_gateway', capture_status: 'partial', attempt: { index: 0, request_bytes: -1, error: { detail: 'unavailable' } }, error: { source: 'downstream_response', detail: 'structured', message_present: true, message_class: 'message_omitted' } }
   const { page, dialog } = await fixture(t, JSON.stringify(local), true)
-  await dialog.getByText(/安全错误证据 \/ safe error evidence/).click()
+  await dialog.getByRole('button', { name: '详细版', exact: true }).click()
+  await dialog.getByText(/错误索引与指纹/).click()
   assert.match(await dialog.innerText(), /网关曾提供错误消息/)
   assert.match(await dialog.innerText(), /诊断为部分采集/)
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true)
@@ -197,6 +202,8 @@ test('Team 503 status opens admin diagnostics with the error column hidden on de
     assert.equal(await button.evaluate(node => node.matches(':focus-visible')), true)
     await page.keyboard.press('Enter')
     const dialog = page.getByRole('dialog')
+    assert.equal(await dialog.getByRole('button', { name: '简单版', exact: true }).getAttribute('aria-pressed'), 'true')
+    await dialog.getByRole('button', { name: '详细版', exact: true }).click()
     await dialog.getByText('未派发：28 个账号鉴权不可用，1 个账号未授权给此 Key', { exact: true }).waitFor()
     assert.equal(await dialog.evaluate(node => getComputedStyle(node).animationName), 'none')
     await dialog.getByText(/候选计数与账号样本/).click()
@@ -213,9 +220,12 @@ test('Team 503 status opens admin diagnostics with the error column hidden on de
     await dialog.waitFor({ state: 'hidden' })
     await page.waitForFunction(() => document.activeElement?.getAttribute('aria-label')?.includes('HTTP 503'))
     await button.click()
+    assert.equal(await dialog.getByRole('button', { name: '简单版', exact: true }).getAttribute('aria-pressed'), 'true')
+    await dialog.getByRole('button', { name: '详细版', exact: true }).click()
     await dialog.getByRole('button', { name: '查看同一请求的记录' }).click()
     await page.waitForFunction(() => window.__requests.some(([path, query]) => path === '/api/admin/usage/logs' && new URLSearchParams(query).get('request_id') === 'fixture-team-503'))
     await button.click()
+    await dialog.getByRole('button', { name: '详细版', exact: true }).click()
     await dialog.getByRole('link', { name: '检查此 Key 的当前模型目录' }).click()
     await page.getByRole('region', { name: '当前检查' }).getByText('本地目录有可见模型').waitFor()
     await page.getByRole('region', { name: '最近空目录' }).getByText('模型被 Key 的规则全部过滤').waitFor()
@@ -230,6 +240,7 @@ test('Web image error summary opens saved failure evidence with status visible o
     const error = page.getByRole('button', { name: /chatgpt_web.*错误详情.*上游返回文字，未交付图片/ })
     await error.click()
     const dialog = page.getByRole('dialog')
+    await dialog.getByRole('button', { name: '详细版', exact: true }).click()
     for (const evidence of ['HTTP 400', 'The upstream returned text instead of an image', 'upstream_text_reply', '已提交上游 (submitted)', 'fixture-web-execution', detail]) {
       await dialog.getByText(evidence, { exact: false }).first().waitFor()
     }
