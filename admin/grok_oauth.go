@@ -13,6 +13,7 @@ import (
 
 	"github.com/codex2api/auth"
 	"github.com/codex2api/database"
+	"github.com/codex2api/internal/i18n"
 	"github.com/codex2api/security"
 	"github.com/gin-gonic/gin"
 )
@@ -267,7 +268,7 @@ func (h *Handler) PollGrokDeviceAuth(c *gin.Context) {
 	}
 	c.JSON(http.StatusOK, gin.H{
 		"status":  "authorized",
-		"message": message,
+		"message": i18n.ForRequest(c.Request, message),
 		"id":      res.ID,
 		"email":   res.Email,
 		"updated": res.Updated,

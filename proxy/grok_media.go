@@ -155,7 +155,7 @@ func grokMediaChannelBlocked(c *gin.Context) bool {
 
 func sendGrokMediaChannelBlockedError(c *gin.Context) {
 	c.JSON(http.StatusForbidden, gin.H{"error": gin.H{
-		"message": "grok-imagine models are not available for this API key (upstream channel is limited to codex)",
+		"message": clientMessage(c, "grok-imagine models are not available for this API key (upstream channel is limited to codex)"),
 		"type":    "invalid_request_error",
 	}})
 }
@@ -587,10 +587,10 @@ func (h *Handler) forwardGrokImagesRequest(c *gin.Context, inboundEndpoint, imag
 			}
 			if h.accountPoolConcurrencySaturated(apiKeyID, retryExclusions.ForSelection(), h.grokMediaDispatchFilter(c, imageModel, identity), auth.DispatchPolicyStandard) {
 				setConcurrencySaturatedRetryAfter(c)
-				c.JSON(http.StatusServiceUnavailable, concurrencySaturatedError())
+				c.JSON(http.StatusServiceUnavailable, clientErrorH(c, concurrencySaturatedError()))
 				return
 			}
-			c.JSON(http.StatusServiceUnavailable, noAvailableAccountError(""))
+			c.JSON(http.StatusServiceUnavailable, clientErrorH(c, noAvailableAccountError("")))
 			return
 		}
 		h.AcquireAPIKeyScopeConcurrency(c, account)
@@ -759,10 +759,10 @@ func (h *Handler) forwardGrokImagesRequest(c *gin.Context, inboundEndpoint, imag
 	}
 	if h.accountPoolConcurrencySaturated(apiKeyID, retryExclusions.ForSelection(), h.grokMediaDispatchFilter(c, imageModel, identity), auth.DispatchPolicyStandard) {
 		setConcurrencySaturatedRetryAfter(c)
-		c.JSON(http.StatusServiceUnavailable, concurrencySaturatedError())
+		c.JSON(http.StatusServiceUnavailable, clientErrorH(c, concurrencySaturatedError()))
 		return
 	}
-	c.JSON(http.StatusServiceUnavailable, noAvailableAccountError(""))
+	c.JSON(http.StatusServiceUnavailable, clientErrorH(c, noAvailableAccountError("")))
 }
 
 // ==================== 生视频:任务创建 ====================
@@ -858,7 +858,7 @@ func (h *Handler) grokVideoCreate(c *gin.Context, operation string) {
 	inboundEndpoint := "/v1/videos/" + operation
 	rawBody, err := readRawRequestBody(c)
 	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": "Invalid request: " + err.Error(), "type": "invalid_request_error"}})
+		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": "Invalid request: " + clientMessage(c, err.Error()), "type": "invalid_request_error"}})
 		return
 	}
 	h.capturePromptRequestIngress(c, rawBody)
@@ -973,10 +973,10 @@ func (h *Handler) grokVideoCreate(c *gin.Context, operation string) {
 			}
 			if h.accountPoolConcurrencySaturated(apiKeyID, retryExclusions.ForSelection(), h.grokMediaDispatchFilter(c, model, identity), auth.DispatchPolicyStandard) {
 				setConcurrencySaturatedRetryAfter(c)
-				c.JSON(http.StatusServiceUnavailable, concurrencySaturatedError())
+				c.JSON(http.StatusServiceUnavailable, clientErrorH(c, concurrencySaturatedError()))
 				return
 			}
-			c.JSON(http.StatusServiceUnavailable, noAvailableAccountError(""))
+			c.JSON(http.StatusServiceUnavailable, clientErrorH(c, noAvailableAccountError("")))
 			return
 		}
 		h.AcquireAPIKeyScopeConcurrency(c, account)
@@ -1152,10 +1152,10 @@ func (h *Handler) grokVideoCreate(c *gin.Context, operation string) {
 	}
 	if h.accountPoolConcurrencySaturated(apiKeyID, retryExclusions.ForSelection(), h.grokMediaDispatchFilter(c, model, identity), auth.DispatchPolicyStandard) {
 		setConcurrencySaturatedRetryAfter(c)
-		c.JSON(http.StatusServiceUnavailable, concurrencySaturatedError())
+		c.JSON(http.StatusServiceUnavailable, clientErrorH(c, concurrencySaturatedError()))
 		return
 	}
-	c.JSON(http.StatusServiceUnavailable, noAvailableAccountError(""))
+	c.JSON(http.StatusServiceUnavailable, clientErrorH(c, noAvailableAccountError("")))
 }
 
 // ==================== 生视频:任务绑定 ====================
@@ -1247,7 +1247,7 @@ func (h *Handler) VideosStatus(c *gin.Context) {
 	}
 	profile, ok := grokMediaProfileForKind(account, binding.Profile)
 	if !ok {
-		c.JSON(http.StatusServiceUnavailable, noAvailableAccountError(""))
+		c.JSON(http.StatusServiceUnavailable, clientErrorH(c, noAvailableAccountError("")))
 		return
 	}
 	proxyURL, proxyErr := h.resolveProxyForAttempt(account, "")
@@ -1336,7 +1336,7 @@ func (h *Handler) VideosContent(c *gin.Context) {
 	}
 	profile, ok := grokMediaProfileForKind(account, binding.Profile)
 	if !ok {
-		c.JSON(http.StatusServiceUnavailable, noAvailableAccountError(""))
+		c.JSON(http.StatusServiceUnavailable, clientErrorH(c, noAvailableAccountError("")))
 		return
 	}
 	proxyURL, proxyErr := h.resolveProxyForAttempt(account, "")

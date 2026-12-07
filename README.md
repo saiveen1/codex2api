@@ -92,9 +92,11 @@ Use this fork's source when building these changes; upstream prebuilt images are
 - [ChatGPT Web images](docs/chatgpt-web-images.md) · [Optional Compose overlay](docker-compose.chatgpt-web.yml)
 - [Inherited Kiro integration](docs/KIRO.md)
 
+`CODEX_LANG` sets the default server language (`zh`, `zh-TW`, `en`, or `ja`; default `zh`). The admin UI sends its language in `X-Codex-Lang`; API clients can use the same header to opt in per request. API responses ignore `Accept-Language`.
+
 ## Upstream
 
-Based on **[james-6-23/codex2api](https://github.com/james-6-23/codex2api)**; currently integrated through **`e28a5172` (v3.2.5 plus the OAuth credential-generation fix)**. The [upstream overview at this revision](https://github.com/james-6-23/codex2api/blob/e28a5172/README.md) describes the shared gateway and deployment options. The original gateway and inherited features/fixes belong to upstream and its contributors, not to this fork's additions. See the [inherited changelog](CHANGELOG.md).
+Based on **[james-6-23/codex2api](https://github.com/james-6-23/codex2api)**; currently integrated through **`2cb82609` (v3.2.8 plus upstream HTTP phase timing)**. The [upstream overview at this revision](https://github.com/james-6-23/codex2api/blob/2cb82609/README.md) describes the shared gateway and deployment options. The original gateway and inherited features/fixes belong to upstream and its contributors, not to this fork's additions. See the [inherited changelog](CHANGELOG.md).
 
 - **Inherited features:** the dedicated Kiro channel, full account-management page and plan filters, credential import/export and sign-in, Messages / Responses / Chat adapters, and scoped account usage/reset permissions in the Key portal. Kiro management is separate from this fork's OAuth gateway.
 - **Inherited fixes and optimizations:** OpenMausBot / OpenCode client-fingerprint normalization; Kiro refresh leases, image-input and structured-output fixes; upstream-reported image models in usage logs (observation only, no billing changes); Antigravity `-xhigh` pricing aliases; portal titles, shared account cards and permission-save fixes. Follow the [old-instance and refresh-isolation requirements](docs/KIRO.md) for rolling Kiro upgrades.

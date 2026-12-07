@@ -3953,6 +3953,10 @@ export interface UsageLog {
   upstream_round_index?: number
   hidden_continuation_round?: boolean
   ws_acquire_ms?: number
+  upstream_connect_ms?: number
+  upstream_sent_ms?: number
+  upstream_header_ms?: number
+  upstream_first_token_ms?: number
   reasoning_effort: string
   inbound_endpoint: string
   upstream_endpoint: string

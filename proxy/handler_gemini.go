@@ -37,7 +37,7 @@ func (h *Handler) GeminiListModels(c *gin.Context) {
 	}
 	row := apiKeyRowFromContext(c)
 	if row == nil {
-		c.JSON(http.StatusServiceUnavailable, noAvailableAccountError(""))
+		c.JSON(http.StatusServiceUnavailable, clientErrorH(c, noAvailableAccountError("")))
 		return
 	}
 	models := geminiNativeModelEntries(h.scopedModels(ctx, row))
@@ -435,6 +435,7 @@ func forwardGeminiNativeStreamGuarded(c *gin.Context, body io.Reader, startedAt 
 		usage.observe(data)
 		if result.firstTokenMs == 0 && !startedAt.IsZero() && geminiNativeHasContent(data) {
 			result.firstTokenMs = max(int(time.Since(startedAt).Milliseconds()), 1)
+			noteUpstreamFirstToken(c)
 		}
 		frame := "data: " + string(data) + "\n\n"
 		var written int
@@ -474,7 +475,7 @@ func writeGeminiNativeError(c *gin.Context, status int, message string) {
 	case http.StatusNotFound:
 		statusName = "NOT_FOUND"
 	}
-	payload := gin.H{"error": gin.H{"code": status, "message": message, "status": statusName}}
+	payload := gin.H{"error": gin.H{"code": status, "message": clientMessage(c, message), "status": statusName}}
 	if !c.Writer.Written() {
 		c.Header("Content-Type", "application/json; charset=utf-8")
 		c.JSON(status, payload)
@@ -588,10 +589,10 @@ func (h *Handler) handleGeminiGenerateContent(c *gin.Context, model string, rawB
 			}
 			if h.accountPoolConcurrencySaturated(apiKeyID, retryExclusions.ForSelection(), accountFilter, dispatchPolicy) {
 				setConcurrencySaturatedRetryAfter(c)
-				c.JSON(http.StatusServiceUnavailable, concurrencySaturatedError())
+				c.JSON(http.StatusServiceUnavailable, clientErrorH(c, concurrencySaturatedError()))
 				return
 			}
-			c.JSON(http.StatusServiceUnavailable, noAvailableAccountError(model))
+			c.JSON(http.StatusServiceUnavailable, clientErrorH(c, noAvailableAccountError(model)))
 			return
 		}
 

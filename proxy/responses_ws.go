@@ -1996,7 +1996,7 @@ func writeResponsesWSRecordedError(c *gin.Context, conn *websocket.Conn, apiErr 
 		Type:     "error",
 		StreamID: streamID,
 		Status:   responsesWSErrorStatus(apiErr),
-		Error:    apiErr,
+		Error:    clientAPIErrorIfKnown(c, apiErr),
 	})
 	if err != nil {
 		return err

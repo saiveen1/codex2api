@@ -1187,7 +1187,7 @@ func (h *Handler) sendGrokNativeHTTPError(c *gin.Context, protocol GrokProtocol,
 	if outcome.logStatusCode == logStatusUpstreamStreamBreak {
 		code = ErrorCodeUpstreamStreamBreak
 	}
-	c.JSON(status, gin.H{"error": gin.H{"message": message, "type": ErrorTypeUpstreamError, "code": code}})
+	c.JSON(status, gin.H{"error": gin.H{"message": clientMessage(c, message), "type": ErrorTypeUpstreamError, "code": code}})
 }
 
 func mergeGrokNativeUsage(current, next *UsageInfo) *UsageInfo {
@@ -1420,6 +1420,7 @@ func forwardGrokNativeResponseObservedWithScope(readCtx context.Context, c *gin.
 			}
 			if !startedAt.IsZero() {
 				firstTokenMs = max(int(time.Since(startedAt).Milliseconds()), 1)
+				noteUpstreamFirstToken(c)
 			}
 		}
 		if isFailed && !visible && !wrote {
@@ -4313,7 +4314,7 @@ func (h *Handler) Responses(c *gin.Context) {
 	// 检查请求体大小
 	if len(rawBody) > security.MaxRequestBodySize {
 		c.JSON(http.StatusRequestEntityTooLarge, gin.H{
-			"error": gin.H{"message": "请求体过大", "type": "invalid_request_error"},
+			"error": gin.H{"message": clientMessage(c, "请求体过大"), "type": "invalid_request_error"},
 		})
 		return
 	}
@@ -4327,7 +4328,7 @@ func (h *Handler) Responses(c *gin.Context) {
 	// 验证 model 参数
 	if err := security.ValidateModelName(model); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{
-			"error": gin.H{"message": "model 参数无效", "type": "invalid_request_error"},
+			"error": gin.H{"message": clientMessage(c, "model 参数无效"), "type": "invalid_request_error"},
 		})
 		return
 	}
@@ -4625,7 +4626,7 @@ func (h *Handler) Responses(c *gin.Context) {
 				if isStream && writeCommittedResponsesRetryError(c, concurrencySaturatedMessageZH) {
 					return
 				}
-				c.JSON(http.StatusServiceUnavailable, concurrencySaturatedError())
+				c.JSON(http.StatusServiceUnavailable, clientErrorH(c, concurrencySaturatedError()))
 				return
 			}
 			if msg, ok := h.unsupportedModelPoolMessage(apiKeyID, retryExclusions.ForSelection(), effectiveModel, dispatchPolicy); ok {
@@ -4633,7 +4634,7 @@ func (h *Handler) Responses(c *gin.Context) {
 				if isStream && writeCommittedResponsesRetryError(c, msg) {
 					return
 				}
-				c.JSON(http.StatusBadRequest, unsupportedModelPoolError(msg))
+				c.JSON(http.StatusBadRequest, clientErrorH(c, unsupportedModelPoolError(msg)))
 				return
 			}
 			terminal("no_available_account", http.StatusServiceUnavailable, true)
@@ -4641,7 +4642,7 @@ func (h *Handler) Responses(c *gin.Context) {
 			if isStream && writeCommittedResponsesRetryError(c, noAccountHint) {
 				return
 			}
-			c.JSON(http.StatusServiceUnavailable, gin.H{"error": gin.H{"message": noAccountHint, "type": ErrorTypeServerError, "code": ErrorCodeNoAvailableAccount}})
+			c.JSON(http.StatusServiceUnavailable, gin.H{"error": gin.H{"message": clientMessage(c, noAccountHint), "type": ErrorTypeServerError, "code": ErrorCodeNoAvailableAccount}})
 			return
 		}
 		if selectionReason == "" {
@@ -5195,6 +5196,9 @@ func (h *Handler) Responses(c *gin.Context) {
 					ApplyCodexUsageEventFrame(h.store, account, eventType, parsed, time.Now())
 					ttftGuard.MarkProgress(eventType)
 					isFirstToken := isLooseFirstTokenResult(parsed)
+					if isFirstToken {
+						noteUpstreamFirstToken(c)
+					}
 					if !ttftRecorded && isFirstToken {
 						firstTokenMs = int(time.Since(start).Milliseconds())
 						ttftRecorded = true
@@ -5462,7 +5466,7 @@ func (h *Handler) Responses(c *gin.Context) {
 					c.Header("Content-Type", "application/json; charset=utf-8")
 					c.JSON(http.StatusBadGateway, gin.H{
 						"error": gin.H{
-							"message": outcome.failureMessage,
+							"message": clientMessage(c, outcome.failureMessage),
 							"type":    outputguard.TriggeredCode,
 							"code":    outputguard.TriggeredCode,
 						},
@@ -5477,7 +5481,7 @@ func (h *Handler) Responses(c *gin.Context) {
 				if !writeCommittedResponsesRetryError(c, outcome.failureMessage) {
 					c.Header("Content-Type", "application/json; charset=utf-8")
 					c.JSON(outcome.logStatusCode, gin.H{
-						"error": gin.H{"message": outcome.failureMessage, "type": "upstream_error"},
+						"error": gin.H{"message": clientMessage(c, outcome.failureMessage), "type": "upstream_error"},
 					})
 				}
 			} else if isStream && !downstreamWrote && outcome.logStatusCode == logStatusUpstreamStreamBreak &&
@@ -5488,7 +5492,7 @@ func (h *Handler) Responses(c *gin.Context) {
 				if !writeCommittedResponsesRetryError(c, outcome.failureMessage) {
 					c.Header("Content-Type", "application/json; charset=utf-8")
 					c.JSON(http.StatusBadGateway, gin.H{
-						"error": gin.H{"message": outcome.failureMessage, "type": ErrorTypeUpstreamError, "code": ErrorCodeUpstreamStreamBreak},
+						"error": gin.H{"message": clientMessage(c, outcome.failureMessage), "type": ErrorTypeUpstreamError, "code": ErrorCodeUpstreamStreamBreak},
 					})
 				}
 			}
@@ -5499,14 +5503,14 @@ func (h *Handler) Responses(c *gin.Context) {
 						c.Data(status, nonStreamContentType, nonStreamResponseBody)
 					} else {
 						c.JSON(status, gin.H{
-							"error": gin.H{"message": outcome.failureMessage, "type": ErrorTypeUpstreamError},
+							"error": gin.H{"message": clientMessage(c, outcome.failureMessage), "type": ErrorTypeUpstreamError},
 						})
 					}
 				}
 			} else if !isStream && readErr != nil {
 				if claimContinuousRetryTerminal(c, continuousRetryProtocolResponses) {
 					c.JSON(http.StatusBadGateway, gin.H{
-						"error": gin.H{"message": "读取 OpenAI Responses 响应失败", "type": "upstream_error"},
+						"error": gin.H{"message": clientMessage(c, "读取 OpenAI Responses 响应失败"), "type": "upstream_error"},
 					})
 				}
 			} else if !isStream && outcome.logStatusCode == http.StatusOK && len(nonStreamResponseBody) > 0 {
@@ -5850,7 +5854,7 @@ func (h *Handler) Responses(c *gin.Context) {
 		// 的失败抑制/真实错误码/事件缓冲决策改用本标志。
 		contentTokenSeen := false
 		var responseJSON []byte
-		var finalRoundTiming upstreamRoundTiming
+		var finalRoundTrace upstreamTraceSnapshot
 		var finalRoundIndex int
 		var imageLogInfo imageUsageLogInfo
 		var terminalFailurePayload []byte
@@ -5948,6 +5952,9 @@ func (h *Handler) Responses(c *gin.Context) {
 				// TTFT: 记录第一个实际内容事件的时间
 				ttftGuard.MarkProgress(eventType)
 				isFirstToken := isLooseFirstTokenResult(parsed)
+				if !contEnabled && isFirstToken {
+					noteUpstreamFirstToken(c)
+				}
 				if !ttftRecorded && isFirstToken {
 					firstTokenMs = int(time.Since(start).Milliseconds())
 					ttftRecorded = true
@@ -6072,11 +6079,16 @@ func (h *Handler) Responses(c *gin.Context) {
 			if contEnabled {
 				requestKeepaliveOwnsWrites := continuousRetryKeepaliveActive(c.Request.Context()) && continuousRetryKeepaliveInterval > 0
 				fold := &continueFold{
-					trace:      func() upstreamTraceSnapshot { return snapshotUpstreamTrace(c.Request.Context()) },
-					observeRaw: func(kind string, data []byte) { observeUpstreamRound(readCtx, kind, data) },
-					baseBody:   upstreamBody,
-					maxRounds:  contMaxRounds,
-					forward:    forward,
+					trace: func() upstreamTraceSnapshot { return snapshotUpstreamTrace(c.Request.Context()) },
+					observeRaw: func(kind string, data []byte) {
+						observeUpstreamRound(readCtx, kind, data)
+						if isLooseFirstTokenResult(gjson.ParseBytes(data)) {
+							noteUpstreamFirstToken(c)
+						}
+					},
+					baseBody:  upstreamBody,
+					maxRounds: contMaxRounds,
+					forward:   forward,
 					observe: func(data []byte) {
 						// 被缓冲（暂未转发给客户端）的事件只用来保活首字超时 guard，
 						// 避免纯 message 响应在整体缓冲期间被误判超时。这里不置位
@@ -6157,7 +6169,7 @@ func (h *Handler) Responses(c *gin.Context) {
 				// 用折叠汇总的最终轮真实 usage 作为本 attempt 收尾计费值。
 				if foldRes.FinalUsage != nil {
 					finalRoundIndex = len(foldRes.Rounds)
-					finalRoundTiming = foldRes.Rounds[finalRoundIndex-1].Trace.round
+					finalRoundTrace = foldRes.Rounds[finalRoundIndex-1].Trace
 					usage = foldRes.FinalUsage
 				}
 				// 除最终轮外的各真实轮 + 失败的续想开轮各补记一条真实用量，
@@ -6226,7 +6238,11 @@ func (h *Handler) Responses(c *gin.Context) {
 					imageOutputs = append(imageOutputs, imageOutput)
 				}
 				ttftGuard.MarkProgress(eventType)
-				if !ttftRecorded && isLooseFirstTokenResult(parsed) {
+				isFirstToken := isLooseFirstTokenResult(parsed)
+				if isFirstToken {
+					noteUpstreamFirstToken(c)
+				}
+				if !ttftRecorded && isFirstToken {
 					firstTokenMs = int(time.Since(start).Milliseconds())
 					ttftRecorded = true
 				}
@@ -6425,7 +6441,7 @@ func (h *Handler) Responses(c *gin.Context) {
 				c.Header("Content-Type", "application/json; charset=utf-8")
 				c.JSON(http.StatusBadGateway, gin.H{
 					"error": gin.H{
-						"message": outcome.failureMessage,
+						"message": clientMessage(c, outcome.failureMessage),
 						"type":    outputguard.TriggeredCode,
 						"code":    outputguard.TriggeredCode,
 					},
@@ -6440,7 +6456,7 @@ func (h *Handler) Responses(c *gin.Context) {
 			if !writeCommittedResponsesRetryError(c, outcome.failureMessage) {
 				c.Header("Content-Type", "application/json; charset=utf-8")
 				c.JSON(logStatusCode, gin.H{
-					"error": gin.H{"message": outcome.failureMessage, "type": "upstream_error"},
+					"error": gin.H{"message": clientMessage(c, outcome.failureMessage), "type": "upstream_error"},
 				})
 			}
 		} else if isStream && !downstreamWrote && logStatusCode == logStatusUpstreamStreamBreak &&
@@ -6451,7 +6467,7 @@ func (h *Handler) Responses(c *gin.Context) {
 			if !writeCommittedResponsesRetryError(c, outcome.failureMessage) {
 				c.Header("Content-Type", "application/json; charset=utf-8")
 				c.JSON(http.StatusBadGateway, gin.H{
-					"error": gin.H{"message": outcome.failureMessage, "type": ErrorTypeUpstreamError, "code": ErrorCodeUpstreamStreamBreak},
+					"error": gin.H{"message": clientMessage(c, outcome.failureMessage), "type": ErrorTypeUpstreamError, "code": ErrorCodeUpstreamStreamBreak},
 				})
 			}
 		} else if !isStream {
@@ -6459,7 +6475,7 @@ func (h *Handler) Responses(c *gin.Context) {
 				// The deadline owns the terminal response.
 			} else if len(terminalFailurePayload) > 0 {
 				c.JSON(logStatusCode, gin.H{
-					"error": gin.H{"message": outcome.failureMessage, "type": "upstream_error"},
+					"error": gin.H{"message": clientMessage(c, outcome.failureMessage), "type": "upstream_error"},
 				})
 			} else if responseJSON != nil {
 				c.Header("Content-Type", "application/json")
@@ -6474,7 +6490,7 @@ func (h *Handler) Responses(c *gin.Context) {
 				}
 			} else {
 				c.JSON(http.StatusBadGateway, gin.H{
-					"error": gin.H{"message": "未收到完整的上游响应", "type": "upstream_error"},
+					"error": gin.H{"message": clientMessage(c, "未收到完整的上游响应"), "type": "upstream_error"},
 				})
 			}
 		}
@@ -6518,8 +6534,9 @@ func (h *Handler) Responses(c *gin.Context) {
 		}
 		if finalRoundIndex > 0 {
 			logInput.UpstreamRoundIndex = finalRoundIndex
-			finalRoundTiming.apply(logInput)
-			finalRoundTiming.applyResponseTiming(logInput)
+			finalRoundTrace.round.apply(logInput)
+			finalRoundTrace.round.applyResponseTiming(logInput)
+			finalRoundTrace.Phases.apply(logInput)
 		}
 		applyImageUsageLogInfo(logInput, imageLogInfo)
 		// sentModel 优先取 attempt 实发模型（账号级映射可能改写 attemptEffectiveModel），
@@ -6600,7 +6617,7 @@ func (h *Handler) ResponsesCompact(c *gin.Context) {
 
 	if len(rawBody) > security.MaxRequestBodySize {
 		c.JSON(http.StatusRequestEntityTooLarge, gin.H{
-			"error": gin.H{"message": "请求体过大", "type": "invalid_request_error"},
+			"error": gin.H{"message": clientMessage(c, "请求体过大"), "type": "invalid_request_error"},
 		})
 		return
 	}
@@ -6619,7 +6636,7 @@ func (h *Handler) ResponsesCompact(c *gin.Context) {
 	}
 	if err := security.ValidateModelName(model); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{
-			"error": gin.H{"message": "model 参数无效", "type": "invalid_request_error"},
+			"error": gin.H{"message": clientMessage(c, "model 参数无效"), "type": "invalid_request_error"},
 		})
 		return
 	}
@@ -6788,14 +6805,14 @@ func (h *Handler) ResponsesCompact(c *gin.Context) {
 				}
 				if h.accountPoolConcurrencySaturated(apiKeyID, retryExclusions.ForSelection(), accountFilter, dispatchPolicy) {
 					setConcurrencySaturatedRetryAfter(c)
-					c.JSON(http.StatusServiceUnavailable, concurrencySaturatedError())
+					c.JSON(http.StatusServiceUnavailable, clientErrorH(c, concurrencySaturatedError()))
 					return
 				}
 				if msg, ok := h.unsupportedModelPoolMessage(apiKeyID, retryExclusions.ForSelection(), effectiveModel, dispatchPolicy); ok {
-					c.JSON(http.StatusBadRequest, unsupportedModelPoolError(msg))
+					c.JSON(http.StatusBadRequest, clientErrorH(c, unsupportedModelPoolError(msg)))
 					return
 				}
-				c.JSON(http.StatusServiceUnavailable, noAvailableAccountError(effectiveModel))
+				c.JSON(http.StatusServiceUnavailable, clientErrorH(c, noAvailableAccountError(effectiveModel)))
 				return
 			}
 		}
@@ -7561,7 +7578,7 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 	// 检查请求体大小
 	if len(rawBody) > security.MaxRequestBodySize {
 		c.JSON(http.StatusRequestEntityTooLarge, gin.H{
-			"error": gin.H{"message": "请求体过大", "type": "invalid_request_error"},
+			"error": gin.H{"message": clientMessage(c, "请求体过大"), "type": "invalid_request_error"},
 		})
 		return
 	}
@@ -7588,7 +7605,7 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 	// 验证 model 参数
 	if err := security.ValidateModelName(model); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{
-			"error": gin.H{"message": "model 参数无效", "type": "invalid_request_error"},
+			"error": gin.H{"message": clientMessage(c, "model 参数无效"), "type": "invalid_request_error"},
 		})
 		return
 	}
@@ -7732,20 +7749,20 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 				if isStream && writeCommittedChatRetryError(c, concurrencySaturatedMessageZH) {
 					return
 				}
-				c.JSON(http.StatusServiceUnavailable, concurrencySaturatedError())
+				c.JSON(http.StatusServiceUnavailable, clientErrorH(c, concurrencySaturatedError()))
 				return
 			}
 			if msg, ok := h.unsupportedModelPoolMessage(apiKeyID, retryExclusions.ForSelection(), effectiveModel, dispatchPolicy); ok {
 				if isStream && writeCommittedChatRetryError(c, msg) {
 					return
 				}
-				c.JSON(http.StatusBadRequest, unsupportedModelPoolError(msg))
+				c.JSON(http.StatusBadRequest, clientErrorH(c, unsupportedModelPoolError(msg)))
 				return
 			}
 			if isStream && writeCommittedChatRetryError(c, noAvailableAccountMessage(effectiveModel)) {
 				return
 			}
-			c.JSON(http.StatusServiceUnavailable, noAvailableAccountError(effectiveModel))
+			c.JSON(http.StatusServiceUnavailable, clientErrorH(c, noAvailableAccountError(effectiveModel)))
 			return
 		}
 		if selectionReason == "" {
@@ -8266,6 +8283,9 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 				}
 				ttftGuard.MarkProgress(eventType)
 				isFirstToken := isLooseFirstTokenResult(parsed)
+				if isFirstToken {
+					noteUpstreamFirstToken(c)
+				}
 				if !ttftRecorded && isFirstToken {
 					firstTokenMs = int(time.Since(start).Milliseconds())
 					ttftRecorded = true
@@ -8428,7 +8448,11 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 				outputCollector.Add(data)
 				ApplyCodexUsageEventFrame(h.store, account, eventType, parsed, time.Now())
 				ttftGuard.MarkProgress(eventType)
-				if !ttftRecorded && isLooseFirstTokenResult(parsed) {
+				isFirstToken := isLooseFirstTokenResult(parsed)
+				if isFirstToken {
+					noteUpstreamFirstToken(c)
+				}
+				if !ttftRecorded && isFirstToken {
 					firstTokenMs = int(time.Since(start).Milliseconds())
 					ttftRecorded = true
 				}
@@ -8604,7 +8628,7 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 				c.Header("Content-Type", "application/json; charset=utf-8")
 				c.JSON(http.StatusBadGateway, gin.H{
 					"error": gin.H{
-						"message": outcome.failureMessage,
+						"message": clientMessage(c, outcome.failureMessage),
 						"type":    outputguard.TriggeredCode,
 						"code":    outputguard.TriggeredCode,
 					},
@@ -8619,7 +8643,7 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 			if !writeCommittedChatRetryError(c, outcome.failureMessage) {
 				c.Header("Content-Type", "application/json; charset=utf-8")
 				c.JSON(logStatusCode, gin.H{
-					"error": gin.H{"message": outcome.failureMessage, "type": "upstream_error"},
+					"error": gin.H{"message": clientMessage(c, outcome.failureMessage), "type": "upstream_error"},
 				})
 			}
 		} else if isStream && !downstreamWrote && logStatusCode == logStatusUpstreamStreamBreak &&
@@ -8630,7 +8654,7 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 			if !writeCommittedChatRetryError(c, outcome.failureMessage) {
 				c.Header("Content-Type", "application/json; charset=utf-8")
 				c.JSON(http.StatusBadGateway, gin.H{
-					"error": gin.H{"message": outcome.failureMessage, "type": ErrorTypeUpstreamError, "code": ErrorCodeUpstreamStreamBreak},
+					"error": gin.H{"message": clientMessage(c, outcome.failureMessage), "type": ErrorTypeUpstreamError, "code": ErrorCodeUpstreamStreamBreak},
 				})
 			}
 		} else if !isStream {
@@ -8638,13 +8662,13 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 				// The deadline owns the terminal response.
 			} else if len(terminalFailurePayload) > 0 {
 				c.JSON(logStatusCode, gin.H{
-					"error": gin.H{"message": outcome.failureMessage, "type": "upstream_error"},
+					"error": gin.H{"message": clientMessage(c, outcome.failureMessage), "type": "upstream_error"},
 				})
 			} else if compactResult != nil {
 				c.Data(http.StatusOK, "application/json", compactResult)
 			} else {
 				c.JSON(http.StatusBadGateway, gin.H{
-					"error": gin.H{"message": "未收到完整的上游响应", "type": "upstream_error"},
+					"error": gin.H{"message": clientMessage(c, "未收到完整的上游响应"), "type": "upstream_error"},
 				})
 			}
 		}
@@ -9830,7 +9854,7 @@ func (h *Handler) sendUpstreamError(c *gin.Context, statusCode int, body []byte)
 	if isExplicitUpstreamCyberPolicy(body) {
 		c.JSON(http.StatusBadRequest, gin.H{
 			"error": gin.H{
-				"message": upstreamCyberPolicyResponseMessage(c),
+				"message": clientMessage(c, upstreamCyberPolicyResponseMessage(c)),
 				"type":    "upstream_error",
 				"code":    newAPIUpstreamCyberPolicyReasonCode,
 			},
@@ -9843,7 +9867,7 @@ func (h *Handler) sendUpstreamError(c *gin.Context, statusCode int, body []byte)
 	}
 	c.JSON(statusCode, gin.H{
 		"error": gin.H{
-			"message": message,
+			"message": clientMessage(c, message),
 			"type":    "upstream_error",
 			"code":    fmt.Sprintf("upstream_%d", statusCode),
 		},
@@ -9883,11 +9907,11 @@ func (h *Handler) sendFinalUpstreamError(c *gin.Context, statusCode int, body []
 
 		message := "账号池额度已耗尽，请稍后重试"
 		if details.message != "" {
-			message = fmt.Sprintf("%s：%s", message, details.message)
+			message = fmt.Sprintf("账号池额度已耗尽，请稍后重试：%s", details.message)
 		}
 
 		errInfo := gin.H{
-			"message": message,
+			"message": clientMessage(c, message),
 			"type":    "server_error",
 			"code":    "account_pool_usage_limit_reached",
 		}
@@ -9910,7 +9934,7 @@ func (h *Handler) sendFinalUpstreamError(c *gin.Context, statusCode int, body []
 	if statusCode == http.StatusUnauthorized && !isMissingScopeUnauthorized(body) {
 		c.JSON(http.StatusServiceUnavailable, gin.H{
 			"error": gin.H{
-				"message": "账号池暂无可用账号（上游账号鉴权失效），请稍后重试",
+				"message": clientMessage(c, "账号池暂无可用账号（上游账号鉴权失效），请稍后重试"),
 				"type":    "server_error",
 				"code":    "account_pool_unauthorized",
 			},
@@ -9928,7 +9952,7 @@ func (h *Handler) sendFinalUpstreamError(c *gin.Context, statusCode int, body []
 		}
 		c.JSON(http.StatusServiceUnavailable, gin.H{
 			"error": gin.H{
-				"message": deactivatedPoolErrorMessage(strings.TrimSpace(string(body))),
+				"message": clientMessage(c, deactivatedPoolErrorMessage(strings.TrimSpace(string(body)))),
 				"type":    "server_error",
 				"code":    "account_pool_deactivated",
 			},
@@ -9942,7 +9966,7 @@ func (h *Handler) sendFinalUpstreamError(c *gin.Context, statusCode int, body []
 	if statusCode == http.StatusForbidden {
 		c.JSON(http.StatusServiceUnavailable, gin.H{
 			"error": gin.H{
-				"message": "账号池暂无可用账号（上游账号被拒绝访问：额度/套餐或工作区受限），请稍后重试",
+				"message": clientMessage(c, "账号池暂无可用账号（上游账号被拒绝访问：额度/套餐或工作区受限），请稍后重试"),
 				"type":    "server_error",
 				"code":    "account_pool_forbidden",
 			},
@@ -10003,7 +10027,10 @@ func (h *Handler) ListModels(c *gin.Context) {
 }
 
 func (h *Handler) supportedModelIDs(ctx context.Context) []string {
-	models := SupportedModelIDs(ctx, h.db)
+	return h.supportedModelIDsWithAccounts(SupportedModelIDs(ctx, h.db))
+}
+
+func (h *Handler) supportedModelIDsWithAccounts(models []string) []string {
 	if h != nil && h.store != nil {
 		models = append(models, DaybreakModelIDs(h.store.Accounts(), models)...)
 	}

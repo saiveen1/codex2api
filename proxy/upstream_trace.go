@@ -24,6 +24,8 @@ type upstreamTraceAttempt struct {
 	diagnostic        diagnosticAttempt
 	// upstreamTurnState 是上游响应回带的 X-Codex-Turn-State，空串表示没有。
 	upstreamTurnState string
+	// HTTP 分段计时（issue #969），均为相对 client.Do 起点的累计毫秒，0=未观测到。
+	phases upstreamPhaseTiming
 }
 
 type upstreamTraceSnapshot struct {
@@ -37,6 +39,7 @@ type upstreamTraceSnapshot struct {
 	UpstreamTurnState string
 	Diagnostic        diagnosticAttempt
 	ParentRequestID   string
+	Phases            upstreamPhaseTiming
 }
 
 func snapshotUpstreamTrace(ctx context.Context) upstreamTraceSnapshot {
@@ -59,6 +62,7 @@ func snapshotUpstreamTraceForSelection(ctx context.Context, selection *codexSele
 		result.Proxy = current.proxy
 		result.UpstreamTurnState = current.upstreamTurnState
 		result.Diagnostic = current.diagnostic
+		result.Phases = current.phases
 	}
 	return result
 }
@@ -79,6 +83,7 @@ func (s upstreamTraceSnapshot) apply(input *database.UsageLogInput) {
 		input.TraceAttemptIndex = s.Diagnostic.Index
 		input.TraceHTTPStatus = s.Diagnostic.HTTPStatus
 		applyDiagnosticTraceSnapshot(s, input)
+		s.Phases.apply(input)
 	}
 }
 
@@ -248,6 +253,7 @@ func doTracedUpstreamRequest(client *http.Client, req *http.Request, account *au
 	if account != nil && (!account.IsRelayStyle() || account.IsOpenAIResponsesAPI()) {
 		startUpstreamRound(req.Context())
 	}
+	req = withUpstreamPhaseTrace(req, round)
 	resp, err := client.Do(req)
 	record(resp)
 	noteDiagnosticDispatch(req.Context(), resp, err, req.ContentLength, nil)
@@ -283,10 +289,11 @@ func populateUpstreamTrace(c *gin.Context, input *database.UsageLogInput) {
 		input.UpstreamTurnState = current.upstreamTurnState
 		input.TraceAttemptIndex = current.diagnostic.Index
 		input.TraceHTTPStatus = current.diagnostic.HTTPStatus
-		// Folded rows already carry the snapshot matching their terminal usage.
+		// Folded rows already carry the timings matching their terminal usage.
 		if input.UpstreamRoundIndex == 0 {
 			current.round.apply(input)
 			current.round.applyResponseTiming(input)
+			current.phases.apply(input)
 		}
 	}
 }

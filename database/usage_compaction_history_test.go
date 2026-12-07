@@ -159,8 +159,9 @@ func TestUsageLogInsertColumnCountIncludesCompactionHistory(t *testing.T) {
 	// 2 upstream response model audit fields (upstream_response_model / upstream_model_mismatch)
 	// + 1 Daybreak program field + 1 video seconds field + explicit created_at (issue #857)
 	// + 1 bounded diagnostic context field + 4 upstream round timing fields
-	// + 3 image model roles and the nested ImageGen request ID.
-	const want = 81
+	// + 3 image model roles and the nested ImageGen request ID
+	// + 4 upstream HTTP phase timings (issue #969).
+	const want = 85
 	if usageLogInsertColumnCount != want {
 		t.Fatalf("usageLogInsertColumnCount = %d, want %d", usageLogInsertColumnCount, want)
 	}

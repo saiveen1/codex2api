@@ -659,7 +659,7 @@ func writeCommittedResponsesRetryError(c *gin.Context, message string) bool {
 		"response": gin.H{
 			"created_at": time.Now().Unix(),
 			"status":     "failed",
-			"error":      gin.H{"message": message, "type": "upstream_error", "code": code},
+			"error":      gin.H{"message": clientMessage(c, message), "type": "upstream_error", "code": code},
 		},
 	})
 	_, _ = c.Writer.WriteString("data: " + string(payload) + "\n\n")
@@ -694,7 +694,7 @@ func writeCommittedChatRetryError(c *gin.Context, message string) bool {
 		message = continuousRetryTimeoutMessage
 	}
 	payload, _ := json.Marshal(gin.H{
-		"error": gin.H{"message": message, "type": ErrorTypeUpstreamError, "code": code},
+		"error": gin.H{"message": clientMessage(c, message), "type": ErrorTypeUpstreamError, "code": code},
 	})
 	_, _ = c.Writer.WriteString("data: " + string(payload) + "\n\n")
 	if flusher, ok := c.Writer.(http.Flusher); ok {
@@ -728,7 +728,7 @@ func writeCommittedAnthropicRetryError(c *gin.Context, errorType, message string
 	}
 	payload, _ := json.Marshal(gin.H{
 		"type":  "error",
-		"error": gin.H{"type": errorType, "message": message},
+		"error": gin.H{"type": errorType, "message": clientMessage(c, message)},
 	})
 	_, _ = c.Writer.WriteString("event: error\ndata: " + string(payload) + "\n\n")
 	if flusher, ok := c.Writer.(http.Flusher); ok {
@@ -758,7 +758,7 @@ func writeContinuousRetryLocalResponsesError(c *gin.Context) bool {
 			"created_at": time.Now().Unix(),
 			"status":     "failed",
 			"error": gin.H{
-				"message": continuousRetryLocalFailureMessage,
+				"message": clientMessage(c, continuousRetryLocalFailureMessage),
 				"type":    "server_error",
 				"code":    ErrorCodeInternalError,
 			},
@@ -783,7 +783,7 @@ func writeContinuousRetryLocalChatError(c *gin.Context) bool {
 	}
 	payload, _ := json.Marshal(gin.H{
 		"error": gin.H{
-			"message": continuousRetryLocalFailureMessage,
+			"message": clientMessage(c, continuousRetryLocalFailureMessage),
 			"type":    "server_error",
 			"code":    ErrorCodeInternalError,
 		},
@@ -809,7 +809,7 @@ func writeContinuousRetryLocalAnthropicError(c *gin.Context) bool {
 		"type": "error",
 		"error": gin.H{
 			"type":    "api_error",
-			"message": continuousRetryLocalFailureMessage,
+			"message": clientMessage(c, continuousRetryLocalFailureMessage),
 		},
 	})
 	_, _ = c.Writer.WriteString("event: error\ndata: " + string(payload) + "\n\n")

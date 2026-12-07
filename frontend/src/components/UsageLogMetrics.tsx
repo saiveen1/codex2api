@@ -24,6 +24,37 @@ type UsageMetricLog = {
   upstream_round_index?: number
   hidden_continuation_round?: boolean
   diagnostic_context?: string
+  upstream_connect_ms?: number
+  upstream_sent_ms?: number
+  upstream_header_ms?: number
+  upstream_first_token_ms?: number
+}
+
+type TimingPhase = { key: string; ms: number }
+
+/**
+ * 把上游 HTTP 分段时间点（相对发出请求的累计毫秒，0=未观测）换算成首字前的各段耗时。
+ * 四个时间点同一起点、同一轮请求；不能拿 first_token_ms 去减，它的起点更早，
+ * 续想时还可能来自另一轮。没有响应头时间点（WS、旧数据、未走 HTTP）时返回空数组。
+ */
+function upstreamTimingPhases(log: UsageMetricLog): TimingPhase[] {
+  const connect = log.upstream_connect_ms || 0
+  const sent = log.upstream_sent_ms || 0
+  const header = log.upstream_header_ms || 0
+  const firstToken = log.upstream_first_token_ms || 0
+  if (header <= 0) return []
+  const phases: TimingPhase[] = []
+  if (connect > 0) phases.push({ key: 'usage.timingPhaseConnect', ms: connect })
+  // 没观测到建连时（uTLS 传输不触发），建连耗时混在这一段里，标签要说清楚。
+  if (sent > 0) {
+    phases.push({
+      key: connect > 0 ? 'usage.timingPhaseUpload' : 'usage.timingPhaseConnectUpload',
+      ms: Math.max(sent - connect, 0),
+    })
+  }
+  phases.push({ key: 'usage.timingPhaseWaitHeader', ms: Math.max(header - Math.max(sent, connect), 0) })
+  if (firstToken >= header) phases.push({ key: 'usage.timingPhaseUpstream', ms: firstToken - header })
+  return phases
 }
 
 const usageTableNumClass = 'font-sans text-[12.5px] font-medium tabular-nums tracking-[-0.01em]'
@@ -139,7 +170,8 @@ export function TimingCell({ log }: { log: UsageMetricLog }) {
   const firstMs = log.first_token_ms || 0
   const durationMs = log.duration_ms || 0
   const responseTiming = getUsageResponseTiming(log.diagnostic_context)
-  if (!responseTiming && firstMs <= 0 && durationMs <= 0) {
+  const phases = upstreamTimingPhases(log)
+  if (!responseTiming && firstMs <= 0 && durationMs <= 0 && phases.length === 0) {
     return <span className={`${usageTableNumClass} text-muted-foreground/45`}>—</span>
   }
 
@@ -149,11 +181,13 @@ export function TimingCell({ log }: { log: UsageMetricLog }) {
     { label: t('usage.timingFirstFrame', { defaultValue: 'First frame' }), ms: responseTiming.firstFrameMs },
     { label: t('usage.timingFirstEffective', { defaultValue: 'First output' }), ms: responseTiming.firstEffectiveMs ?? 0 },
   ].filter(({ ms }) => ms > 0) : [{ label: legacyLabel, ms: firstMs }]
-  const title = [
+  const summary = [
     ...firstSamples.filter(({ ms }) => ms > 0).map(({ label, ms }) => `${label}: ${ms} ms`),
     responseTiming && firstMs > 0 ? `${legacyLabel}: ${firstMs} ms` : null,
     durationMs > 0 ? `${durationLabel}: ${formatLatencyMs(durationMs)}` : null,
   ].filter(Boolean).join(' · ')
+  const phaseLines = phases.map((phase) => `  ${t(phase.key)}: ${phase.ms > 0 ? formatLatencyMs(phase.ms) : '<1ms'}`)
+  const title = [summary, ...phaseLines].filter(Boolean).join('\n')
 
   return (
     <div className="inline-flex flex-wrap items-center gap-1" title={title || undefined}>

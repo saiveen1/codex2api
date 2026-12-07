@@ -40,6 +40,8 @@ type scopedModelRecord struct {
 	alias   bool
 	// imageInput carries the Kiro channel's image-input contract into the manifest.
 	imageInput bool
+	// A non-Antigravity route may also receive this logical model or fixed tier.
+	mixedReasoningRoutes bool
 }
 
 func stableModelCreated(t time.Time) int64 {
@@ -139,11 +141,11 @@ func exactModelAliases(mappingJSON string, targetExists func(string) bool) []str
 }
 
 func (h *Handler) scopedModelRecords(ctx context.Context, row *database.APIKeyRow) map[string]*scopedModelRecord {
-	records, _ := h.buildScopedModelCatalog(ctx, row, false, nil)
+	records, _ := h.buildScopedModelCatalog(ctx, row, false, nil, nil)
 	return records
 }
 
-func (h *Handler) buildScopedModelCatalog(ctx context.Context, row *database.APIKeyRow, inspect bool, manifest *codexManifestPolicy) (map[string]*scopedModelRecord, ModelCatalogDiagnostic) {
+func (h *Handler) buildScopedModelCatalog(ctx context.Context, row *database.APIKeyRow, inspect bool, manifest *codexManifestPolicy, reasoning *scopedReasoningRoutes) (map[string]*scopedModelRecord, ModelCatalogDiagnostic) {
 	records := make(map[string]*scopedModelRecord)
 	diagnosis := ModelCatalogDiagnostic{Reason: "uncollected"}
 	if h == nil || row == nil {
@@ -188,6 +190,11 @@ func (h *Handler) buildScopedModelCatalog(ctx context.Context, row *database.API
 			manifest.registered[alias] = true
 		}
 	}
+	if reasoning != nil {
+		reasoning.catalog = catalog
+		reasoning.nonSelectable = effortAliases
+		reasoning.grokTargets = make(map[*auth.Account]map[string]struct{})
+	}
 	if manifest != nil {
 		for _, item := range catalog.Items {
 			manifest.registered[strings.ToLower(item.ID)] = true
@@ -230,6 +237,9 @@ func (h *Handler) buildScopedModelCatalog(ctx context.Context, row *database.API
 			continue
 		}
 		visible++
+		if reasoning != nil && account.ModelCatalogEligible() {
+			reasoning.accounts = append(reasoning.accounts, account)
+		}
 		switch {
 		case account.IsGrokAPI():
 			visible := GrokVisibleModelIDsForAccount(account)
@@ -249,6 +259,9 @@ func (h *Handler) buildScopedModelCatalog(ctx context.Context, row *database.API
 				key := strings.ToLower(strings.TrimSpace(id))
 				accountTargets[key] = struct{}{}
 				addTarget(id)
+			}
+			if reasoning != nil {
+				reasoning.grokTargets[account] = accountTargets
 			}
 			for _, alias := range exactModelAliases(account.OpenAIResponsesModelMapping(), func(target string) bool {
 				_, ok := accountTargets[strings.ToLower(strings.TrimSpace(target))]
