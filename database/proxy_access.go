@@ -247,16 +247,11 @@ func applyProxyBindingTx(ctx context.Context, tx *sql.Tx, sqlite bool, accountID
 	if err := checkNotGlobalProxyTx(ctx, tx, proxyURL); err != nil {
 		return err
 	}
-	if p.Exclusive && len(p.AllowedAccountIDs) > 0 {
-		for _, id := range accountIDs {
-			if !p.AllowsAccount(id) {
-				return ErrProxyAccessDenied
-			}
-		}
-		return nil
-	}
 	if !write {
 		return nil
+	}
+	if p.Exclusive && len(p.AllowedAccountIDs) > 0 {
+		return writeExclusiveProxyBindingTx(ctx, tx, p, append(p.AllowedAccountIDs, accountIDs...), promoted)
 	}
 	rows, err := tx.QueryContext(ctx, `SELECT id FROM accounts WHERE TRIM(COALESCE(proxy_url,'')) = $1 AND status <> 'deleted' AND COALESCE(error_message,'') <> 'deleted'`, proxyURL)
 	if err != nil {

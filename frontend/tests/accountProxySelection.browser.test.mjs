@@ -57,13 +57,13 @@ async function fixture(t, mode = '') {
   await page.evaluate(mode => {
     localStorage.setItem('lang', 'en')
     const url = id => `http://synthetic-user:private-password@127.0.0.1:${21000 + id}`
-    window.mockAccounts = { 11: { id: 11, proxy_url: mode === 'disabled' ? url(2) : '' }, 12: { id: 12, proxy_url: '' } }
+    window.mockAccounts = { 11: { id: 11, proxy_url: mode === 'disabled' ? url(2) : '' }, 12: { id: 12, proxy_url: '' }, 99: { id: 99, proxy_url: url(5) } }
     window.pool = [
       { id: 1, label: 'Primary subscription / direct US01 - full untruncated node name', enabled: true },
       { id: 2, label: 'Excluded metadata node', enabled: false },
       { id: 3, label: 'Failed node', enabled: true, test_status: 'error' },
       { id: 4, label: 'Owned exclusive node', enabled: true, exclusive: true, allowed_account_ids: [11] },
-      { id: 5, label: 'Foreign exclusive node', enabled: true, exclusive: true, allowed_account_ids: [99] },
+      { id: 5, label: 'Occupied exclusive node', enabled: true, exclusive: true, allowed_account_ids: [99] },
     ].map(p => ({ test_status: 'untested', ...p, enabled: mode === 'empty' ? false : p.enabled, url: url(p.id) }))
     window.reads = 0
     window.fetch = async (url, options = {}) => {
@@ -81,6 +81,8 @@ async function fixture(t, mode = '') {
       if (match) {
         if (window.failSave) return new Response(JSON.stringify({ error: 'synthetic save failure' }), { status: 400 })
         window.mockAccounts[match[1]] = { ...window.mockAccounts[match[1]], ...JSON.parse(options.body) }
+        const proxy = window.pool.find(p => p.url === window.mockAccounts[match[1]].proxy_url)
+        if (proxy?.exclusive && !proxy.allowed_account_ids.includes(Number(match[1]))) proxy.allowed_account_ids.push(Number(match[1]))
         return new Response(JSON.stringify({ success: true }))
       }
       throw new Error('Unexpected fixture request')
@@ -106,10 +108,10 @@ async function save(page, dialog) {
   await dialog.waitFor({ state: 'hidden' })
 }
 
-test('filters excluded nodes, shows full masked identity and hot-refreshes bind/rebind/unbind', async t => {
+test('filters unusable nodes, shows masked identity and refreshes counts when reusing an occupied exclusive node', async t => {
   const page = await fixture(t)
   let { dialog, trigger, list } = await open(t, page, 11)
-  assert.equal(await list.getByRole('option').count(), 2)
+  assert.equal(await list.getByRole('option').count(), 3)
   assert.equal(await list.getByText('Excluded metadata node').count(), 0)
   assert.doesNotMatch(await list.innerText(), /private-password|synthetic-user/)
   await list.getByRole('option', { name: /#1 ·/ }).click()
@@ -121,20 +123,22 @@ test('filters excluded nodes, shows full masked identity and hot-refreshes bind/
   assert.match(tip, /1 accounts/)
   assert.doesNotMatch(tip, /private-password|synthetic-user/)
   ;({ dialog, list } = await open(t, page, 12))
-  assert.equal(await list.getByRole('option').count(), 1)
-  assert.match(await list.getByRole('option').innerText(), /1 accounts/)
-  await list.getByRole('option').click()
+  const shared = list.getByRole('option', { name: /#1 ·/ })
+  assert.match(await shared.innerText(), /1 accounts/)
+  await shared.click()
   await save(page, dialog)
   await page.waitForFunction(() => document.querySelector('[data-testid=counts]').textContent.startsWith('1:2'))
   ;({ dialog, list } = await open(t, page, 11))
-  await list.getByRole('option', { name: /#4 ·/ }).click()
+  const occupied = list.getByRole('option', { name: /#5 ·/ })
+  assert.match(await occupied.innerText(), /1 accounts/)
+  await occupied.click()
   await save(page, dialog)
-  await page.waitForFunction(() => document.querySelector('[data-testid=counts]').textContent.includes('4:1'))
+  await page.waitForFunction(() => document.querySelector('[data-testid=counts]').textContent.includes('5:2'))
   assert.match(await page.locator('[data-testid=counts]').innerText(), /^1:1/)
   await page.getByRole('button', { name: 'Edit 11', exact: true }).click()
   await page.getByRole('dialog').getByRole('button', { name: /Unbind/ }).click()
   await page.getByRole('dialog').waitFor({ state: 'hidden' })
-  await page.waitForFunction(() => document.querySelector('[data-testid=counts]').textContent.includes('4:0'))
+  await page.waitForFunction(() => document.querySelector('[data-testid=counts]').textContent.includes('5:1'))
 })
 
 test('saved disabled selection remains identifiable but cannot be chosen again', async t => {

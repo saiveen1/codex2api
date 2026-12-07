@@ -249,14 +249,17 @@ test("selector rejects disabled, failed and unauthorized nodes, not occupied sha
   assert.equal(formatProxyIdentity({ ...healthy, label: "", url: "http://user:secret@proxy.example:8080" }), "#1 · proxy.example:8080");
 });
 
-test("reserved exclusive proxies are selectable only for explicit binding, never runtime", () => {
+test("explicit binding can select both reserved and occupied exclusive proxies", () => {
   const reserved = { ...healthy, exclusive: true, allowed_account_ids: [], bound_count: 0 };
   assert.equal(proxyIsSelectable(reserved, 11, true), true);
   assert.equal(proxyIsSelectable(reserved, 11), false);
   assert.equal(proxyIsSelectable(reserved, undefined, true), false);
-  assert.equal(proxyIsSelectable({ ...reserved, bound_count: 1 }, 11, true), false);
-  assert.equal(proxyIsSelectable({ ...reserved, allowed_account_ids: [12] }, 11, true), false);
-  const ctx = ctxWith({ proxies: [reserved] });
+  const occupied = { ...reserved, bound_count: 1, allowed_account_ids: [12] };
+  assert.equal(proxyIsSelectable(occupied, 11, true), true);
+  assert.equal(proxyIsSelectable(occupied, 11), false);
+  assert.equal(proxyIsSelectable({ ...occupied, enabled: false }, 11, true), false);
+  assert.equal(proxyIsSelectable({ ...occupied, test_status: "error" }, 11, true), false);
+  const ctx = ctxWith({ proxies: [occupied] });
   const account = { id: 11, proxy_url: reserved.url };
   assert.equal(resolveAccountProxyBinding(account, ctx, true).kind, "bound");
   assert.equal(resolveAccountProxyBinding(account, ctx).kind, "bound_unusable");

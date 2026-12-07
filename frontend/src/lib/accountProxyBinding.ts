@@ -96,8 +96,7 @@ export function proxyIsSelectable(proxy: ProxyBindingProxy, accountId?: number, 
   if (!proxyIsUsable(proxy)) return false;
   if (!proxy.exclusive) return true;
   if (accountId === undefined) return false;
-  return Boolean(proxy.allowed_account_ids?.includes(accountId)) ||
-    (manualBinding && proxy.allowed_account_ids?.length === 0 && proxy.bound_count === 0);
+  return manualBinding || Boolean(proxy.allowed_account_ids?.includes(accountId));
 }
 
 export function formatProxyIdentity(proxy: ProxyBindingProxy): string {

@@ -41,7 +41,6 @@ import AccountHrefQuickEditor, {
 import SubscriptionBadge from "../components/SubscriptionBadge";
 import {
   buildProxyBindingContext,
-  proxyIsSelectable,
   type ProxyBindingContext,
 } from "../lib/accountProxyBinding";
 import Modal from "../components/Modal";
@@ -11593,7 +11592,7 @@ export default function Accounts() {
                       { value: "keep", label: t("accounts.batchKeep") }, { value: "set", label: t("accounts.batchBindProxy") }, { value: "clear", label: t("accounts.batchUnbindProxy") },
                     ]} />
                     {batchProxyMode === "set" && <ProxyField label="" value={batchProxyUrl} onChange={setBatchProxyUrl}
-                      proxies={proxyPool.filter(proxy => !proxy.exclusive || Array.from(selected).every(id => proxyIsSelectable(proxy, id, true)))} accountId={selected.values().next().value} />}
+                      proxies={proxyPool} accountId={selected.values().next().value} />}
                   </div>
                   <div className="space-y-3 rounded-xl border border-border p-4 md:col-span-2">
                     <div className="text-sm font-semibold">{t("accounts.allowedAPIKeysLabel")}</div>

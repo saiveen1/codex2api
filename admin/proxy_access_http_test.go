@@ -11,7 +11,7 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-func TestProxyAccessBindingValidationHTTPStatus(t *testing.T) {
+func TestManualBindingReusesExclusiveProxyHTTP(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	db := newAdminProxyTestDB(t)
 	ctx := context.Background()
@@ -23,37 +23,42 @@ func TestProxyAccessBindingValidationHTTPStatus(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	proxyURL := "http://exclusive.example:8080"
-	proxyID, err := db.InsertProxy(ctx, proxyURL, "exclusive")
+	batch, err := db.InsertAccount(ctx, "batch", "synthetic-batch", "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	store := newAdminProxyTestStore(t, db)
-	if _, err := store.UpdateProxyAccess(ctx, proxyID, true, []int64{owner}); err != nil {
+	proxyURL := "http://exclusive.example:8080"
+	if _, err := db.InsertProxy(ctx, proxyURL, "exclusive"); err != nil {
 		t.Fatal(err)
 	}
+	if err := db.UpdateAccountProxyURL(ctx, owner, proxyURL); err != nil {
+		t.Fatal(err)
+	}
+	store := newAdminProxyTestStore(t, db)
 	handler := &Handler{db: db, store: store}
 	router := gin.New()
 	router.PATCH("/accounts/:id/scheduler", handler.UpdateAccountScheduler)
 	router.POST("/accounts/batch-update", handler.BatchUpdateAccounts)
 	for _, tc := range []struct{ method, path, body string }{
 		{http.MethodPatch, fmt.Sprintf("/accounts/%d/scheduler", other), fmt.Sprintf(`{"proxy_url":%q}`, proxyURL)},
-		{http.MethodPost, "/accounts/batch-update", fmt.Sprintf(`{"ids":[%d],"proxy_url":%q}`, other, proxyURL)},
+		{http.MethodPost, "/accounts/batch-update", fmt.Sprintf(`{"ids":[%d,%d],"proxy_url":%q}`, other, batch, proxyURL)},
 	} {
 		recorder := httptest.NewRecorder()
 		request := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
 		request.Header.Set("Content-Type", "application/json")
 		router.ServeHTTP(recorder, request)
-		if recorder.Code != http.StatusBadRequest || !strings.Contains(recorder.Body.String(), "指定账号") {
+		if recorder.Code != http.StatusOK {
 			t.Fatalf("method=%s status=%d body=%s", tc.method, recorder.Code, recorder.Body.String())
 		}
 	}
-	row, err := db.GetAccountByID(ctx, other)
-	if err != nil {
-		t.Fatal(err)
+	for _, id := range []int64{owner, other, batch} {
+		row, err := db.GetAccountByID(ctx, id)
+		if err != nil || row.ProxyURL != proxyURL || !store.ProxyAllowedForAccount(id, proxyURL) {
+			t.Fatalf("account %d not bound and authorized at runtime: %v", id, err)
+		}
 	}
-	if row.ProxyURL != "" {
-		t.Fatal("denied assignment changed the account proxy")
+	if store.ProxyAllowedForAccount(0, proxyURL) || store.NextProxy() == proxyURL {
+		t.Fatal("explicit binding exposed the exclusive proxy to automatic routing")
 	}
 }
 
@@ -101,13 +106,6 @@ func TestManualProxyBindingClaimsAndPromotesHTTP(t *testing.T) {
 			}
 			if !store.ProxyAllowedForAccount(owner, url) || store.ProxyAllowedForAccount(other, url) || store.NextProxy() == url {
 				t.Fatal("runtime policy not published after claim")
-			}
-			if r := bind(other); r.Code != http.StatusBadRequest {
-				t.Fatalf("conflict: %d %s", r.Code, r.Body.String())
-			}
-			row, err := db.GetAccountByID(ctx, other)
-			if err != nil || row.ProxyURL != "" {
-				t.Fatalf("other=%+v err=%v", row, err)
 			}
 		})
 	}

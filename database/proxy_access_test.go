@@ -223,15 +223,11 @@ func TestProxyAccessGlobalConflictAndPinSaveGuards(t *testing.T) {
 	if err := db.UpdateOAuthAccountCredentials(ctx, b, nil, url); !errors.Is(err, ErrProxyAccessDenied) {
 		t.Fatalf("OAuth save accepted: %v", err)
 	}
-	if err := db.UpdateOpenAIResponsesAccount(ctx, b, "b", nil, url); !errors.Is(err, ErrProxyAccessDenied) {
-		t.Fatalf("responses save accepted: %v", err)
+	if err := db.UpdateOpenAIResponsesAccount(ctx, b, "b", nil, url); err != nil {
+		t.Fatalf("explicit Responses account binding rejected: %v", err)
 	}
-	err = db.UpdateAccountSchedulerMetadata(ctx, b, OptionalNullInt64{}, OptionalNullInt64{}, OptionalBool{}, OptionalInt64Slice{}, OptionalStringSlice{}, OptionalInt64Slice{}, OptionalString{Set: true, Value: url}, nil)
-	if !errors.Is(err, ErrProxyAccessDenied) {
-		t.Fatalf("scheduler save accepted: %v", err)
-	}
-	if _, err := db.BatchUpdateAccountMetadata(ctx, []int64{a, b}, BatchAccountMetadataUpdate{ProxyURL: OptionalString{Set: true, Value: url}}); !errors.Is(err, ErrProxyAccessDenied) {
-		t.Fatalf("batch save accepted: %v", err)
+	if err := db.ValidateProxyAccountAccess(ctx, b, url); err != nil {
+		t.Fatalf("explicit account binding did not grant access: %v", err)
 	}
 }
 
@@ -276,11 +272,30 @@ func TestManualProxyBindingReservationAndAtomicBatch(t *testing.T) {
 	if _, err := db.UpdateProxyAccess(ctx, id, false, nil); !errors.Is(err, ErrProxyAccessConflict) {
 		t.Fatalf("reopened bound proxy: %v", err)
 	}
-	if err := db.ValidateManualProxyBinding(ctx, []int64{b, c}, url); !errors.Is(err, ErrProxyAccessDenied) {
-		t.Fatalf("preflight foreign: %v", err)
+	if err := db.ValidateManualProxyBinding(ctx, []int64{b, c}, url); err != nil {
+		t.Fatalf("explicit reuse preflight: %v", err)
 	}
-	if _, err := db.BatchUpdateAccountMetadata(ctx, []int64{b, c}, BatchAccountMetadataUpdate{ProxyURL: OptionalString{Set: true, Value: url}}); !errors.Is(err, ErrProxyAccessDenied) {
-		t.Fatalf("batch foreign: %v", err)
+	batch := BatchAccountMetadataUpdate{ProxyURL: OptionalString{Set: true, Value: url}}
+	if _, err := db.conn.ExecContext(ctx, `CREATE TRIGGER fail_manual_binding BEFORE UPDATE OF proxy_url ON accounts BEGIN SELECT RAISE(ABORT, 'synthetic failure'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.BatchUpdateAccountMetadata(ctx, []int64{b, c}, batch); err == nil || !strings.Contains(err.Error(), "synthetic failure") {
+		t.Fatalf("expected account write failure: %v", err)
+	}
+	if row, err := db.GetProxy(ctx, id); err != nil || !slices.Equal(row.AllowedAccountIDs, []int64{a, b}) {
+		t.Fatalf("failed write changed policy: %#v %v", row, err)
+	}
+	if _, err := db.conn.ExecContext(ctx, `DROP TRIGGER fail_manual_binding`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.BatchUpdateAccountMetadata(ctx, []int64{b, c}, batch); err != nil {
+		t.Fatalf("explicit batch reuse: %v", err)
+	}
+	if row, err := db.GetProxy(ctx, id); err != nil || !row.Exclusive || !slices.Equal(row.AllowedAccountIDs, []int64{a, b, c}) {
+		t.Fatalf("batch reuse changed existing grants or exclusivity: %#v %v", row, err)
+	}
+	if err := db.UpdateAccountProxyURL(ctx, c, ""); err != nil {
+		t.Fatal(err)
 	}
 	if err := db.UpdateAccountProxyURL(ctx, b, ""); err != nil {
 		t.Fatal(err)
