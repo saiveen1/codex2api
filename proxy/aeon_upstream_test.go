@@ -307,6 +307,33 @@ func TestAeonChannelIsolation(t *testing.T) {
 	}
 }
 
+func TestAeonDeadlineBoundsOpenAttachStream(t *testing.T) {
+	submitted := make(chan struct{}, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		switch gjson.GetBytes(raw, "method").String() {
+		case aeonMethodPrewarm:
+			_, _ = io.WriteString(w, `{"thread":{"id":"thr_stalled"}}`)
+		case aeonMethodAttach:
+			w.Header().Set("Content-Type", "application/x-ndjson")
+			w.(http.Flusher).Flush()
+			<-r.Context().Done()
+		case aeonMethodAddMessage:
+			_, _ = io.WriteString(w, `{"turn":{"id":"turn_stalled"},"admissionOutcome":"ADMISSION_OUTCOME_STARTED"}`)
+			submitted <- struct{}{}
+		}
+	}))
+	defer srv.Close()
+	cfg := auth.AeonAccountConfig{AccessToken: "stalled-fixture", GRPCURL: srv.URL}
+	ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
+	defer cancel()
+	res, err := executeAeonSingleTurn(ctx, srv.Client(), cfg, "asb-stalled-test", "ping", nil)
+	rpcErr, ok := err.(*AeonRPCError)
+	if res != nil || !ok || rpcErr.Method != aeonMethodAttach || rpcErr.HTTPStatus != http.StatusGatewayTimeout || len(submitted) != 1 {
+		t.Fatalf("expected one admitted request to hit the Attach deadline; got %v, %v", res, err)
+	}
+}
+
 func TestAeonStandbyKeyAndProxyIsolation(t *testing.T) {
 	cfg := auth.AeonAccountConfig{AccessToken: "first", GRPCURL: "http://localhost:1"}
 	key := aeonStandbyKey(cfg, "model", nil)

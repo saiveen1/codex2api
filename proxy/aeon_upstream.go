@@ -46,6 +46,7 @@ const (
 
 // AddUserMessage 的提交模式：3 = StartIfIdle（永不 steer 进正在跑的 turn）。
 const aeonAddUserMessageStartIfIdle = 3
+const aeonTurnTimeout = 75 * time.Second
 
 // AeonRPCError 保留上游错误语义，便于既有冷却/重试逻辑判断。
 type AeonRPCError struct {
@@ -328,7 +329,15 @@ type AeonResponsesResult struct {
 //	take(standby|prewarm) → Attach(NDJSON) → AddUserMessage → 读流
 //
 // 返回完整文本与用量。工具调用的 parked turn 不在本函数内处理。
-func executeAeonSingleTurn(ctx context.Context, client *http.Client, cfg auth.AeonAccountConfig, model, prompt string, dynamicTools []any) (*AeonResponsesResult, error) {
+func executeAeonSingleTurn(ctx context.Context, client *http.Client, cfg auth.AeonAccountConfig, model, prompt string, dynamicTools []any) (_ *AeonResponsesResult, turnErr error) {
+	ctx, cancel := context.WithTimeout(ctx, aeonTurnTimeout)
+	defer cancel()
+	method := aeonMethodPrewarm
+	defer func() {
+		if turnErr != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			turnErr = &AeonRPCError{Method: method, HTTPStatus: http.StatusGatewayTimeout, Message: "ASB turn deadline exceeded"}
+		}
+	}()
 	if strings.TrimSpace(prompt) == "" {
 		return nil, errors.New("aeon: empty prompt")
 	}
@@ -341,7 +350,8 @@ func executeAeonSingleTurn(ctx context.Context, client *http.Client, cfg auth.Ae
 		return nil, err
 	}
 
-	// Attach 是长连接 NDJSON，只对它等响应头设上限。
+	method = aeonMethodAttach
+	// Bound Attach headers separately from the whole turn.
 	attachCtx, attachCancel := context.WithCancel(ctx)
 	defer attachCancel()
 
@@ -349,7 +359,7 @@ func executeAeonSingleTurn(ctx context.Context, client *http.Client, cfg auth.Ae
 		resp *http.Response
 		err  error
 	}
-	attachCh := make(chan attachResult, 1)
+	attachCh := make(chan attachResult)
 	go func() {
 		body, _ := json.Marshal(map[string]any{
 			"method":  aeonMethodAttach,
@@ -357,12 +367,21 @@ func executeAeonSingleTurn(ctx context.Context, client *http.Client, cfg auth.Ae
 		})
 		req, reqErr := http.NewRequestWithContext(attachCtx, http.MethodPost, cfg.GRPCURL, bytes.NewReader(body))
 		if reqErr != nil {
-			attachCh <- attachResult{err: reqErr}
+			select {
+			case attachCh <- attachResult{err: reqErr}:
+			case <-attachCtx.Done():
+			}
 			return
 		}
 		req.Header = aeonHeaders(cfg, "application/x-ndjson")
 		resp, doErr := client.Do(req)
-		attachCh <- attachResult{resp: resp, err: doErr}
+		select {
+		case attachCh <- attachResult{resp: resp, err: doErr}:
+		case <-attachCtx.Done():
+			if resp != nil && resp.Body != nil {
+				_ = resp.Body.Close()
+			}
+		}
 	}()
 
 	var attachResp *http.Response
@@ -391,7 +410,11 @@ func executeAeonSingleTurn(ctx context.Context, client *http.Client, cfg auth.Ae
 		}
 	}
 
-	// AddUserMessage
+	if ct := strings.TrimSpace(strings.SplitN(attachResp.Header.Get("Content-Type"), ";", 2)[0]); !strings.EqualFold(ct, "application/x-ndjson") {
+		return nil, &AeonRPCError{Method: aeonMethodAttach, HTTPStatus: http.StatusBadGateway, Message: "unexpected Attach content type"}
+	}
+
+	method = aeonMethodAddMessage
 	addReq := map[string]any{
 		"threadId":            threadID,
 		"clientUserMessageId": uuid.NewString(),
@@ -410,7 +433,11 @@ func executeAeonSingleTurn(ctx context.Context, client *http.Client, cfg auth.Ae
 	// 同样：先把 map 序列化回 JSON 再取字段。
 	rawAdd, _ := json.Marshal(addRes)
 	turnID := gjson.GetBytes(rawAdd, "turn.id").String()
+	if admission := gjson.GetBytes(rawAdd, "admissionOutcome").String(); admission != "" && admission != "ADMISSION_OUTCOME_STARTED" && admission != "ADMISSION_OUTCOME_DUPLICATE" {
+		return nil, &AeonRPCError{Method: aeonMethodAddMessage, HTTPStatus: http.StatusConflict, Message: "ASB did not admit the turn"}
+	}
 
+	method = aeonMethodAttach
 	// 读 NDJSON 直到 turnCompleted
 	result := &AeonResponsesResult{Model: model, ThreadID: threadID, TurnID: turnID, StatusCode: http.StatusOK}
 	var text strings.Builder
@@ -425,12 +452,11 @@ func executeAeonSingleTurn(ctx context.Context, client *http.Client, cfg auth.Ae
 		}
 		notifRaw, _ := json.Marshal(env)
 
-		// 工具请求：Cloud 把要执行的动作作为 serverRequest 挂在 result 下。
-		if sr := gjson.GetBytes(notifRaw, "result.serverRequest.itemToolCall.params"); sr.Exists() {
-			if len(dynamicTools) == 0 {
-				return nil, &AeonRPCError{Method: aeonMethodAttach, HTTPStatus: http.StatusBadGateway, Message: "unexpected tool request in text-only turn"}
+		if sr := gjson.GetBytes(notifRaw, "result.serverRequest"); sr.Exists() {
+			if len(dynamicTools) == 0 || !sr.Get("itemToolCall.params").Exists() {
+				return nil, &AeonRPCError{Method: aeonMethodAttach, HTTPStatus: http.StatusBadGateway, Message: "unsupported server request during ASB turn"}
 			}
-			if call, ok := aeonParseToolCall(sr); ok {
+			if call, ok := aeonParseToolCall(sr.Get("itemToolCall.params")); ok {
 				result.ToolCalls = append(result.ToolCalls, call)
 			}
 			continue
@@ -448,6 +474,11 @@ func executeAeonSingleTurn(ctx context.Context, client *http.Client, cfg auth.Ae
 		// 信封结构是 result.notification.<通知名>.params.<字段>：
 		// 通知名挂在 notification 下，params 在被通知对象内部。
 		switch {
+		case notif.Get("error.params").Exists():
+			p := notif.Get("error.params")
+			if !p.Get("willRetry").Bool() {
+				return nil, &AeonRPCError{Method: aeonMethodAttach, HTTPStatus: http.StatusBadGateway, Message: p.Get("error.message").String()}
+			}
 		case notif.Get("itemAgentMessageDelta").Exists():
 			if delta := notif.Get("itemAgentMessageDelta.params.delta"); delta.Exists() {
 				text.WriteString(delta.String())
