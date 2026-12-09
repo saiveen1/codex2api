@@ -4809,7 +4809,7 @@ func (h *Handler) Responses(c *gin.Context) {
 					return resp, err
 				}
 				if useAeon {
-					return ExecuteAeonResponsesRequest(upstreamCtx, account, upstreamBody, proxyURL, downstreamHeaders)
+					return executeAeonResponsesRequest(upstreamCtx, account, upstreamBody, proxyURL, ttftGuard.MarkFirstToken)
 				}
 				return ExecuteRelayStyleProtocolRequest(upstreamCtx, account, GrokProtocolResponses, rawBody, upstreamBody, proxyURL, downstreamHeaders)
 			})

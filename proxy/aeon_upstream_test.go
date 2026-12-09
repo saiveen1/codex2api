@@ -24,9 +24,10 @@ import (
 )
 
 // fakeASBServer 模拟 codex-cloud-backend 的 /grpc 单端点。
-func fakeASBServer(t *testing.T, reply string) (*httptest.Server, *int32) {
+func fakeASBServer(t *testing.T, reply string, afterFirstDelta ...func(context.Context)) (*httptest.Server, *int32) {
 	t.Helper()
 	var addCalls int32
+	admitted := make(chan struct{}, 1)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		raw, _ := io.ReadAll(r.Body)
 		method := gjson.GetBytes(raw, "method").String()
@@ -52,21 +53,32 @@ func fakeASBServer(t *testing.T, reply string) (*httptest.Server, *int32) {
 			// 长连接 NDJSON：先给响应头，再逐行推事件。
 			w.Header().Set("Content-Type", "application/x-ndjson")
 			w.WriteHeader(http.StatusOK)
-			flusher, _ := w.(http.Flusher)
+			flusher := w.(http.Flusher)
+			flusher.Flush()
+			select {
+			case <-admitted:
+			case <-r.Context().Done():
+				return
+			}
 			lines := []string{
+				`{"result":{"notification":{"itemAgentMessageDelta":{"params":{"turnId":"stale_turn","delta":"must not leak"}}}}}`,
+				`{"result":{"notification":{"turnCompleted":{"params":{"turn":{"id":"stale_turn","status":"TURN_STATUS_COMPLETED"}}}}}}`,
 				`{"result":{"notification":{"turnStarted":{"params":{"turn":{"id":"turn_1"}}}}}}`,
 				`{"result":{"notification":{"itemAgentMessageDelta":{"params":{"delta":"你好","itemId":"i1"}}}}}`,
 				`{"result":{"notification":{"itemAgentMessageDelta":{"params":{"delta":"，大肥鱼","itemId":"i1"}}}}}`,
 				`{"result":{"notification":{"threadTokenUsageUpdated":{"params":{"tokenUsage":{"last":{"inputTokens":11,"cachedInputTokens":3,"outputTokens":7,"reasoningOutputTokens":2,"totalTokens":18}}}}}}}`,
 				`{"result":{"notification":{"turnCompleted":{"params":{"turn":{"id":"turn_1","status":"TURN_STATUS_COMPLETED","durationMs":42}}}}}}`,
 			}
+			if reply != "" {
+				lines = append(lines[:3], strings.Split(reply, "\n")...)
+			}
 			for _, line := range lines {
 				_, _ = w.Write([]byte(line + "\n"))
-				if flusher != nil {
-					flusher.Flush()
+				flusher.Flush()
+				if len(afterFirstDelta) != 0 && strings.Contains(line, `"delta":"你好"`) {
+					afterFirstDelta[0](r.Context())
 				}
 			}
-			// 发完就关流：客户端按换行逐行读，挂住不关会让读取一直等。
 
 		case aeonMethodAddMessage:
 			atomic.AddInt32(&addCalls, 1)
@@ -79,17 +91,23 @@ func fakeASBServer(t *testing.T, reply string) (*httptest.Server, *int32) {
 			switch gjson.GetBytes(raw, "request.input.values.0.text.text").String() {
 			case "":
 				t.Errorf("AddUserMessage 未带上 input 文本")
+			case "asb-numeric-admission-fixture":
+				_, _ = io.WriteString(w, `{"admissionOutcome":1}`)
+				return
 			case "asb-rate-limit-fixture":
 				http.Error(w, `{"message":"ASB rate limited"}`, http.StatusTooManyRequests)
 				return
 			}
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"turn":{"id":"turn_1"},"admissionOutcome":"ADMISSION_OUTCOME_STARTED"}`))
+			_, _ = w.Write([]byte(`{"admissionOutcome":"ADD_USER_MESSAGE_ADMISSION_OUTCOME_STARTED"}`))
+			select {
+			case admitted <- struct{}{}:
+			case <-r.Context().Done():
+			}
 
 		default:
-			// 未预期的方法也回 200，避免误判
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{}`))
+			t.Errorf("unexpected ASB method: %s", method)
+			http.Error(w, "unexpected method", http.StatusBadRequest)
 		}
 	}))
 	t.Cleanup(srv.Close)
@@ -307,6 +325,76 @@ func TestAeonChannelIsolation(t *testing.T) {
 	}
 }
 
+func TestAeonReadsFinalTextWithoutDeltas(t *testing.T) {
+	srv, _ := fakeASBServer(t, `{"result":{"notification":{"itemCompleted":{"params":{"turnId":"turn_1","item":{"agentMessage":{"id":"final","text":"final text"}}}}}}}`+"\n"+`{"result":{"notification":{"turnCompleted":{"params":{"turn":{"id":"turn_1","status":"TURN_STATUS_COMPLETED"}}}}}}`)
+	resp, err := ExecuteAeonResponsesRequest(t.Context(), newAeonTestAccount(srv.URL), []byte(`{"model":"gpt-6.2-sol","input":"ping"}`), "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil || resp.StatusCode != http.StatusOK || gjson.GetBytes(body, "output.0.content.0.text").String() != "final text" || gjson.GetBytes(body, "usage").Exists() {
+		t.Fatalf("expected final text; status=%d body=%s err=%v", resp.StatusCode, body, err)
+	}
+}
+
+func TestAeonReconcilesSnapshotAndLateUsage(t *testing.T) {
+	srv, _ := fakeASBServer(t, strings.Join([]string{
+		`{"result":{"notification":{"itemAgentMessageDelta":{"params":{"turnId":"turn_1","itemId":"final","delta":"A"}}}}}`,
+		`{"result":{"notification":{"itemCompleted":{"params":{"turnId":"turn_1","item":{"agentMessage":{"id":"final","text":"AB"}}}}}}}`,
+		`{"result":{"notification":{"turnCompleted":{"params":{"turn":{"id":"turn_1","status":"TURN_STATUS_COMPLETED"}}}}}}`,
+		`{"result":{"notification":{"threadTokenUsageUpdated":{"params":{"turnId":"stale_turn","tokenUsage":{"last":{"inputTokens":99}}}}}}}`,
+		`{"result":{"notification":{"threadTokenUsageUpdated":{"params":{"turnId":"turn_1","tokenUsage":{"last":{"inputTokens":3,"outputTokens":2}}}}}}}`,
+	}, "\n"))
+	resp, err := ExecuteAeonResponsesRequest(t.Context(), newAeonTestAccount(srv.URL), []byte(`{"model":"gpt-6.2-sol","input":"ping"}`), "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil || resp.StatusCode != http.StatusOK || gjson.GetBytes(body, "output.0.content.0.text").String() != "AB" || gjson.GetBytes(body, "usage.total_tokens").Int() != 5 {
+		t.Fatalf("expected reconciled text and late usage; status=%d body=%s err=%v", resp.StatusCode, body, err)
+	}
+}
+
+func TestAeonFirstTextNotifiesBeforeTurnCompleted(t *testing.T) {
+	firstText := make(chan struct{})
+	srv, _ := fakeASBServer(t, "", func(ctx context.Context) {
+		select {
+		case <-firstText: // Allow further frames only after the adapter observed the first delta.
+		case <-ctx.Done():
+		}
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	guard := newFirstTokenTimeoutGuard(time.Second, cancel)
+	defer guard.Stop()
+	resp, err := executeAeonResponsesRequest(ctx, newAeonTestAccount(srv.URL), []byte(`{"model":"gpt-6.2-sol","input":"ping","stream":true}`), "", func() {
+		guard.MarkFirstToken()
+		close(firstText)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || guard.TimedOut() {
+		t.Fatalf("expected completed response without a false first-token timeout; status=%d", resp.StatusCode)
+	}
+}
+
+func TestAeonUnknownNumericAdmissionStaysRejected(t *testing.T) {
+	srv, _ := fakeASBServer(t, "")
+	resp, err := ExecuteAeonResponsesRequest(t.Context(), newAeonTestAccount(srv.URL), []byte(`{"model":"gpt-6.2-sol","input":"asb-numeric-admission-fixture"}`), "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil || resp.StatusCode != http.StatusConflict || !strings.Contains(gjson.GetBytes(body, "error.message").String(), "numeric admission outcome: 1") {
+		t.Fatalf("expected rejected numeric admission with its diagnostic; status=%d body=%s err=%v", resp.StatusCode, body, err)
+	}
+}
+
 func TestAeonDeadlineBoundsOpenAttachStream(t *testing.T) {
 	submitted := make(chan struct{}, 1)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -327,7 +415,7 @@ func TestAeonDeadlineBoundsOpenAttachStream(t *testing.T) {
 	cfg := auth.AeonAccountConfig{AccessToken: "stalled-fixture", GRPCURL: srv.URL}
 	ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
 	defer cancel()
-	res, err := executeAeonSingleTurn(ctx, srv.Client(), cfg, "asb-stalled-test", "ping", nil)
+	res, err := executeAeonSingleTurn(ctx, srv.Client(), cfg, "asb-stalled-test", "ping", nil, nil)
 	rpcErr, ok := err.(*AeonRPCError)
 	if res != nil || !ok || rpcErr.Method != aeonMethodAttach || rpcErr.HTTPStatus != http.StatusGatewayTimeout || len(submitted) != 1 {
 		t.Fatalf("expected one admitted request to hit the Attach deadline; got %v, %v", res, err)

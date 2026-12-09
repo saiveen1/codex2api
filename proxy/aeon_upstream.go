@@ -14,6 +14,7 @@ package proxy
 //     跨请求的状态机复杂度。
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -22,6 +23,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -47,6 +49,8 @@ const (
 // AddUserMessage 的提交模式：3 = StartIfIdle（永不 steer 进正在跑的 turn）。
 const aeonAddUserMessageStartIfIdle = 3
 const aeonTurnTimeout = 75 * time.Second
+const aeonMaxTextBytes = 1 << 20
+const aeonUsageTailWindow = 200 * time.Millisecond
 
 // AeonRPCError 保留上游错误语义，便于既有冷却/重试逻辑判断。
 type AeonRPCError struct {
@@ -143,7 +147,7 @@ func aeonCallUnary(ctx context.Context, client *http.Client, cfg auth.AeonAccoun
 		}
 	}
 	if parsed == nil {
-		parsed = map[string]any{}
+		return nil, &AeonRPCError{Method: method, HTTPStatus: http.StatusBadGateway, Message: "invalid ASB JSON response"}
 	}
 	return parsed, nil
 }
@@ -329,7 +333,7 @@ type AeonResponsesResult struct {
 //	take(standby|prewarm) → Attach(NDJSON) → AddUserMessage → 读流
 //
 // 返回完整文本与用量。工具调用的 parked turn 不在本函数内处理。
-func executeAeonSingleTurn(ctx context.Context, client *http.Client, cfg auth.AeonAccountConfig, model, prompt string, dynamicTools []any) (_ *AeonResponsesResult, turnErr error) {
+func executeAeonSingleTurn(ctx context.Context, client *http.Client, cfg auth.AeonAccountConfig, model, prompt string, dynamicTools []any, onText func()) (_ *AeonResponsesResult, turnErr error) {
 	ctx, cancel := context.WithTimeout(ctx, aeonTurnTimeout)
 	defer cancel()
 	method := aeonMethodPrewarm
@@ -433,30 +437,89 @@ func executeAeonSingleTurn(ctx context.Context, client *http.Client, cfg auth.Ae
 	// 同样：先把 map 序列化回 JSON 再取字段。
 	rawAdd, _ := json.Marshal(addRes)
 	turnID := gjson.GetBytes(rawAdd, "turn.id").String()
-	if admission := gjson.GetBytes(rawAdd, "admissionOutcome").String(); admission != "" && admission != "ADMISSION_OUTCOME_STARTED" && admission != "ADMISSION_OUTCOME_DUPLICATE" {
-		return nil, &AeonRPCError{Method: aeonMethodAddMessage, HTTPStatus: http.StatusConflict, Message: "ASB did not admit the turn"}
+	admission := gjson.GetBytes(rawAdd, "admissionOutcome")
+	if value := admission.String(); admission.Exists() && value != "" && (!strings.HasSuffix(value, "ADMISSION_OUTCOME_STARTED") && !strings.HasSuffix(value, "ADMISSION_OUTCOME_DUPLICATE")) {
+		message := "ASB did not admit the turn"
+		switch admission.Type {
+		case gjson.String:
+			if len(value) <= 96 && strings.IndexFunc(value, func(r rune) bool { return (r < 'A' || r > 'Z') && r != '_' }) == -1 {
+				message += " (" + value + ")"
+			}
+		case gjson.Number:
+			if n, err := strconv.ParseInt(admission.Raw, 10, 32); err == nil {
+				message += fmt.Sprintf(" (numeric admission outcome: %d)", n)
+			}
+		}
+		return nil, &AeonRPCError{Method: aeonMethodAddMessage, HTTPStatus: http.StatusConflict, Message: message}
+	}
+
+	// Some admitted responses learn their turn ID from Attach's turnStarted.
+	if turnID == "" && admission.String() == "" {
+		return nil, &AeonRPCError{Method: aeonMethodAddMessage, HTTPStatus: http.StatusBadGateway, Message: "missing turn ID and admission outcome"}
 	}
 
 	method = aeonMethodAttach
-	// 读 NDJSON 直到 turnCompleted
 	result := &AeonResponsesResult{Model: model, ThreadID: threadID, TurnID: turnID, StatusCode: http.StatusOK}
-	var text strings.Builder
-	dec := json.NewDecoder(attachResp.Body)
-	for {
-		var env map[string]any
-		if decErr := dec.Decode(&env); decErr != nil {
-			if decErr == io.EOF {
-				return nil, &AeonRPCError{Method: aeonMethodAttach, HTTPStatus: http.StatusBadGateway, Message: "stream ended before turnCompleted"}
+	var items [][]byte
+	itemIndexes := make(map[string]int)
+	textBytes := 0
+	putText := func(itemID, value string, replace bool) bool {
+		index, found := itemIndexes[itemID]
+		if !found {
+			if len(items) >= 1024 {
+				return false
 			}
-			return nil, fmt.Errorf("aeon: stream decode failed: %w", decErr)
+			index = len(items)
+			itemIndexes[itemID] = index
+			items = append(items, nil)
 		}
-		notifRaw, _ := json.Marshal(env)
+		if replace {
+			textBytes -= len(items[index])
+			items[index] = nil
+		}
+		if textBytes+len(value) > aeonMaxTextBytes {
+			return false
+		}
+		items[index] = append(items[index], value...)
+		textBytes += len(value)
+		if onText != nil {
+			onText()
+			onText = nil
+		}
+		return true
+	}
+	var usageTail *time.Timer
+	defer func() {
+		if usageTail != nil {
+			usageTail.Stop()
+		}
+	}()
+	stream := bufio.NewScanner(attachResp.Body)
+	stream.Buffer(make([]byte, 16<<10), aeonMaxTextBytes)
+	for stream.Scan() {
+		notifRaw := bytes.TrimSpace(stream.Bytes())
+		if len(notifRaw) == 0 {
+			continue
+		}
+		if usageTail != nil && !gjson.GetBytes(notifRaw, "result.notification.threadTokenUsageUpdated").Exists() {
+			continue
+		}
+		if !gjson.ValidBytes(notifRaw) {
+			return nil, &AeonRPCError{Method: aeonMethodAttach, HTTPStatus: http.StatusBadGateway, Message: "invalid ASB NDJSON frame"}
+		}
 
 		if sr := gjson.GetBytes(notifRaw, "result.serverRequest"); sr.Exists() {
-			if len(dynamicTools) == 0 || !sr.Get("itemToolCall.params").Exists() {
+			if result.TurnID == "" {
+				continue
+			}
+			tc := sr.Get("itemToolCall.params")
+			if id := tc.Get("turnId").String(); id != "" && id != result.TurnID {
+				continue
+			}
+			if len(dynamicTools) == 0 || !tc.Exists() {
 				return nil, &AeonRPCError{Method: aeonMethodAttach, HTTPStatus: http.StatusBadGateway, Message: "unsupported server request during ASB turn"}
 			}
-			if call, ok := aeonParseToolCall(sr.Get("itemToolCall.params")); ok {
+			if call, ok := aeonParseToolCall(tc); ok {
 				result.ToolCalls = append(result.ToolCalls, call)
 			}
 			continue
@@ -471,37 +534,82 @@ func executeAeonSingleTurn(ctx context.Context, client *http.Client, cfg auth.Ae
 			continue
 		}
 
-		// 信封结构是 result.notification.<通知名>.params.<字段>：
-		// 通知名挂在 notification 下，params 在被通知对象内部。
-		switch {
-		case notif.Get("error.params").Exists():
-			p := notif.Get("error.params")
-			if !p.Get("willRetry").Bool() {
-				return nil, &AeonRPCError{Method: aeonMethodAttach, HTTPStatus: http.StatusBadGateway, Message: p.Get("error.message").String()}
+		event := notif.Get("@keys.0").String()
+		params := notif.Get(event + ".params")
+		id := params.Get("turnId").String()
+		if event == "turnStarted" || event == "turnCompleted" {
+			id = params.Get("turn.id").String()
+		}
+		if id != "" && result.TurnID != "" && id != result.TurnID {
+			continue
+		}
+		if result.TurnID == "" {
+			if event == "turnStarted" && id != "" {
+				result.TurnID = id
+			} else if event != "error" {
+				// Do not let an old text or terminal event claim an unbound turn.
+				continue
 			}
-		case notif.Get("itemAgentMessageDelta").Exists():
-			if delta := notif.Get("itemAgentMessageDelta.params.delta"); delta.Exists() {
-				text.WriteString(delta.String())
+		}
+		switch event {
+		case "error":
+			if !params.Get("willRetry").Bool() {
+				return nil, &AeonRPCError{Method: aeonMethodAttach, HTTPStatus: http.StatusBadGateway, Message: params.Get("error.message").String()}
 			}
-		case notif.Get("threadTokenUsageUpdated.params.tokenUsage.last").Exists():
-			last := notif.Get("threadTokenUsageUpdated.params.tokenUsage.last")
+		case "itemAgentMessageDelta":
+			if delta := params.Get("delta").String(); delta != "" && !putText(params.Get("itemId").String(), delta, false) {
+				return nil, &AeonRPCError{Method: aeonMethodAttach, HTTPStatus: http.StatusBadGateway, Message: "ASB text output exceeded the gateway limit"}
+			}
+		case "itemCompleted":
+			item := params.Get("item.agentMessage")
+			if final := item.Get("text").String(); final != "" && !putText(item.Get("id").String(), final, true) {
+				return nil, &AeonRPCError{Method: aeonMethodAttach, HTTPStatus: http.StatusBadGateway, Message: "ASB text output exceeded the gateway limit"}
+			}
+		case "threadTokenUsageUpdated":
+			last := params.Get("tokenUsage.last")
+			if !last.IsObject() || (usageTail != nil && id != result.TurnID) {
+				continue
+			}
+			input, output := last.Get("inputTokens").Int(), last.Get("outputTokens").Int()
+			total := last.Get("totalTokens").Int()
+			if total == 0 {
+				total = input + output
+			}
 			result.Usage = map[string]any{
-				"input_tokens":          last.Get("inputTokens").Int(),
-				"output_tokens":         last.Get("outputTokens").Int(),
+				"input_tokens":          input,
+				"output_tokens":         output,
 				"input_tokens_details":  map[string]any{"cached_tokens": last.Get("cachedInputTokens").Int()},
 				"output_tokens_details": map[string]any{"reasoning_tokens": last.Get("reasoningOutputTokens").Int()},
-				"total_tokens":          last.Get("totalTokens").Int(),
+				"total_tokens":          total,
 			}
-		case notif.Get("turnCompleted").Exists():
-			turn := notif.Get("turnCompleted.params.turn")
-			if status := turn.Get("status").String(); turn.Get("error").IsObject() || (status != "" && status != "TURN_STATUS_COMPLETED") {
+			if usageTail != nil {
+				return result, nil
+			}
+		case "turnCompleted":
+			turn := params.Get("turn")
+			status := turn.Get("status").String()
+			if !turn.IsObject() || turn.Get("error").IsObject() || (status != "" && !strings.HasSuffix(status, "TURN_STATUS_COMPLETED")) {
 				return nil, &AeonRPCError{Method: aeonMethodAttach, HTTPStatus: http.StatusBadGateway, Message: "upstream turn did not complete"}
 			}
-			result.Text = text.String()
-			if result.Usage == nil {
-				result.Usage = map[string]any{"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
+			if id != "" {
+				result.TurnID = id
 			}
-			return result, nil
+			result.Text = string(bytes.Join(items, nil))
+			if result.Text == "" && len(result.ToolCalls) == 0 {
+				return nil, &AeonRPCError{Method: aeonMethodAttach, HTTPStatus: http.StatusBadGateway, Message: "ASB completed without text"}
+			}
+			if result.Usage != nil {
+				return result, nil
+			}
+			// A completed turn may still have a trailing usage update on Attach.
+			usageTail = time.AfterFunc(aeonUsageTailWindow, attachCancel)
 		}
 	}
+	if usageTail != nil {
+		return result, nil
+	}
+	if stream.Err() != nil {
+		return nil, &AeonRPCError{Method: aeonMethodAttach, HTTPStatus: http.StatusBadGateway, Message: "ASB stream read failed or frame exceeded the gateway limit"}
+	}
+	return nil, &AeonRPCError{Method: aeonMethodAttach, HTTPStatus: http.StatusBadGateway, Message: "stream ended before turnCompleted"}
 }

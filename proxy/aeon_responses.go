@@ -142,10 +142,6 @@ func aeonOutputItems(result *AeonResponsesResult, responseID string, requestBody
 // aeonResponsesJSON 构造非流式的 Responses 响应体。
 func aeonResponsesJSON(result *AeonResponsesResult, responseID string, requestBody []byte) []byte {
 	created := time.Now().Unix()
-	usage := result.Usage
-	if usage == nil {
-		usage = map[string]any{"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
-	}
 	payload := map[string]any{
 		"id":         responseID,
 		"object":     "response",
@@ -153,7 +149,9 @@ func aeonResponsesJSON(result *AeonResponsesResult, responseID string, requestBo
 		"model":      result.Model,
 		"status":     "completed",
 		"output":     aeonOutputItems(result, responseID, requestBody),
-		"usage":      usage,
+	}
+	if result.Usage != nil {
+		payload["usage"] = result.Usage
 	}
 	out, _ := json.Marshal(payload)
 	return out
@@ -166,10 +164,6 @@ func aeonResponsesJSON(result *AeonResponsesResult, responseID string, requestBo
 // output_item.done → completed。
 func aeonResponsesSSE(result *AeonResponsesResult, responseID string, requestBody []byte) []byte {
 	created := time.Now().Unix()
-	usage := result.Usage
-	if usage == nil {
-		usage = map[string]any{"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
-	}
 	msgID := "msg_" + responseID
 
 	var sb strings.Builder
@@ -242,14 +236,14 @@ func aeonResponsesSSE(result *AeonResponsesResult, responseID string, requestBod
 			},
 		})
 	}
-	emit("response.completed", map[string]any{
-		"type": "response.completed",
-		"response": mergeAeonMap(base, map[string]any{
-			"status": "completed",
-			"output": aeonOutputItems(result, responseID, requestBody),
-			"usage":  usage,
-		}),
+	completed := mergeAeonMap(base, map[string]any{
+		"status": "completed",
+		"output": aeonOutputItems(result, responseID, requestBody),
 	})
+	if result.Usage != nil {
+		completed["usage"] = result.Usage
+	}
+	emit("response.completed", map[string]any{"type": "response.completed", "response": completed})
 	sb.WriteString("data: [DONE]\n\n")
 	return []byte(sb.String())
 }
@@ -332,6 +326,10 @@ func randomAeonID() string {
 // ExecuteAeonResponsesRequest 是 Aeon 通道的 relay 执行器。
 // 与 ExecuteOpenAIResponsesRequest 同形，可直接插进 ExecuteRelayStyleRequest。
 func ExecuteAeonResponsesRequest(ctx context.Context, account *auth.Account, requestBody []byte, proxyOverride string, headers http.Header) (*http.Response, error) {
+	return executeAeonResponsesRequest(ctx, account, requestBody, proxyOverride, nil)
+}
+
+func executeAeonResponsesRequest(ctx context.Context, account *auth.Account, requestBody []byte, proxyOverride string, onText func()) (*http.Response, error) {
 	cfg := account.AeonConfig()
 	if cfg.AccessToken == "" {
 		return nil, ErrNoAvailableAccount()
@@ -355,7 +353,7 @@ func ExecuteAeonResponsesRequest(ctx context.Context, account *auth.Account, req
 	}
 
 	dynamicTools := aeonDynamicTools(requestBody)
-	result, err := executeAeonSingleTurn(ctx, client, cfg, model, prompt, dynamicTools)
+	result, err := executeAeonSingleTurn(ctx, client, cfg, model, prompt, dynamicTools, onText)
 	if err != nil {
 		return aeonErrorResponse(err)
 	}
