@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 
 	"github.com/codex2api/auth"
 	"github.com/codex2api/database"
@@ -69,6 +70,9 @@ func fakeASBServer(t *testing.T, reply string) (*httptest.Server, *int32) {
 
 		case aeonMethodAddMessage:
 			atomic.AddInt32(&addCalls, 1)
+			if _, err := uuid.Parse(gjson.GetBytes(raw, "request.clientUserMessageId").String()); err != nil || gjson.GetBytes(raw, "request.effort").String() != "medium" {
+				t.Error("AddUserMessage must include a message UUID and default effort")
+			}
 			if got := gjson.GetBytes(raw, "request.mode").Int(); got != aeonAddUserMessageStartIfIdle {
 				t.Errorf("AddUserMessage mode = %d, want %d", got, aeonAddUserMessageStartIfIdle)
 			}
@@ -418,7 +422,7 @@ func TestAeonHandlerUsesExistingCodexAccount(t *testing.T) {
 		t.Fatalf("expected one ASB usage row with the selected key, account and tokens; rows=%d err=%v", len(logs), err)
 	}
 
-	failure := request(http.MethodPost, "/v1/responses", `{"model":"gpt-6.2-sol","input":"asb-rate-limit-fixture"}`)
+	failure := request(http.MethodPost, "/v1/responses", `{"model":"gpt-6.2-sol","input":"asb-rate-limit-fixture","stream":true}`)
 	if failure.Code != http.StatusTooManyRequests || atomic.LoadInt32(addCalls) != 2 || !account.IsAvailable() {
 		t.Fatalf("ASB rejection must not replay or penalize the shared account: %d %s", failure.Code, failure.Body)
 	}
@@ -426,7 +430,7 @@ func TestAeonHandlerUsesExistingCodexAccount(t *testing.T) {
 	failed, err := db.ListUsageLogsByFilter(t.Context(), database.UsageLogFilter{
 		Start: now.Add(-time.Minute), End: now.Add(time.Minute), Channel: database.UpstreamChannelAeon, StatusCode: http.StatusTooManyRequests,
 	})
-	if err != nil || len(failed) != 1 {
-		t.Fatalf("expected one failed ASB usage row; rows=%d err=%v", len(failed), err)
+	if err != nil || len(failed) != 1 || failed[0].UpstreamErrorKind != "asb_addusermessage" {
+		t.Fatalf("expected one failed ASB usage row with the RPC stage; rows=%d err=%v", len(failed), err)
 	}
 }

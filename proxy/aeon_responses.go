@@ -271,8 +271,8 @@ func aeonStreamingBody(payload []byte) io.ReadCloser {
 	return io.NopCloser(strings.NewReader(string(payload)))
 }
 
-// aeonErrorResponse 把上游错误翻成标准 Responses 错误流/JSON。
-func aeonErrorResponse(err error, stream bool, responseID string) (*http.Response, error) {
+// No SSE has been sent yet; the relay consumes HTTP failures as JSON.
+func aeonErrorResponse(err error) (*http.Response, error) {
 	status := http.StatusBadGateway
 	code := ErrorCodeUpstreamError
 	msg := err.Error()
@@ -282,38 +282,17 @@ func aeonErrorResponse(err error, stream bool, responseID string) (*http.Respons
 		if rpcErr.HTTPStatus > 0 {
 			status = safeAeonHTTPStatus(rpcErr.HTTPStatus)
 		}
-		if rpcErr.Code != "" {
-			code = rpcErr.Code
-		}
-		if rpcErr.Message != "" {
-			msg = rpcErr.Message
+		if i := strings.LastIndex(rpcErr.Method, "/"); i >= 0 {
+			method := rpcErr.Method[i+1:]
+			code = "asb_" + strings.ToLower(method)
+			msg = "ASB " + method + ": " + truncateAeon(rpcErr.Message, 240)
 		}
 	}
 
-	var body []byte
-	if stream {
-		payload, _ := json.Marshal(map[string]any{
-			"type": "response.failed",
-			"response": map[string]any{
-				"id":     responseID,
-				"object": "response",
-				"status": "failed",
-				"error":  map[string]any{"code": code, "message": msg},
-			},
-		})
-		body = []byte("data: " + string(payload) + "\n\n")
-	} else {
-		body, _ = json.Marshal(map[string]any{
-			"error": map[string]any{"message": msg, "type": code, "code": code},
-		})
-	}
-
-	header := make(http.Header, 2)
-	if stream {
-		header.Set("Content-Type", "text/event-stream")
-	} else {
-		header.Set("Content-Type", "application/json")
-	}
+	body, _ := json.Marshal(map[string]any{
+		"error": map[string]any{"message": msg, "type": ErrorTypeUpstreamError, "code": code},
+	})
+	header := http.Header{"Content-Type": {"application/json"}}
 	return &http.Response{
 		StatusCode: status,
 		Status:     fmt.Sprintf("%d %s", status, http.StatusText(status)),
@@ -363,7 +342,7 @@ func ExecuteAeonResponsesRequest(ctx context.Context, account *auth.Account, req
 
 	model, prompt, stream := aeonPromptFromResponses(requestBody)
 	if prompt == "" {
-		return aeonErrorResponse(fmt.Errorf("aeon: request contains no text input"), stream, "resp_aeon_empty")
+		return aeonErrorResponse(fmt.Errorf("aeon: request contains no text input"))
 	}
 	if model == "" {
 		model = cfg.DefaultModel
@@ -372,13 +351,13 @@ func ExecuteAeonResponsesRequest(ctx context.Context, account *auth.Account, req
 	responseID := "resp_aeon_" + randomAeonID()
 	client, err := aeonHTTPClient(cfg)
 	if err != nil {
-		return aeonErrorResponse(err, stream, responseID)
+		return aeonErrorResponse(err)
 	}
 
 	dynamicTools := aeonDynamicTools(requestBody)
 	result, err := executeAeonSingleTurn(ctx, client, cfg, model, prompt, dynamicTools)
 	if err != nil {
-		return aeonErrorResponse(err, stream, responseID)
+		return aeonErrorResponse(err)
 	}
 
 	var body []byte

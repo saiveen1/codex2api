@@ -4913,7 +4913,7 @@ func (h *Handler) Responses(c *gin.Context) {
 						AccountID: account.ID(), Model: logModel, EffectiveModel: attemptLogEffectiveModel,
 						Endpoint: "/v1/responses", InboundEndpoint: "/v1/responses", UpstreamEndpoint: upstreamEndpoint,
 						StatusCode: resp.StatusCode, DurationMs: durationMs, Stream: isStream, AttemptIndex: attempt + 1,
-						ErrorMessage: usageLogErrorMessage(resp.StatusCode, errBody), UpstreamErrorKind: upstreamErrorKind(resp.StatusCode, errBody, codex429Decision{}),
+						ErrorMessage: usageLogErrorMessage(resp.StatusCode, errBody), UpstreamErrorKind: firstGJSONString(errBody, "error.code"),
 					})
 					if !isStream || !writeCommittedResponsesRetryError(c, usageLogErrorMessage(resp.StatusCode, errBody)) {
 						h.sendFinalUpstreamError(c, resp.StatusCode, errBody)

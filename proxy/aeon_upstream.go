@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"github.com/codex2api/auth"
+	"github.com/google/uuid"
 	"github.com/tidwall/gjson"
 )
 
@@ -392,10 +393,12 @@ func executeAeonSingleTurn(ctx context.Context, client *http.Client, cfg auth.Ae
 
 	// AddUserMessage
 	addReq := map[string]any{
-		"threadId": threadID,
-		"mode":     aeonAddUserMessageStartIfIdle,
-		"model":    model,
-		"summary":  map[string]any{"string": "REASONING_SUMMARY_STRING_AUTO"},
+		"threadId":            threadID,
+		"clientUserMessageId": uuid.NewString(),
+		"mode":                aeonAddUserMessageStartIfIdle,
+		"model":               model,
+		"effort":              "medium",
+		"summary":             map[string]any{"string": "REASONING_SUMMARY_STRING_AUTO"},
 		"input": map[string]any{
 			"values": []any{map[string]any{"text": map[string]any{"text": prompt}}},
 		},
