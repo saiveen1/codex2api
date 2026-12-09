@@ -629,6 +629,10 @@ func ExecuteRelayStyleRequest(ctx context.Context, account *auth.Account, reques
 	if account.IsOpenCode() {
 		return ExecuteOpenCodeProtocolRequest(ctx, account, GrokProtocolResponses, nil, requestBody, proxyOverride, headers)
 	}
+	if account.IsAeon() {
+		// Aeon 是线程协议，没有无状态直发语义；这里接单轮闭环。
+		return ExecuteAeonResponsesRequest(ctx, account, requestBody, proxyOverride, headers)
+	}
 	if account.IsKiro() {
 		return ExecuteKiroResponsesRequest(ctx, account, requestBody, proxyOverride, headers)
 	}
@@ -643,6 +647,10 @@ func relayUpstreamEndpointForAccount(account *auth.Account) string {
 	}
 	if account.IsOpenCode() {
 		return ResolveOpenCodeUpstreamRoute(account, "", GrokProtocolResponses).Endpoint
+	}
+	if account.IsAeon() {
+		// Aeon 只有单一端点，日志/记账取这个值。
+		return account.AeonConfig().GRPCURL
 	}
 	baseURL, _ := account.OpenAIResponsesCredentials()
 	return auth.OpenAIResponsesEndpoint(baseURL, "/v1/responses")

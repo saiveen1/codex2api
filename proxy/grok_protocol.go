@@ -2289,6 +2289,13 @@ func ExecuteRelayStyleProtocolRequest(ctx context.Context, account *auth.Account
 	if account != nil && account.IsOpenCode() {
 		return ExecuteOpenCodeProtocolRequest(ctx, account, inbound, inboundBody, responsesBody, proxyOverride, headers)
 	}
+	if account != nil && account.IsAeon() {
+		// Aeon 是线程协议，没有无状态直发语义：借账号已有 access_token 走私有通道。
+		if len(responsesBody) == 0 {
+			responsesBody = inboundBody
+		}
+		return ExecuteAeonResponsesRequest(ctx, account, responsesBody, proxyOverride, headers)
+	}
 	if account != nil && account.IsKiro() {
 		if len(responsesBody) == 0 {
 			responsesBody = inboundBody
@@ -2312,6 +2319,9 @@ func relayUpstreamEndpointForProtocol(account *auth.Account, inbound GrokProtoco
 	}
 	if account != nil && account.IsOpenCode() {
 		return ResolveOpenCodeUpstreamRoute(account, model, inbound).Endpoint
+	}
+	if account != nil && account.IsAeon() {
+		return account.AeonConfig().GRPCURL
 	}
 	if account != nil && account.IsKiro() {
 		return "/generateAssistantResponse"

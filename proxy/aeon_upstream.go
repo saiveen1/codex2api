@@ -1,0 +1,450 @@
+package proxy
+
+// Codex Aeon 上游通道：把 codex-cloud-backend 的 aeon_child 线程协议
+// （Prewarm / Attach / AddUserMessage / RespondServerRequest）适配成
+// 一条标准 OpenAI Responses SSE 流，供既有 relay 管道消费。
+//
+// 关键设计取舍：
+//   - 只在 relay 分派点插入，不改下游 Responses 管道；返回体与普通
+//     Responses 上游完全同形，后面所有解析/记账/重试逻辑原样复用。
+//   - 线程缓存（standby / chain / convThreads）是进程内状态。Aeon 会话
+//     不能跨实例复用，多实例部署时各自持有各自线程即可，不引入外部存储。
+//   - 先实现「单轮无工具」闭环：文本增量 + 用量 + 结束。工具调用分成
+//     独立一层（parked turn），不混在最小闭环里，避免一开始就背上
+//     跨请求的状态机复杂度。
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/codex2api/auth"
+	"github.com/tidwall/gjson"
+)
+
+// ASB 方法名（gRPC-JSON over POST，单端点 + 信封）。
+const (
+	aeonMethodListModels = "/oaiproto.codex_app_server_backend.DiscoveryService/ListModels"
+	aeonMethodRateLimits = "/oaiproto.codex_app_server_backend.DiscoveryService/ReadAccountRateLimits"
+	aeonMethodPrewarm    = "/oaiproto.codex_app_server_backend.ThreadService/Prewarm"
+	aeonMethodResume     = "/oaiproto.codex_app_server_backend.ThreadService/Resume"
+	aeonMethodAttach     = "/oaiproto.codex_app_server_backend.ThreadService/Attach"
+	aeonMethodAddMessage = "/oaiproto.codex_app_server_backend.ThreadService/AddUserMessage"
+	aeonMethodRespond    = "/oaiproto.codex_app_server_backend.ThreadService/RespondServerRequest"
+	aeonMethodInterrupt  = "/oaiproto.codex_app_server_backend.ThreadService/InterruptTurn"
+	aeonMethodReadThread = "/oaiproto.codex_app_server_backend.ThreadService/ReadThread"
+)
+
+// AddUserMessage 的提交模式：3 = StartIfIdle（永不 steer 进正在跑的 turn）。
+const aeonAddUserMessageStartIfIdle = 3
+
+// AeonRPCError 保留上游错误语义，便于既有冷却/重试逻辑判断。
+type AeonRPCError struct {
+	Method     string
+	Code       string
+	HTTPStatus int
+	Message    string
+	Body       []byte
+}
+
+func (e *AeonRPCError) Error() string {
+	if e == nil {
+		return ""
+	}
+	if e.HTTPStatus > 0 {
+		return fmt.Sprintf("ASB %s failed (HTTP %d): %s", e.Method, e.HTTPStatus, e.Message)
+	}
+	return fmt.Sprintf("ASB %s failed: %s", e.Method, e.Message)
+}
+
+// aeonHeaders 构造出站请求头。少任何一个上游会按未授权或错误产品线处理。
+func aeonHeaders(cfg auth.AeonAccountConfig, accept string) http.Header {
+	h := make(http.Header, 6)
+	h.Set("Content-Type", "application/json")
+	h.Set("Accept", accept)
+	h.Set("Authorization", "Bearer "+cfg.AccessToken)
+	h.Set("X-OpenAI-Product-Sku", auth.AeonProductSKU)
+	h.Set("originator", cfg.Originator)
+	h.Set("User-Agent", cfg.UserAgent)
+	if cfg.AccountID != "" {
+		h.Set("ChatGPT-Account-Id", cfg.AccountID)
+	}
+	return h
+}
+
+// aeonCallUnary 发一次 unary RPC 并解析 JSON 结果。
+func aeonCallUnary(ctx context.Context, client *http.Client, cfg auth.AeonAccountConfig, method string, request any) (map[string]any, error) {
+	if client == nil {
+		client = http.DefaultClient
+	}
+	payload, err := json.Marshal(map[string]any{"method": method, "request": request})
+	if err != nil {
+		return nil, err
+	}
+	callCtx, cancel := context.WithTimeout(ctx, time.Duration(auth.AeonRPCTimeoutMS)*time.Millisecond)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(callCtx, http.MethodPost, cfg.GRPCURL, bytes.NewReader(payload))
+	if err != nil {
+		return nil, err
+	}
+	req.Header = aeonHeaders(cfg, "application/json")
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	if err != nil {
+		return nil, err
+	}
+
+	var parsed map[string]any
+	_ = json.Unmarshal(raw, &parsed)
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		msg := gjson.GetBytes(raw, "message").String()
+		if msg == "" {
+			msg = gjson.GetBytes(raw, "detail").String()
+		}
+		if msg == "" {
+			msg = gjson.GetBytes(raw, "error.message").String()
+		}
+		if msg == "" {
+			msg = truncateAeon(string(raw), 300)
+		}
+		return nil, &AeonRPCError{Method: method, Code: gjson.GetBytes(raw, "code").String(), HTTPStatus: resp.StatusCode, Message: msg, Body: raw}
+	}
+	// RPC 级错误（HTTP 200 但信封带 code/message，且不含 thread/data）
+	if parsed != nil {
+		_, hasCode := parsed["code"]
+		_, hasMsg := parsed["message"]
+		_, hasThread := parsed["thread"]
+		_, hasData := parsed["data"]
+		if hasCode && hasMsg && !hasThread && !hasData {
+			return nil, &AeonRPCError{
+				Method:     method,
+				Code:       fmt.Sprint(parsed["code"]),
+				HTTPStatus: resp.StatusCode,
+				Message:    fmt.Sprint(parsed["message"]),
+				Body:       raw,
+			}
+		}
+	}
+	if parsed == nil {
+		parsed = map[string]any{}
+	}
+	return parsed, nil
+}
+
+// truncaAeon 截断长文本，避免把整段响应塞进错误信息。
+func truncateAeon(s string, max int) string {
+	if max <= 0 || len(s) <= max {
+		return s
+	}
+	return s[:max]
+}
+
+// aeonPrewarm 开一个 ephemeral aeon_child 线程。
+func aeonPrewarm(ctx context.Context, client *http.Client, cfg auth.AeonAccountConfig, model string) (string, error) {
+	req := map[string]any{
+		"ephemeral":                  true,
+		"threadSource":               auth.AeonThreadSource,
+		"model":                      model,
+		"deferredEnvironment":        true,
+		"enableTokenUsageProjection": true,
+		"sandbox":                    auth.AeonDefaultSandbox,
+		"approvalPolicy":             map[string]any{"string": auth.AeonApprovalNever},
+		"config":                     map[string]any{"features": map[string]any{"flags": map[string]any{"apps": false}}},
+	}
+	res, err := aeonCallUnary(ctx, client, cfg, aeonMethodPrewarm, req)
+	if err != nil {
+		return "", err
+	}
+	// map 必须重新序列化才能用 gjson 取；fmt.Sprint 给的是 map[...] 字面量，永远取不到。
+	rawRes, _ := json.Marshal(res)
+	threadID := gjson.GetBytes(rawRes, "thread.id").String()
+	if threadID == "" {
+		return "", &AeonRPCError{Method: aeonMethodPrewarm, Message: "Prewarm returned no thread.id"}
+	}
+	return threadID, nil
+}
+
+// ---------- 线程池 ----------
+
+type aeonStandby struct {
+	key       string
+	threadID  string
+	createdAt time.Time
+}
+
+// aeonSessionPool 是进程内的 standby 线程池。
+// standby 线程 0 turns，保证不串话；取走即补一个。
+type aeonSessionPool struct {
+	mu        sync.Mutex
+	standby   []aeonStandby
+	inflight  map[string]bool
+	replenish map[string]bool
+}
+
+var globalAeonPool = &aeonSessionPool{
+	inflight:  map[string]bool{},
+	replenish: map[string]bool{},
+}
+
+func aeonStandbyKey(cfg auth.AeonAccountConfig, model string) string {
+	return strings.Join([]string{cfg.AccountID, model}, "\x00")
+}
+
+// take 取一个可用 standby；没有就现开一个。
+func (p *aeonSessionPool) take(ctx context.Context, client *http.Client, cfg auth.AeonAccountConfig, model string) (threadID string, reused bool, err error) {
+	key := aeonStandbyKey(cfg, model)
+
+	p.mu.Lock()
+	now := time.Now()
+	kept := p.standby[:0]
+	for _, s := range p.standby {
+		if now.Sub(s.createdAt) < auth.AeonStandbyTTL {
+			kept = append(kept, s)
+		}
+	}
+	p.standby = kept
+	for i, s := range p.standby {
+		if s.key == key {
+			threadID = s.threadID
+			p.standby = append(p.standby[:i], p.standby[i+1:]...)
+			reused = true
+			break
+		}
+	}
+	p.mu.Unlock()
+
+	if reused {
+		p.replenishAsync(cfg, model)
+		return threadID, true, nil
+	}
+
+	tid, preErr := aeonPrewarm(ctx, client, cfg, model)
+	if preErr != nil {
+		return "", false, preErr
+	}
+	p.replenishAsync(cfg, model)
+	return tid, false, nil
+}
+
+// replenishAsync 后台补一个 standby，失败静默（下次现开）。
+func (p *aeonSessionPool) replenishAsync(cfg auth.AeonAccountConfig, model string) {
+	key := aeonStandbyKey(cfg, model)
+
+	p.mu.Lock()
+	if p.replenish[key] || len(p.standby) >= auth.AeonMaxStandby {
+		p.mu.Unlock()
+		return
+	}
+	for _, s := range p.standby {
+		if s.key == key {
+			p.mu.Unlock()
+			return
+		}
+	}
+	p.replenish[key] = true
+	p.mu.Unlock()
+
+	go func() {
+		defer func() {
+			p.mu.Lock()
+			delete(p.replenish, key)
+			p.mu.Unlock()
+		}()
+		ctx, cancel := context.WithTimeout(context.Background(), time.Duration(auth.AeonRPCTimeoutMS)*time.Millisecond)
+		defer cancel()
+		tid, err := aeonPrewarm(ctx, aeonHTTPClient(cfg), cfg, model)
+		if err != nil {
+			return
+		}
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		if len(p.standby) < auth.AeonMaxStandby {
+			p.standby = append(p.standby, aeonStandby{key: key, threadID: tid, createdAt: time.Now()})
+		}
+	}()
+}
+
+// ---------- 出站客户端 ----------
+
+// aeonHTTPClient 返回该账号专用的 HTTP 客户端（复用既有代理传输构造）。
+func aeonHTTPClient(cfg auth.AeonAccountConfig) *http.Client {
+	transport := &http.Transport{
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          16,
+		MaxIdleConnsPerHost:   8,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   15 * time.Second,
+		ExpectContinueTimeout: 2 * time.Second,
+	}
+	if strings.TrimSpace(cfg.ProxyURL) != "" {
+		_ = auth.ConfigureTransportProxy(transport, cfg.ProxyURL, nil)
+	}
+	// 不设全局 Timeout：Attach 是长连接流，只靠各自 context 控时。
+	return &http.Client{Transport: transport}
+}
+
+// ---------- 最小闭环：单轮文本 ----------
+
+// AeonResponsesResult 是一次单轮调用的结果，用于构造 Responses 响应体。
+type AeonResponsesResult struct {
+	Model      string
+	Text       string
+	ThreadID   string
+	TurnID     string
+	Usage      map[string]any
+	StatusCode int
+}
+
+// executeAeonSingleTurn 完成 Ping 到结束的整条链路：
+//
+//	take(standby|prewarm) → Attach(NDJSON) → AddUserMessage → 读流
+//
+// 返回完整文本与用量。工具调用的 parked turn 不在本函数内处理。
+func executeAeonSingleTurn(ctx context.Context, client *http.Client, cfg auth.AeonAccountConfig, model, prompt string) (*AeonResponsesResult, error) {
+	if strings.TrimSpace(prompt) == "" {
+		return nil, errors.New("aeon: empty prompt")
+	}
+	if strings.TrimSpace(model) == "" {
+		model = cfg.DefaultModel
+	}
+
+	threadID, _, err := globalAeonPool.take(ctx, client, cfg, model)
+	if err != nil {
+		return nil, err
+	}
+
+	// Attach 是长连接 NDJSON，只对它等响应头设上限。
+	attachCtx, attachCancel := context.WithCancel(ctx)
+	defer attachCancel()
+
+	type attachResult struct {
+		resp *http.Response
+		err  error
+	}
+	attachCh := make(chan attachResult, 1)
+	go func() {
+		body, _ := json.Marshal(map[string]any{
+			"method":  aeonMethodAttach,
+			"request": map[string]any{"threadId": threadID},
+		})
+		req, reqErr := http.NewRequestWithContext(attachCtx, http.MethodPost, cfg.GRPCURL, bytes.NewReader(body))
+		if reqErr != nil {
+			attachCh <- attachResult{err: reqErr}
+			return
+		}
+		req.Header = aeonHeaders(cfg, "application/x-ndjson")
+		resp, doErr := client.Do(req)
+		attachCh <- attachResult{resp: resp, err: doErr}
+	}()
+
+	var attachResp *http.Response
+	select {
+	case ar := <-attachCh:
+		if ar.err != nil {
+			return nil, ar.err
+		}
+		attachResp = ar.resp
+	case <-time.After(time.Duration(auth.AeonAttachOpenMS) * time.Millisecond):
+		attachCancel()
+		return nil, &AeonRPCError{Method: aeonMethodAttach, HTTPStatus: http.StatusGatewayTimeout, Message: "attach timed out opening stream"}
+	case <-ctx.Done():
+		attachCancel()
+		return nil, ctx.Err()
+	}
+	defer func() { _ = attachResp.Body.Close() }()
+
+	if attachResp.StatusCode != http.StatusOK {
+		raw, _ := io.ReadAll(io.LimitReader(attachResp.Body, 4096))
+		return nil, &AeonRPCError{
+			Method:     aeonMethodAttach,
+			HTTPStatus: attachResp.StatusCode,
+			Message:    truncateAeon(string(raw), 300),
+			Body:       raw,
+		}
+	}
+
+	// AddUserMessage
+	addReq := map[string]any{
+		"threadId": threadID,
+		"mode":     aeonAddUserMessageStartIfIdle,
+		"model":    model,
+		"summary":  map[string]any{"string": "REASONING_SUMMARY_STRING_AUTO"},
+		"input": map[string]any{
+			"values": []any{map[string]any{"text": map[string]any{"text": prompt}}},
+		},
+	}
+	addRes, err := aeonCallUnary(ctx, client, cfg, aeonMethodAddMessage, addReq)
+	if err != nil {
+		return nil, err
+	}
+	// 同样：先把 map 序列化回 JSON 再取字段。
+	rawAdd, _ := json.Marshal(addRes)
+	turnID := gjson.GetBytes(rawAdd, "turn.id").String()
+
+	// 读 NDJSON 直到 turnCompleted
+	result := &AeonResponsesResult{Model: model, ThreadID: threadID, TurnID: turnID, StatusCode: http.StatusOK}
+	var text strings.Builder
+	dec := json.NewDecoder(attachResp.Body)
+	for {
+		var env map[string]any
+		if decErr := dec.Decode(&env); decErr != nil {
+			if decErr == io.EOF {
+				break
+			}
+			return nil, fmt.Errorf("aeon: stream decode failed: %w", decErr)
+		}
+		notifRaw, _ := json.Marshal(env)
+		notif := gjson.GetBytes(notifRaw, "result.notification")
+		if !notif.Exists() {
+			// 流里也可能带 error 信封
+			if e := gjson.GetBytes(notifRaw, "error.message"); e.Exists() {
+				return nil, &AeonRPCError{Method: aeonMethodAttach, Message: e.String()}
+			}
+			continue
+		}
+
+		// 信封结构是 result.notification.<通知名>.params.<字段>：
+		// 通知名挂在 notification 下，params 在被通知对象内部。
+		switch {
+		case notif.Get("itemAgentMessageDelta").Exists():
+			if delta := notif.Get("itemAgentMessageDelta.params.delta"); delta.Exists() {
+				text.WriteString(delta.String())
+			}
+		case notif.Get("threadTokenUsageUpdated.params.tokenUsage.last").Exists():
+			last := notif.Get("threadTokenUsageUpdated.params.tokenUsage.last")
+			result.Usage = map[string]any{
+				"input_tokens":          last.Get("inputTokens").Int(),
+				"output_tokens":         last.Get("outputTokens").Int(),
+				"input_tokens_details":  map[string]any{"cached_tokens": last.Get("cachedInputTokens").Int()},
+				"output_tokens_details": map[string]any{"reasoning_tokens": last.Get("reasoningOutputTokens").Int()},
+				"total_tokens":          last.Get("totalTokens").Int(),
+			}
+		case notif.Get("turnCompleted").Exists():
+			result.Text = text.String()
+			if result.Usage == nil {
+				result.Usage = map[string]any{"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
+			}
+			return result, nil
+		}
+	}
+
+	result.Text = text.String()
+	if result.Usage == nil {
+		result.Usage = map[string]any{"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
+	}
+	return result, nil
+}

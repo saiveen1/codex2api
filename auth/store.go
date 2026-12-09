@@ -262,6 +262,8 @@ type Account struct {
 	Kiro KiroCredential
 	// OpenCode 是 upstream_type=opencode 账号的专有凭据投影（见 opencode_account.go）。
 	OpenCode OpenCodeCredential
+	// Aeon 是 upstream_type=aeon 账号的专有凭据投影（见 aeon_account.go）。
+	Aeon AeonCredential
 	// claudeSessionWindow 是 Claude 账号的全局默认并发会话窗口数(装载时从系统设置
 	// 快照,>0 时作为无账号级/分组覆盖时的基础并发回退)。
 	claudeSessionWindow int64

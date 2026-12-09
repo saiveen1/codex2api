@@ -529,6 +529,8 @@ func (h *Handler) applyUpstreamChannelFilterWithGate(c *gin.Context, effectiveMo
 		return combine(kiroChannelAccountFilterWithGate(effectiveModel, gate))
 	case database.UpstreamChannelOpenCode:
 		return combine(openCodeChannelAccountFilterWithGate(effectiveModel, gate))
+	case database.UpstreamChannelAeon:
+		return combine(aeonChannelAccountFilterWithGate(effectiveModel, gate))
 	case database.UpstreamChannelCodex:
 		return func(account *auth.Account) bool {
 			if account == nil || account.IsGrokAPI() || account.IsAntigravityAPI() || account.IsClaudeOAuth() || account.IsKiro() || account.IsOpenCode() {
@@ -620,9 +622,9 @@ func accountFilterForResponsesModelWithGate(originalModel string, effectiveModel
 func accountFilterForCompactResponsesModelWithOriginal(originalModel string, effectiveModel string, allowCodexAccounts bool) auth.AccountFilter {
 	inner := accountFilterForInlineCompactionModelWithOriginal(originalModel, effectiveModel, allowCodexAccounts)
 	return func(account *auth.Account) bool {
-		// The dedicated compact executor has no Grok, Kiro, or OpenCode adapter. Inline compaction
+		// The dedicated compact executor has no Grok, Kiro, OpenCode or Aeon adapter. Inline compaction
 		// on ordinary Responses has a separate provider capability boundary.
-		return account != nil && !account.IsGrokAPI() && !account.IsKiro() && !account.IsOpenCode() && inner(account)
+		return account != nil && !account.IsGrokAPI() && !account.IsKiro() && !account.IsOpenCode() && !account.IsAeon() && inner(account)
 	}
 }
 
@@ -706,6 +708,9 @@ func relayAccountSupportsModel(account *auth.Account, model string) bool {
 	}
 	if account.IsOpenCode() {
 		return openCodeAccountSupportsModel(account, model)
+	}
+	if account.IsAeon() {
+		return aeonAccountSupportsModel(account, model)
 	}
 	if account.IsAntigravityAPI() {
 		if !account.AntigravityDispatchEnabled() {
@@ -1746,6 +1751,8 @@ func (h *Handler) logUsage(input *database.UsageLogInput) {
 					input.Channel = database.UpstreamChannelKiro
 				case acc.IsOpenCode():
 					input.Channel = database.UpstreamChannelOpenCode
+				case acc.IsAeon():
+					input.Channel = database.UpstreamChannelAeon
 				}
 			}
 		}
@@ -4637,7 +4644,7 @@ func (h *Handler) Responses(c *gin.Context) {
 				c.JSON(http.StatusBadRequest, clientErrorH(c, unsupportedModelPoolError(msg)))
 				return
 			}
-			terminal("no_available_account", http.StatusServiceUnavailable, true)
+				terminal("no_available_account", http.StatusServiceUnavailable, true)
 			const noAccountHint = "当前没有可处理该请求的账号，请稍后重试；如持续失败，请提供请求 ID"
 			if isStream && writeCommittedResponsesRetryError(c, noAccountHint) {
 				return

@@ -446,7 +446,33 @@ Claude / Grok / Antigravity 等中继型账号不经 Resin，始终按第 2、3 
 
 此设置只控制网关生成的身份信息，不保证 Responses 的所有字段原样透传，也不改变上游认证、模型权限或计费规则。管理 API 字段与默认值见 [OpenAI Responses 中转账号](API.md#openai-responses-中转账号)。
 
-### 分组级基础并发
+### 复用现有 Codex 账号走私有线程通道
+
+不想跑独立网关时，可以让已入库的 Codex 账号直接调私有线程通道（Codex Cloud 的 `aeon_child`），下游仍是标准 Responses SSE。
+
+在账号凭据里加一个端点键即可，账号本身不变：
+
+```json
+{ "aeon_grpc_url": "https://codex-cloud-backend.chatgpt.com/grpc" }
+```
+
+- 只认显式配置：没有 `aeon_grpc_url` 的账号继续走原通道，不隐式改写。
+- 用的是账号已有的 `access_token`；`account_id` 缺省时从 JWT 的 `chatgpt_account_id` 解出，也可用 `aeon_account_id` 覆盖。
+- `aeon_default_model` 可指定默认模型（缺省 `gpt-6.2-sol`，也可用该账号可见的 `gpt-6.1-terra`、`gpt-6-luna` 等）。
+- 当前只接单轮文本：把请求里的文本拼成一条提示词，工具循环和图片暂不经过这条通道。
+- 线程只活在进程内，多实例部署各自持线程，不走共享存储。
+
+验收一条：
+
+```bash
+curl -sS -N --fail-with-body "${CODEX2API_URL%/}/v1/responses" \
+  -H "Authorization: Bearer ${CODEX2API_KEY:?}" \
+  -H 'Content-Type: application/json' \
+  --json '{"model":"gpt-6.2-sol","input":"只回复 PONG","stream":true}'
+```
+
+看到 `response.output_text.delta` 和 `response.completed` 才算通了。
+
 
 账号分组可设置 `base_concurrency_override`（`≥1`，无上限，`null` 表示不覆盖）。基础并发按“账号显式覆盖 > 所属分组中最小的有效值 > 全局 `max_concurrency`”解析；最终动态并发仍会受健康档位、用量保护和智能配速限制。
 

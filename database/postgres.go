@@ -2030,12 +2030,13 @@ const (
 	UpstreamChannelChatGPTWeb  = "chatgpt_web"
 	UpstreamChannelKiro        = "kiro"
 	UpstreamChannelOpenCode    = "opencode"
+	UpstreamChannelAeon        = "aeon"
 )
 
 // IsValidUpstreamChannel 判断是否为已注册的非空上游渠道标识。
 func IsValidUpstreamChannel(channel string) bool {
 	switch strings.ToLower(strings.TrimSpace(channel)) {
-	case UpstreamChannelCodex, UpstreamChannelGrok, UpstreamChannelAntigravity, UpstreamChannelClaude, UpstreamChannelKiro, UpstreamChannelOpenCode:
+	case UpstreamChannelCodex, UpstreamChannelGrok, UpstreamChannelAntigravity, UpstreamChannelClaude, UpstreamChannelKiro, UpstreamChannelOpenCode, UpstreamChannelAeon:
 		return true
 	}
 	return false
