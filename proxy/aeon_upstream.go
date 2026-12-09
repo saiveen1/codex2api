@@ -316,6 +316,21 @@ func aeonHTTPClient(cfg auth.AeonAccountConfig) (*http.Client, error) {
 
 // ---------- 最小闭环：单轮文本 ----------
 
+const aeonOverloadCode = "CODEX_ERROR_INFO_STRING_SERVER_OVERLOADED"
+
+// Only an explicit upstream enum is evidence of overload; a timeout is not.
+func aeonServerOverloaded(detail gjson.Result) bool {
+	code := detail.Get("codexErrorInfo")
+	if code.IsObject() {
+		code = code.Get("string")
+	}
+	return code.String() == aeonOverloadCode
+}
+
+func aeonOverloadError() error {
+	return &AeonRPCError{Method: aeonMethodAttach, Code: aeonOverloadCode, HTTPStatus: http.StatusServiceUnavailable, Message: "upstream model is at capacity"}
+}
+
 // AeonResponsesResult 是一次调用的结果，用于构造 Responses 响应体。
 type AeonResponsesResult struct {
 	Model      string
@@ -337,9 +352,19 @@ func executeAeonSingleTurn(ctx context.Context, client *http.Client, cfg auth.Ae
 	ctx, cancel := context.WithTimeout(ctx, aeonTurnTimeout)
 	defer cancel()
 	method := aeonMethodPrewarm
+	admitted, bound := false, false
+	frames, mismatches := 0, 0
+	lastEvent := "none"
 	defer func() {
 		if turnErr != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			turnErr = &AeonRPCError{Method: method, HTTPStatus: http.StatusGatewayTimeout, Message: "ASB turn deadline exceeded"}
+			if rpcErr, ok := turnErr.(*AeonRPCError); ok && rpcErr.Code == aeonOverloadCode && rpcErr.HTTPStatus == http.StatusServiceUnavailable {
+				return
+			}
+			message := "ASB turn deadline exceeded"
+			if method == aeonMethodAttach {
+				message += fmt.Sprintf(" (admitted=%t bound=%t frames=%d mismatch=%d last=%s)", admitted, bound, frames, mismatches, lastEvent)
+			}
+			turnErr = &AeonRPCError{Method: method, HTTPStatus: http.StatusGatewayTimeout, Message: message}
 		}
 	}()
 	if strings.TrimSpace(prompt) == "" {
@@ -459,6 +484,7 @@ func executeAeonSingleTurn(ctx context.Context, client *http.Client, cfg auth.Ae
 	}
 
 	method = aeonMethodAttach
+	admitted, bound = true, turnID != ""
 	result := &AeonResponsesResult{Model: model, ThreadID: threadID, TurnID: turnID, StatusCode: http.StatusOK}
 	var items [][]byte
 	itemIndexes := make(map[string]int)
@@ -501,6 +527,8 @@ func executeAeonSingleTurn(ctx context.Context, client *http.Client, cfg auth.Ae
 		if len(notifRaw) == 0 {
 			continue
 		}
+		frames++
+		lastEvent = "other"
 		if usageTail != nil && !gjson.GetBytes(notifRaw, "result.notification.threadTokenUsageUpdated").Exists() {
 			continue
 		}
@@ -509,11 +537,13 @@ func executeAeonSingleTurn(ctx context.Context, client *http.Client, cfg auth.Ae
 		}
 
 		if sr := gjson.GetBytes(notifRaw, "result.serverRequest"); sr.Exists() {
+			lastEvent = "serverRequest"
 			if result.TurnID == "" {
 				continue
 			}
 			tc := sr.Get("itemToolCall.params")
 			if id := tc.Get("turnId").String(); id != "" && id != result.TurnID {
+				mismatches++
 				continue
 			}
 			if len(dynamicTools) == 0 || !tc.Exists() {
@@ -535,17 +565,23 @@ func executeAeonSingleTurn(ctx context.Context, client *http.Client, cfg auth.Ae
 		}
 
 		event := notif.Get("@keys.0").String()
+		switch event {
+		case "error", "turnStarted", "turnCompleted", "itemAgentMessageDelta", "itemCompleted", "threadTokenUsageUpdated", "itemStarted", "modelRerouted", "threadStarted":
+			lastEvent = event
+		}
 		params := notif.Get(event + ".params")
 		id := params.Get("turnId").String()
 		if event == "turnStarted" || event == "turnCompleted" {
 			id = params.Get("turn.id").String()
 		}
 		if id != "" && result.TurnID != "" && id != result.TurnID {
+			mismatches++
 			continue
 		}
 		if result.TurnID == "" {
 			if event == "turnStarted" && id != "" {
 				result.TurnID = id
+				bound = true
 			} else if event != "error" {
 				// Do not let an old text or terminal event claim an unbound turn.
 				continue
@@ -553,8 +589,11 @@ func executeAeonSingleTurn(ctx context.Context, client *http.Client, cfg auth.Ae
 		}
 		switch event {
 		case "error":
+			if id != "" && bound && aeonServerOverloaded(params.Get("error")) {
+				return nil, aeonOverloadError()
+			}
 			if !params.Get("willRetry").Bool() {
-				return nil, &AeonRPCError{Method: aeonMethodAttach, HTTPStatus: http.StatusBadGateway, Message: params.Get("error.message").String()}
+				return nil, &AeonRPCError{Method: aeonMethodAttach, HTTPStatus: http.StatusBadGateway, Message: "upstream turn reported an error"}
 			}
 		case "itemAgentMessageDelta":
 			if delta := params.Get("delta").String(); delta != "" && !putText(params.Get("itemId").String(), delta, false) {
@@ -587,6 +626,9 @@ func executeAeonSingleTurn(ctx context.Context, client *http.Client, cfg auth.Ae
 			}
 		case "turnCompleted":
 			turn := params.Get("turn")
+			if id != "" && bound && aeonServerOverloaded(turn.Get("error")) {
+				return nil, aeonOverloadError()
+			}
 			status := turn.Get("status").String()
 			if !turn.IsObject() || turn.Get("error").IsObject() || (status != "" && !strings.HasSuffix(status, "TURN_STATUS_COMPLETED")) {
 				return nil, &AeonRPCError{Method: aeonMethodAttach, HTTPStatus: http.StatusBadGateway, Message: "upstream turn did not complete"}

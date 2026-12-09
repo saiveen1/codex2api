@@ -279,6 +279,9 @@ func aeonErrorResponse(err error) (*http.Response, error) {
 		if i := strings.LastIndex(rpcErr.Method, "/"); i >= 0 {
 			method := rpcErr.Method[i+1:]
 			code = "asb_" + strings.ToLower(method)
+			if rpcErr.Method == aeonMethodAttach && status == http.StatusServiceUnavailable && rpcErr.Code == aeonOverloadCode {
+				code = "asb_server_overloaded"
+			}
 			msg = "ASB " + method + ": " + truncateAeon(rpcErr.Message, 240)
 		}
 	}

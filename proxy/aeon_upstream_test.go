@@ -395,6 +395,45 @@ func TestAeonUnknownNumericAdmissionStaysRejected(t *testing.T) {
 	}
 }
 
+func TestAeonExplicitOverload(t *testing.T) {
+	detail := `{"codexErrorInfo":{"string":"CODEX_ERROR_INFO_STRING_SERVER_OVERLOADED"},"message":"sensitive fixture"}`
+	for _, tc := range []struct {
+		name, frame string
+		overloaded  bool
+	}{
+		{"retrying", `{"error":{"params":{"turnId":"turn_1","willRetry":true,"error":` + detail + `}}}`, true},
+		{"terminal", `{"turnCompleted":{"params":{"turn":{"id":"turn_1","error":` + detail + `}}}}`, true},
+		{"unattributed", `{"error":{"params":{"willRetry":false,"error":` + detail + `}}}`, false},
+		{"stale", `{"error":{"params":{"turnId":"stale","willRetry":true,"error":` + detail + `}}}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			frames := `{"result":{"notification":` + tc.frame + `}}`
+			if tc.name == "stale" {
+				frames += "\n" + `{"result":{"notification":{"itemAgentMessageDelta":{"params":{"turnId":"turn_1","delta":"OK"}}}}}` + "\n" + `{"result":{"notification":{"turnCompleted":{"params":{"turn":{"id":"turn_1","status":"TURN_STATUS_COMPLETED"}}}}}}`
+			}
+			srv, adds := fakeASBServer(t, frames)
+			resp, err := ExecuteAeonResponsesRequest(t.Context(), newAeonTestAccount(srv.URL), []byte(`{"input":"ping"}`), "", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			body, err := io.ReadAll(resp.Body)
+			want := http.StatusBadGateway
+			if tc.overloaded {
+				want = http.StatusServiceUnavailable
+			} else if tc.name == "stale" {
+				want = http.StatusOK
+				if gjson.GetBytes(body, "output.0.content.0.text").String() != "OK" {
+					t.Fatalf("lost current turn: %s", body)
+				}
+			}
+			if err != nil || (gjson.GetBytes(body, "error.code").String() == "asb_server_overloaded") != tc.overloaded || resp.StatusCode != want || strings.Contains(string(body), "sensitive fixture") || atomic.LoadInt32(adds) != 1 {
+				t.Fatalf("status=%d body=%s adds=%d err=%v", resp.StatusCode, body, atomic.LoadInt32(adds), err)
+			}
+		})
+	}
+}
+
 func TestAeonDeadlineBoundsOpenAttachStream(t *testing.T) {
 	submitted := make(chan struct{}, 1)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -417,7 +456,7 @@ func TestAeonDeadlineBoundsOpenAttachStream(t *testing.T) {
 	defer cancel()
 	res, err := executeAeonSingleTurn(ctx, srv.Client(), cfg, "asb-stalled-test", "ping", nil, nil)
 	rpcErr, ok := err.(*AeonRPCError)
-	if res != nil || !ok || rpcErr.Method != aeonMethodAttach || rpcErr.HTTPStatus != http.StatusGatewayTimeout || len(submitted) != 1 {
+	if res != nil || !ok || rpcErr.Method != aeonMethodAttach || rpcErr.HTTPStatus != http.StatusGatewayTimeout || !strings.Contains(rpcErr.Message, "admitted=true bound=true frames=0 mismatch=0 last=none") || len(submitted) != 1 {
 		t.Fatalf("expected one admitted request to hit the Attach deadline; got %v, %v", res, err)
 	}
 }
