@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"slices"
 	"strconv"
@@ -2294,7 +2295,16 @@ func ExecuteRelayStyleProtocolRequest(ctx context.Context, account *auth.Account
 		if len(responsesBody) == 0 {
 			responsesBody = inboundBody
 		}
-		return ExecuteAeonResponsesRequest(ctx, account, responsesBody, proxyOverride, headers)
+		resp, err := ExecuteAeonResponsesRequest(ctx, account, responsesBody, proxyOverride, headers)
+		if err == nil && resp != nil && resp.StatusCode < http.StatusInternalServerError {
+			return resp, nil
+		}
+		// ASB 出错或不可用：同一次请求立刻回落到账号原本的通道，调用方无感。
+		if fallback := account.WithoutAeon(); fallback != nil {
+			log.Printf("[aeon] 回落正常通道 account=%d reason=%v", account.ID(), err)
+			return ExecuteOpenAIResponsesRequest(ctx, fallback, responsesBody, proxyOverride, headers)
+		}
+		return resp, err
 	}
 	if account != nil && account.IsKiro() {
 		if len(responsesBody) == 0 {

@@ -457,9 +457,12 @@ Claude / Grok / Antigravity 等中继型账号不经 Resin，始终按第 2、3 
 ```
 
 - 只认显式配置：没有 `aeon_grpc_url` 的账号继续走原通道，不隐式改写。
+- 两种模式同时存在：正常模式（原有 `/responses` 链路）原样保留，ASB 模式叠加在同一个账号上。
+- ASB 失败或不可用时本轮自动回落正常模式，同一次请求不报错；纯 `aeon` 账号没有原通道，不会伪造回落。
+- 已支持工具调用：请求里的 `tools` 转成 Cloud 的 `dynamicTools`，Cloud 要执行的动作以 `function_call` 帧发给客户端；和云端内置重名的工具自动加 `client_` 前缀，回填时再还原。
+- 图片暂不经这条通道；这类请求请用正常模式。
 - 用的是账号已有的 `access_token`；`account_id` 缺省时从 JWT 的 `chatgpt_account_id` 解出，也可用 `aeon_account_id` 覆盖。
-- `aeon_default_model` 可指定默认模型（缺省 `gpt-6.2-sol`，也可用该账号可见的 `gpt-6.1-terra`、`gpt-6-luna` 等）。
-- 当前只接单轮文本：把请求里的文本拼成一条提示词，工具循环和图片暂不经过这条通道。
+- `aeon_default_model` 可指定默认模型（缺省 `gpt-6.2-sol`）。
 - 线程只活在进程内，多实例部署各自持线程，不走共享存储。
 
 验收一条：

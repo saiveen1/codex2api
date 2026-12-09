@@ -154,7 +154,7 @@ func truncateAeon(s string, max int) string {
 }
 
 // aeonPrewarm 开一个 ephemeral aeon_child 线程。
-func aeonPrewarm(ctx context.Context, client *http.Client, cfg auth.AeonAccountConfig, model string) (string, error) {
+func aeonPrewarm(ctx context.Context, client *http.Client, cfg auth.AeonAccountConfig, model string, dynamicTools []any) (string, error) {
 	req := map[string]any{
 		"ephemeral":                  true,
 		"threadSource":               auth.AeonThreadSource,
@@ -164,6 +164,9 @@ func aeonPrewarm(ctx context.Context, client *http.Client, cfg auth.AeonAccountC
 		"sandbox":                    auth.AeonDefaultSandbox,
 		"approvalPolicy":             map[string]any{"string": auth.AeonApprovalNever},
 		"config":                     map[string]any{"features": map[string]any{"flags": map[string]any{"apps": false}}},
+	}
+	if len(dynamicTools) > 0 {
+		req["dynamicTools"] = map[string]any{"values": dynamicTools}
 	}
 	res, err := aeonCallUnary(ctx, client, cfg, aeonMethodPrewarm, req)
 	if err != nil {
@@ -200,13 +203,15 @@ var globalAeonPool = &aeonSessionPool{
 	replenish: map[string]bool{},
 }
 
-func aeonStandbyKey(cfg auth.AeonAccountConfig, model string) string {
-	return strings.Join([]string{cfg.AccountID, model}, "\x00")
+func aeonStandbyKey(cfg auth.AeonAccountConfig, model string, dynamicTools []any) string {
+	// 线程的工具体系在 Prewarm 时就定死了，工具不同必须分开预热。
+	sig, _ := json.Marshal(dynamicTools)
+	return strings.Join([]string{cfg.AccountID, model, string(sig)}, "\x00")
 }
 
 // take 取一个可用 standby；没有就现开一个。
-func (p *aeonSessionPool) take(ctx context.Context, client *http.Client, cfg auth.AeonAccountConfig, model string) (threadID string, reused bool, err error) {
-	key := aeonStandbyKey(cfg, model)
+func (p *aeonSessionPool) take(ctx context.Context, client *http.Client, cfg auth.AeonAccountConfig, model string, dynamicTools []any) (threadID string, reused bool, err error) {
+	key := aeonStandbyKey(cfg, model, dynamicTools)
 
 	p.mu.Lock()
 	now := time.Now()
@@ -228,21 +233,21 @@ func (p *aeonSessionPool) take(ctx context.Context, client *http.Client, cfg aut
 	p.mu.Unlock()
 
 	if reused {
-		p.replenishAsync(cfg, model)
+		p.replenishAsync(cfg, model, dynamicTools)
 		return threadID, true, nil
 	}
 
-	tid, preErr := aeonPrewarm(ctx, client, cfg, model)
+	tid, preErr := aeonPrewarm(ctx, client, cfg, model, dynamicTools)
 	if preErr != nil {
 		return "", false, preErr
 	}
-	p.replenishAsync(cfg, model)
+	p.replenishAsync(cfg, model, dynamicTools)
 	return tid, false, nil
 }
 
 // replenishAsync 后台补一个 standby，失败静默（下次现开）。
-func (p *aeonSessionPool) replenishAsync(cfg auth.AeonAccountConfig, model string) {
-	key := aeonStandbyKey(cfg, model)
+func (p *aeonSessionPool) replenishAsync(cfg auth.AeonAccountConfig, model string, dynamicTools []any) {
+	key := aeonStandbyKey(cfg, model, dynamicTools)
 
 	p.mu.Lock()
 	if p.replenish[key] || len(p.standby) >= auth.AeonMaxStandby {
@@ -266,7 +271,7 @@ func (p *aeonSessionPool) replenishAsync(cfg auth.AeonAccountConfig, model strin
 		}()
 		ctx, cancel := context.WithTimeout(context.Background(), time.Duration(auth.AeonRPCTimeoutMS)*time.Millisecond)
 		defer cancel()
-		tid, err := aeonPrewarm(ctx, aeonHTTPClient(cfg), cfg, model)
+		tid, err := aeonPrewarm(ctx, aeonHTTPClient(cfg), cfg, model, dynamicTools)
 		if err != nil {
 			return
 		}
@@ -299,7 +304,7 @@ func aeonHTTPClient(cfg auth.AeonAccountConfig) *http.Client {
 
 // ---------- 最小闭环：单轮文本 ----------
 
-// AeonResponsesResult 是一次单轮调用的结果，用于构造 Responses 响应体。
+// AeonResponsesResult 是一次调用的结果，用于构造 Responses 响应体。
 type AeonResponsesResult struct {
 	Model      string
 	Text       string
@@ -307,6 +312,8 @@ type AeonResponsesResult struct {
 	TurnID     string
 	Usage      map[string]any
 	StatusCode int
+	// ToolCalls 是本次调用要求客户端执行的工具；非空时本轮以工具调用结束。
+	ToolCalls []aeonToolCallItem
 }
 
 // executeAeonSingleTurn 完成 Ping 到结束的整条链路：
@@ -314,7 +321,7 @@ type AeonResponsesResult struct {
 //	take(standby|prewarm) → Attach(NDJSON) → AddUserMessage → 读流
 //
 // 返回完整文本与用量。工具调用的 parked turn 不在本函数内处理。
-func executeAeonSingleTurn(ctx context.Context, client *http.Client, cfg auth.AeonAccountConfig, model, prompt string) (*AeonResponsesResult, error) {
+func executeAeonSingleTurn(ctx context.Context, client *http.Client, cfg auth.AeonAccountConfig, model, prompt string, dynamicTools []any) (*AeonResponsesResult, error) {
 	if strings.TrimSpace(prompt) == "" {
 		return nil, errors.New("aeon: empty prompt")
 	}
@@ -322,7 +329,7 @@ func executeAeonSingleTurn(ctx context.Context, client *http.Client, cfg auth.Ae
 		model = cfg.DefaultModel
 	}
 
-	threadID, _, err := globalAeonPool.take(ctx, client, cfg, model)
+	threadID, _, err := globalAeonPool.take(ctx, client, cfg, model, dynamicTools)
 	if err != nil {
 		return nil, err
 	}
@@ -408,6 +415,15 @@ func executeAeonSingleTurn(ctx context.Context, client *http.Client, cfg auth.Ae
 			return nil, fmt.Errorf("aeon: stream decode failed: %w", decErr)
 		}
 		notifRaw, _ := json.Marshal(env)
+
+		// 工具请求：Cloud 把要执行的动作作为 serverRequest 挂在 result 下。
+		if sr := gjson.GetBytes(notifRaw, "result.serverRequest.itemToolCall.params"); sr.Exists() {
+			if call, ok := aeonParseToolCall(sr); ok {
+				result.ToolCalls = append(result.ToolCalls, call)
+			}
+			continue
+		}
+
 		notif := gjson.GetBytes(notifRaw, "result.notification")
 		if !notif.Exists() {
 			// 流里也可能带 error 信封

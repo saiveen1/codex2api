@@ -191,3 +191,20 @@ func AeonAccessTokenExpiry(token string) time.Time {
 	}
 	return time.Unix(claims.Exp, 0)
 }
+
+// WithoutAeon 返回一份不带 Aeon 开关的账号副本，用于 ASB 失败后回落原通道。
+// 复制而不是改写原账号，避免一次失败把账号的通道选择改掉。
+func (a *Account) WithoutAeon() *Account {
+	if a == nil {
+		return nil
+	}
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	clone := *a
+	clone.Aeon = AeonCredential{}
+	if strings.EqualFold(strings.TrimSpace(clone.UpstreamType), UpstreamAeon) {
+		// 纯 aeon 账号没有原通道可回落。
+		return nil
+	}
+	return &clone
+}

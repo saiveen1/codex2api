@@ -103,8 +103,44 @@ func aeonExtractContentText(content gjson.Result) string {
 	return sb.String()
 }
 
+// aeonToolOutputItems 把工具调用转成 Responses 的 function_call 项。
+// 下游从 response.completed 的 output 里取工具调用，文本项可以为空。
+func aeonToolOutputItems(result *AeonResponsesResult, requestBody []byte) []any {
+	if result == nil || len(result.ToolCalls) == 0 {
+		return nil
+	}
+	items := make([]any, 0, len(result.ToolCalls))
+	for _, call := range result.ToolCalls {
+		items = append(items, map[string]any{
+			"type":      "function_call",
+			"id":        "fc_" + call.CallID,
+			"call_id":   call.CallID,
+			"name":      aeonRestoreToolName(call.Name, requestBody),
+			"arguments": call.Arguments,
+			"status":    "completed",
+		})
+	}
+	return items
+}
+
+// aeonOutputItems 组装最终的 output：有工具时只保留工具项。
+func aeonOutputItems(result *AeonResponsesResult, responseID string, requestBody []byte) []any {
+	if items := aeonToolOutputItems(result, requestBody); len(items) > 0 {
+		return items
+	}
+	return []any{map[string]any{
+		"type":   "message",
+		"id":     "msg_" + responseID,
+		"role":   "assistant",
+		"status": "completed",
+		"content": []any{
+			map[string]any{"type": "output_text", "text": result.Text, "annotations": []any{}},
+		},
+	}}
+}
+
 // aeonResponsesJSON 构造非流式的 Responses 响应体。
-func aeonResponsesJSON(result *AeonResponsesResult, responseID string) []byte {
+func aeonResponsesJSON(result *AeonResponsesResult, responseID string, requestBody []byte) []byte {
 	created := time.Now().Unix()
 	usage := result.Usage
 	if usage == nil {
@@ -116,18 +152,8 @@ func aeonResponsesJSON(result *AeonResponsesResult, responseID string) []byte {
 		"created_at": created,
 		"model":      result.Model,
 		"status":     "completed",
-		"output": []any{
-			map[string]any{
-				"type":   "message",
-				"id":     "msg_" + responseID,
-				"role":   "assistant",
-				"status": "completed",
-				"content": []any{
-					map[string]any{"type": "output_text", "text": result.Text, "annotations": []any{}},
-				},
-			},
-		},
-		"usage": usage,
+		"output":     aeonOutputItems(result, responseID, requestBody),
+		"usage":      usage,
 	}
 	out, _ := json.Marshal(payload)
 	return out
@@ -138,7 +164,7 @@ func aeonResponsesJSON(result *AeonResponsesResult, responseID string) []byte {
 // 只发下游真正会消费的几帧：created → output_item.added →
 // output_text.delta（整段一次） → output_text.done →
 // output_item.done → completed。
-func aeonResponsesSSE(result *AeonResponsesResult, responseID string) []byte {
+func aeonResponsesSSE(result *AeonResponsesResult, responseID string, requestBody []byte) []byte {
 	created := time.Now().Unix()
 	usage := result.Usage
 	if usage == nil {
@@ -167,38 +193,61 @@ func aeonResponsesSSE(result *AeonResponsesResult, responseID string) []byte {
 	emit("response.created", map[string]any{
 		"type": "response.created", "response": mergeAeonMap(base, map[string]any{"status": "in_progress", "output": []any{}}),
 	})
-	emit("response.output_item.added", map[string]any{
-		"type": "response.output_item.added", "output_index": 0, "item_id": msgID,
-		"item": map[string]any{"type": "message", "id": msgID, "role": "assistant", "status": "in_progress", "content": []any{}},
-	})
-	if result.Text != "" {
-		emit("response.output_text.delta", map[string]any{
-			"type": "response.output_text.delta", "item_id": msgID, "output_index": 0, "content_index": 0,
-			"delta": result.Text,
+	toolItems := aeonToolOutputItems(result, requestBody)
+	if len(toolItems) > 0 {
+		// 工具轮：逐条发 function_call 的 added/done，客户端据此去跑工具。
+		for index, item := range toolItems {
+			obj, _ := item.(map[string]any)
+			callID, _ := obj["call_id"].(string)
+			emit("response.output_item.added", map[string]any{
+				"type": "response.output_item.added", "output_index": index, "item_id": "fc_" + callID,
+				"item": map[string]any{"type": "function_call", "id": "fc_" + callID, "call_id": callID,
+					"name": obj["name"], "arguments": "", "status": "in_progress"},
+			})
+			if args, _ := obj["arguments"].(string); args != "" {
+				emit("response.function_call_arguments.delta", map[string]any{
+					"type": "response.function_call_arguments.delta", "item_id": "fc_" + callID,
+					"output_index": index, "delta": args,
+				})
+				emit("response.function_call_arguments.done", map[string]any{
+					"type": "response.function_call_arguments.done", "item_id": "fc_" + callID,
+					"output_index": index, "arguments": args,
+				})
+			}
+			emit("response.output_item.done", map[string]any{
+				"type": "response.output_item.done", "output_index": index, "item_id": "fc_" + callID,
+				"item": obj,
+			})
+		}
+	} else {
+		emit("response.output_item.added", map[string]any{
+			"type": "response.output_item.added", "output_index": 0, "item_id": msgID,
+			"item": map[string]any{"type": "message", "id": msgID, "role": "assistant", "status": "in_progress", "content": []any{}},
+		})
+		if result.Text != "" {
+			emit("response.output_text.delta", map[string]any{
+				"type": "response.output_text.delta", "item_id": msgID, "output_index": 0, "content_index": 0,
+				"delta": result.Text,
+			})
+		}
+		emit("response.output_text.done", map[string]any{
+			"type": "response.output_text.done", "item_id": msgID, "output_index": 0, "content_index": 0,
+			"text": result.Text,
+		})
+		emit("response.output_item.done", map[string]any{
+			"type": "response.output_item.done", "output_index": 0, "item_id": msgID,
+			"item": map[string]any{
+				"type": "message", "id": msgID, "role": "assistant", "status": "completed",
+				"content": []any{map[string]any{"type": "output_text", "text": result.Text, "annotations": []any{}}},
+			},
 		})
 	}
-	emit("response.output_text.done", map[string]any{
-		"type": "response.output_text.done", "item_id": msgID, "output_index": 0, "content_index": 0,
-		"text": result.Text,
-	})
-	emit("response.output_item.done", map[string]any{
-		"type": "response.output_item.done", "output_index": 0, "item_id": msgID,
-		"item": map[string]any{
-			"type": "message", "id": msgID, "role": "assistant", "status": "completed",
-			"content": []any{map[string]any{"type": "output_text", "text": result.Text, "annotations": []any{}}},
-		},
-	})
 	emit("response.completed", map[string]any{
 		"type": "response.completed",
 		"response": mergeAeonMap(base, map[string]any{
 			"status": "completed",
-			"output": []any{
-				map[string]any{
-					"type": "message", "id": msgID, "role": "assistant", "status": "completed",
-					"content": []any{map[string]any{"type": "output_text", "text": result.Text, "annotations": []any{}}},
-				},
-			},
-			"usage": usage,
+			"output": aeonOutputItems(result, responseID, requestBody),
+			"usage":  usage,
 		}),
 	})
 	sb.WriteString("data: [DONE]\n\n")
@@ -323,7 +372,8 @@ func ExecuteAeonResponsesRequest(ctx context.Context, account *auth.Account, req
 	responseID := "resp_aeon_" + randomAeonID()
 	client := aeonHTTPClient(cfg)
 
-	result, err := executeAeonSingleTurn(ctx, client, cfg, model, prompt)
+	dynamicTools := aeonDynamicTools(requestBody)
+	result, err := executeAeonSingleTurn(ctx, client, cfg, model, prompt, dynamicTools)
 	if err != nil {
 		return aeonErrorResponse(err, stream, responseID)
 	}
@@ -331,10 +381,10 @@ func ExecuteAeonResponsesRequest(ctx context.Context, account *auth.Account, req
 	var body []byte
 	contentType := "application/json"
 	if stream {
-		body = aeonResponsesSSE(result, responseID)
+		body = aeonResponsesSSE(result, responseID, requestBody)
 		contentType = "text/event-stream"
 	} else {
-		body = aeonResponsesJSON(result, responseID)
+		body = aeonResponsesJSON(result, responseID, requestBody)
 	}
 
 	header := make(http.Header, 3)
