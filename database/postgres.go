@@ -2055,6 +2055,8 @@ func (l APIKeyLimits) ResolveUpstreamChannel() string {
 		return UpstreamChannelClaude
 	case UpstreamChannelChatGPTWeb:
 		return UpstreamChannelChatGPTWeb
+	case UpstreamChannelAeon:
+		return UpstreamChannelAeon
 	case UpstreamChannelKiro:
 		return UpstreamChannelKiro
 	case UpstreamChannelOpenCode:

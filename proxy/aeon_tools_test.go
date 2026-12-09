@@ -110,20 +110,3 @@ func TestAeonToolCallStreamsFunctionCall(t *testing.T) {
 		t.Fatalf("回填时未还原 client_ 前缀:\n%s", sse)
 	}
 }
-
-// 纯 aeon 账号没有原通道，不应伪造回落。
-func TestAeonWithoutAeon(t *testing.T) {
-	pure := &auth.Account{UpstreamType: auth.UpstreamAeon, AccessToken: "tk",
-		Aeon: auth.AeonCredential{GRPCURL: "http://x"}}
-	if pure.WithoutAeon() != nil {
-		t.Fatal("纯 aeon 账号没有回落目标")
-	}
-	codex := &auth.Account{AccessToken: "tk", Aeon: auth.AeonCredential{GRPCURL: "http://x"}}
-	fallback := codex.WithoutAeon()
-	if fallback == nil || fallback.IsAeon() {
-		t.Fatal("Codex 账号应能回落成不带 Aeon 的副本")
-	}
-	if codex.Aeon.GRPCURL != "http://x" {
-		t.Fatal("不能改写原账号")
-	}
-}

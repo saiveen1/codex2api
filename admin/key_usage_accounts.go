@@ -150,8 +150,8 @@ func keyUsageUnloadedAccountAllowed(row *database.APIKeyRow, account database.Ke
 	}
 	upstream := strings.ToLower(strings.TrimSpace(account.UpstreamType))
 	switch row.Limits.ResolveUpstreamChannel() {
-	case database.UpstreamChannelChatGPTWeb:
-		// Web keys must not expose native quota or reset controls, even for unloaded accounts.
+	case database.UpstreamChannelChatGPTWeb, database.UpstreamChannelAeon:
+		// Do not infer special-channel eligibility for an unloaded account.
 		return false
 	case database.UpstreamChannelCodex:
 		if upstream == "grok" || upstream == "antigravity" || upstream == "claude" || upstream == "kiro" || upstream == "opencode" {

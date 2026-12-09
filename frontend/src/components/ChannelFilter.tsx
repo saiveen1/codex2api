@@ -6,7 +6,7 @@ import { useVisibleChannels } from "../visibleChannels";
 
 // 仪表盘/用量页共用的上游渠道过滤（全部/Codex/Grok/Antigravity/Claude/Kiro/OpenCode）。
 // 选择持久化到 localStorage，两页共享同一份状态键。
-export type UsageChannel = "" | "codex" | "grok" | "antigravity" | "claude" | "kiro" | "opencode";
+export type UsageChannel = "" | "codex" | "grok" | "antigravity" | "claude" | "kiro" | "opencode" | "aeon";
 
 const USAGE_CHANNEL_KEY = "codex2api:usage:channel";
 
@@ -14,7 +14,7 @@ export function useUsageChannel(): [UsageChannel, (next: UsageChannel) => void] 
   const [channel, setChannel] = useState<UsageChannel>(() => {
     try {
       const raw = window.localStorage.getItem(USAGE_CHANNEL_KEY);
-      if (raw === "codex" || raw === "grok" || raw === "antigravity" || raw === "claude" || raw === "kiro" || raw === "opencode") return raw;
+      if (raw === "codex" || raw === "grok" || raw === "antigravity" || raw === "claude" || raw === "kiro" || raw === "opencode" || raw === "aeon") return raw;
     } catch {
       // ignore
     }
@@ -48,6 +48,7 @@ export default function ChannelFilter({
   }> = [
     { key: "", label: t("usage.channelAll") },
     { key: "codex", label: "Codex", logo: "codex" },
+    { key: "aeon", label: t("apiKeys.limits.upstreamChannelAeon"), logo: "codex" },
     { key: "grok", label: "Grok", logo: "grok" },
     { key: "antigravity", label: "Antigravity", logo: "antigravity" },
     { key: "claude", label: "Claude", logo: "claude" },

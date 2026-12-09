@@ -2484,6 +2484,7 @@ export default function Usage() {
                                   title={log.channel === 'grok' ? 'Grok' : log.channel === 'antigravity' ? 'Antigravity' : log.channel === 'claude' ? 'Claude' : log.channel === 'kiro' ? 'Kiro' : log.channel === 'opencode' ? 'OpenCode' : 'Codex'}
                                 />
                               )}
+                              {log.channel === 'aeon' && <span className="shrink-0 text-[10px] font-semibold text-muted-foreground" title="Codex ASB">ASB</span>}
                               <span className="min-w-0 truncate">{log.model || '-'}</span>
                             </button>
                           )}
@@ -2718,6 +2719,7 @@ export default function Usage() {
                                     title={log.channel === 'grok' ? 'Grok' : log.channel === 'antigravity' ? 'Antigravity' : log.channel === 'claude' ? 'Claude' : log.channel === 'kiro' ? 'Kiro' : log.channel === 'opencode' ? 'OpenCode' : 'Codex'}
                                   />
                                 )}
+                                {log.channel === 'aeon' && <span className="shrink-0 text-[10px] font-semibold text-muted-foreground" title="Codex ASB">ASB</span>}
                                 <span className="max-w-[220px] truncate">{log.model || '-'}</span>
                               </button>
                               {log.reasoning_effort ? (

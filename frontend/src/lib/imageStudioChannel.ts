@@ -11,7 +11,7 @@ export function webImageModelOptions(limits?: { model_allow?: string[]; model_de
 
 export function imageKeyMatchesSource(source: 'default' | 'web', keyID: string, channel: string | undefined, found: boolean): boolean {
   if (!keyID) return source === 'default'
-  return found && (source === 'web' ? channel === 'chatgpt_web' : channel !== 'chatgpt_web')
+  return found && channel !== 'aeon' && (source === 'web' ? channel === 'chatgpt_web' : channel !== 'chatgpt_web')
 }
 
 export function webImageParams<T extends { model?: string; size?: string; quality?: string; background?: string; output_format?: string }>(params: T): T {

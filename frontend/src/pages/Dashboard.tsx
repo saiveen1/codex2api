@@ -151,7 +151,7 @@ export default function Dashboard() {
     poolRequestGenerationRef.current = generation
     let accountAnalysis: AccountAnalysisResponse | null = null
     try {
-      accountAnalysis = await api.getAccountAnalysis(requestedChannel, controller.signal)
+      accountAnalysis = await api.getAccountAnalysis(requestedChannel === 'aeon' ? 'codex' : requestedChannel, controller.signal)
     } catch {
       if (controller.signal.aborted) return
     }

@@ -10848,6 +10848,10 @@ func apiKeyAllowsAccountConstraints(acc *Account, allowedGroups, noAffinityGroup
 func apiKeyAccountConstraintReason(acc *Account, allowedGroups, noAffinityGroups map[int64]struct{}, allowedPlans map[string]struct{}, channel string, web bool) string {
 	// 渠道限定是硬门：grok 渠道只允许 Grok 账号，codex 渠道排除 Grok 账号。
 	switch channel {
+	case database.UpstreamChannelAeon:
+		if !acc.CanUseAeon() {
+			return "channel_mismatch"
+		}
 	case database.UpstreamChannelChatGPTWeb:
 		if !web {
 			return "channel_mismatch"

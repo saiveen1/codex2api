@@ -7156,9 +7156,11 @@
       "upstreamChannelAntigravity": "Antigravity",
       "upstreamChannelClaude": "Claude",
       "upstreamChannelChatGPTWeb": "ChatGPT Web",
+      "upstreamChannelAeon": "Codex ASB",
       "upstreamChannelKiro": "Kiro",
       "upstreamChannelOpenCode": "OpenCode",
       "upstreamChannelHint": {
+        "aeon": "实验通道。复用已有 Codex 登录账号，仅支持 HTTP 文本 Responses；工具、图片和续链请用普通 Codex Key。失败不会切换通道。",
         "chatgpt_web": "同一个 Web Key 可用于对话和生图。生图请求中的精确尺寸、蒙版等不支持的选项会明确拒绝；一次请求多张图片时，部分图片可能失败。",
         "auto": "不限渠道：请求按模型路由到 Codex、Grok、Antigravity、Claude 或 Kiro 账号。",
         "codex": "该 Key 只调度 Codex 账号，不会使用 Grok、Antigravity、Claude 或 Kiro 账号。",

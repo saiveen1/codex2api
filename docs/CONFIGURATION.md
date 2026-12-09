@@ -446,24 +446,11 @@ Claude / Grok / Antigravity 等中继型账号不经 Resin，始终按第 2、3 
 
 此设置只控制网关生成的身份信息，不保证 Responses 的所有字段原样透传，也不改变上游认证、模型权限或计费规则。管理 API 字段与默认值见 [OpenAI Responses 中转账号](API.md#openai-responses-中转账号)。
 
-### 复用现有 Codex 账号走私有线程通道
+### 创建 Codex ASB 专用 Key（实验）
 
-不想跑独立网关时，可以让已入库的 Codex 账号直接调私有线程通道（Codex Cloud 的 `aeon_child`），下游仍是标准 Responses SSE。
+后台进入 **API 密钥 → 新建或编辑 → 上游渠道 → Codex ASB**。它复用已有的 Codex OAuth 账号，不用重导凭据或填写后端地址；可用 Codex 账号分组进一步限定范围。正常使用保留原 Key，或者另建一个渠道选 **Codex** 的 Key。
 
-在账号凭据里加一个端点键即可，账号本身不变：
-
-```json
-{ "aeon_grpc_url": "https://codex-cloud-backend.chatgpt.com/grpc" }
-```
-
-- 只认显式配置：没有 `aeon_grpc_url` 的账号继续走原通道，不隐式改写。
-- 两种模式同时存在：正常模式（原有 `/responses` 链路）原样保留，ASB 模式叠加在同一个账号上。
-- ASB 失败或不可用时本轮自动回落正常模式，同一次请求不报错；纯 `aeon` 账号没有原通道，不会伪造回落。
-- 已支持工具调用：请求里的 `tools` 转成 Cloud 的 `dynamicTools`，Cloud 要执行的动作以 `function_call` 帧发给客户端；和云端内置重名的工具自动加 `client_` 前缀，回填时再还原。
-- 图片暂不经这条通道；这类请求请用正常模式。
-- 用的是账号已有的 `access_token`；`account_id` 缺省时从 JWT 的 `chatgpt_account_id` 解出，也可用 `aeon_account_id` 覆盖。
-- `aeon_default_model` 可指定默认模型（缺省 `gpt-6.2-sol`）。
-- 线程只活在进程内，多实例部署各自持线程，不走共享存储。
+ASB Key 目前仅支持 HTTP 文本 `POST /v1/responses` 和 `GET /v1/models`。工具、图片、WebSocket 及 `previous_response_id` 续链请使用普通 Codex Key。如 ASB 失败，网关不会重发到普通通道。用量页和仪表盘可以选择 **Codex ASB**；请求日志会显示 `ASB` 标签。
 
 验收一条：
 
@@ -476,6 +463,7 @@ curl -sS -N --fail-with-body "${CODEX2API_URL%/}/v1/responses" \
 
 看到 `response.output_text.delta` 和 `response.completed` 才算通了。
 
+### 分组级基础并发
 
 账号分组可设置 `base_concurrency_override`（`≥1`，无上限，`null` 表示不覆盖）。基础并发按“账号显式覆盖 > 所属分组中最小的有效值 > 全局 `max_concurrency`”解析；最终动态并发仍会受健康档位、用量保护和智能配速限制。
 

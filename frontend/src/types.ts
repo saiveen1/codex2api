@@ -4242,7 +4242,7 @@ export interface APIKeyLimits {
   image_generation_policy?: "allow" | "strip" | "block"
   /** /v1/chat/completions 端点策略："" 跟随全局设置、"allow" 显式允许、"block" 禁止（403）。 */
   chat_completions_policy?: "allow" | "block"
-  upstream_channel?: UpstreamChannel | 'chatgpt_web'
+  upstream_channel?: UpstreamChannel | 'chatgpt_web' | 'aeon'
   web_scheduling_mode?: 'fill_first' | 'round_robin'
   /** 允许该 Key 使用 ChatGPT Live（/v1/live）。新建自动/Codex 渠道 Key 默认开启。 */
   allow_live?: boolean

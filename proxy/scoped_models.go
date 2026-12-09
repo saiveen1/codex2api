@@ -237,6 +237,14 @@ func (h *Handler) buildScopedModelCatalog(ctx context.Context, row *database.API
 			continue
 		}
 		visible++
+		if diagnosis.Channel == database.UpstreamChannelAeon {
+			for _, id := range AeonVisibleModelIDs {
+				if aeonAccountSupportsModel(account, id) {
+					addScopedModel(records, id, modelBackingCodex, time.Time{}, false)
+				}
+			}
+			continue
+		}
 		if reasoning != nil && account.ModelCatalogEligible() {
 			reasoning.accounts = append(reasoning.accounts, account)
 		}
@@ -407,7 +415,7 @@ func (h *Handler) buildScopedModelCatalog(ctx context.Context, row *database.API
 			delete(records, key)
 		}
 	}
-	if row.Limits.AllowLive {
+	if row.Limits.AllowLive && channel != database.UpstreamChannelAeon {
 		for _, id := range liveModelAliases {
 			if liveModelExplicitlyDenied(id, row.Limits.ModelDeny) {
 				continue

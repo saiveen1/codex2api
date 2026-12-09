@@ -5,7 +5,6 @@ package proxy
 // 验证 ExecuteAeonResponsesRequest 能把一次请求跑成标准 Responses SSE。
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"io"
@@ -14,6 +13,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 
@@ -72,8 +72,12 @@ func fakeASBServer(t *testing.T, reply string) (*httptest.Server, *int32) {
 			if got := gjson.GetBytes(raw, "request.mode").Int(); got != aeonAddUserMessageStartIfIdle {
 				t.Errorf("AddUserMessage mode = %d, want %d", got, aeonAddUserMessageStartIfIdle)
 			}
-			if got := gjson.GetBytes(raw, "request.input.values.0.text.text").String(); got == "" {
+			switch gjson.GetBytes(raw, "request.input.values.0.text.text").String() {
+			case "":
 				t.Errorf("AddUserMessage 未带上 input 文本")
+			case "asb-rate-limit-fixture":
+				http.Error(w, `{"message":"ASB rate limited"}`, http.StatusTooManyRequests)
+				return
 			}
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{"turn":{"id":"turn_1"},"admissionOutcome":"ADMISSION_OUTCOME_STARTED"}`))
@@ -208,8 +212,7 @@ func TestAeonSurfacesUnauthorized(t *testing.T) {
 
 func TestAeonReusesExistingCodexAccountCredentials(t *testing.T) {
 	srv, _ := fakeASBServer(t, "")
-	// 普通 Codex 账号：只有 access_token / account_id，没有任何 aeon 专有配置。
-	// 真实 Codex 官方账号：只额外加了 aeon_grpc_url 就复用原有 access_token。
+	// The endpoint override is test-only; routing does not depend on it.
 	acc := &auth.Account{
 		DBID:        902,
 		AccessToken: "codex-access-token",
@@ -221,8 +224,8 @@ func TestAeonReusesExistingCodexAccountCredentials(t *testing.T) {
 	globalAeonPool.standby = nil
 	globalAeonPool.mu.Unlock()
 
-	if !acc.IsAeon() {
-		t.Fatal("带 access_token 的 Codex 账号应可走 Aeon 通道")
+	if acc.IsRelayStyle() || !acc.CanUseAeon() {
+		t.Fatal("Codex OAuth should remain native and be eligible for ASB")
 	}
 	resp, err := ExecuteAeonResponsesRequest(context.Background(), acc,
 		[]byte(`{"model":"gpt-6.2-sol","stream":false,"input":"hi"}`), "", nil)
@@ -280,7 +283,7 @@ func TestAeonChannelIsolation(t *testing.T) {
 		return &auth.Account{UpstreamType: upstream, AccessToken: "tk", APIKey: "sk"}
 	}
 	for _, upstream := range []string{auth.UpstreamGrok, auth.UpstreamKiro, auth.UpstreamClaude, auth.UpstreamAntigravity, auth.UpstreamOpenCode} {
-		if base(upstream).IsAeon() {
+		if base(upstream).CanUseAeon() {
 			t.Fatalf("%s 账号不应被当成 Aeon", upstream)
 		}
 	}
@@ -291,13 +294,25 @@ func TestAeonChannelIsolation(t *testing.T) {
 	if base("").IsAeon() {
 		t.Fatal("没有显式配置的 Codex 账号不应被改写通道")
 	}
-	enabled := base("")
-	enabled.Aeon = auth.AeonCredential{GRPCURL: "https://codex-cloud-backend.chatgpt.com/grpc"}
-	if !enabled.IsAeon() {
-		t.Fatal("显式配置 Aeon 端点的 Codex 账号应可复用")
+	oauth := &auth.Account{AccessToken: "tk"}
+	if oauth.IsAeon() || !oauth.CanUseAeon() {
+		t.Fatal("OAuth account should be eligible only when the request selects ASB")
 	}
 	if (&auth.Account{UpstreamType: auth.UpstreamOpenAIResponses, AccessToken: "tk", BaseURL: "https://api.openai.com", APIKey: "sk"}).IsAeon() {
 		t.Fatal("OpenAI Responses 中转账号不应被改写成私有协议")
+	}
+}
+
+func TestAeonStandbyKeyAndProxyIsolation(t *testing.T) {
+	cfg := auth.AeonAccountConfig{AccessToken: "first", GRPCURL: "http://localhost:1"}
+	key := aeonStandbyKey(cfg, "model", nil)
+	cfg.AccessToken = "second"
+	if key == aeonStandbyKey(cfg, "model", nil) {
+		t.Fatal("different credentials must not share threads")
+	}
+	cfg.ProxyURL = "://invalid"
+	if client, err := aeonHTTPClient(cfg); client != nil || err == nil {
+		t.Fatal("invalid proxy must not leave a direct transport available")
 	}
 }
 
@@ -332,33 +347,57 @@ func TestAeonHandlerUsesExistingCodexAccount(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	srv, addCalls := fakeASBServer(t, "")
 
-	store := auth.NewStore(nil, nil, &database.SystemSettings{
-		MaxConcurrency:      2,
-		MaxRetries:          0,
-		MaxRateLimitRetries: 0,
+	db := newTestModelRegistryDB(t)
+	const key = "sk-test-codex-asb-key"
+	keyID, err := db.InsertAPIKeyWithOptions(t.Context(), database.APIKeyInput{
+		Key: key, Name: "ASB", Limits: database.APIKeyLimits{UpstreamChannel: database.UpstreamChannelAeon},
 	})
-	store.AddAccount(&auth.Account{
-		DBID:         903,
-		UpstreamType: auth.UpstreamAeon,
-		AccessToken:  "codex-at-1",
-		AccountID:    "acct-codex-handler",
-		Models:       []string{"gpt-6.2-sol"},
-		Aeon:         auth.AeonCredential{GRPCURL: srv.URL},
-	})
-	handler := NewHandler(store, nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	row, err := db.GetAPIKeyByID(t.Context(), keyID)
+	if err != nil || row == nil || row.Limits.ResolveUpstreamChannel() != database.UpstreamChannelAeon {
+		t.Fatalf("ASB key channel did not round-trip: %v", err)
+	}
+	store := auth.NewStore(db, nil, &database.SystemSettings{MaxConcurrency: 2})
+	t.Cleanup(store.Stop)
+	accountID, err := db.InsertAccountWithCredentials(t.Context(), "codex-oauth", map[string]any{"access_token": "codex-at-1"}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	account := &auth.Account{
+		DBID: accountID, AccessToken: "codex-at-1", AccountID: "acct-codex-handler",
+		Models: []string{"gpt-6.2-sol"}, Aeon: auth.AeonCredential{GRPCURL: srv.URL},
+	}
+	store.AddAccount(account)
+	router := gin.New()
+	NewHandler(store, db, nil, nil).RegisterRoutes(router)
+	request := func(method, endpoint, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, endpoint, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+key)
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		return rec
+	}
+	models := request(http.MethodGet, "/v1/models", "")
+	if models.Code != http.StatusOK || gjson.Get(models.Body.String(), "data.0.id").String() != "gpt-6.2-sol" {
+		t.Fatalf("ASB model list: %d %s", models.Code, models.Body)
+	}
+	for _, rec := range []*httptest.ResponseRecorder{
+		request(http.MethodGet, "/v1/responses", ""),
+		request(http.MethodPost, "/v1/responses", `{"model":"gpt-6.2-sol","input":"ping","tools":[{"type":"function","name":"example"}]}`),
+	} {
+		if rec.Code != http.StatusBadRequest || atomic.LoadInt32(addCalls) != 0 {
+			t.Fatalf("unsupported request escaped ASB gate: %d %s", rec.Code, rec.Body)
+		}
+	}
 
 	globalAeonPool.mu.Lock()
 	globalAeonPool.standby = nil
 	globalAeonPool.mu.Unlock()
 
-	body := []byte(`{"model":"gpt-6.2-sol","input":"ping","stream":true}`)
-	req := httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader(body))
-	req.Header.Set("Content-Type", "application/json")
-	recorder := httptest.NewRecorder()
-	ctx, _ := gin.CreateTestContext(recorder)
-	ctx.Request = req
-
-	handler.Responses(ctx)
+	recorder := request(http.MethodPost, "/v1/responses", `{"model":"gpt-6.2-sol","input":"ping","stream":true}`)
 
 	if recorder.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200; body=%s", recorder.Code, recorder.Body.String())
@@ -367,7 +406,27 @@ func TestAeonHandlerUsesExistingCodexAccount(t *testing.T) {
 	if !strings.Contains(sse, "你好，大肥鱼") || !strings.Contains(sse, "response.completed") {
 		t.Fatalf("下游 SSE 未包含上游结果: %s", sse)
 	}
-	if atomic.LoadInt32(addCalls) == 0 {
-		t.Fatal("未走到 AddUserMessage：请求没有进入 Aeon 通道")
+	if atomic.LoadInt32(addCalls) != 1 || account.IsRelayStyle() {
+		t.Fatal("ASB must dispatch exactly once without reclassifying the Codex account")
+	}
+	db.FlushUsageLogs()
+	now := time.Now()
+	logs, err := db.ListUsageLogsByFilter(t.Context(), database.UsageLogFilter{
+		Start: now.Add(-time.Minute), End: now.Add(time.Minute), Channel: database.UpstreamChannelAeon,
+	})
+	if err != nil || len(logs) != 1 || logs[0].AccountID != accountID || logs[0].APIKeyID != keyID || logs[0].InputTokens != 11 {
+		t.Fatalf("expected one ASB usage row with the selected key, account and tokens; rows=%d err=%v", len(logs), err)
+	}
+
+	failure := request(http.MethodPost, "/v1/responses", `{"model":"gpt-6.2-sol","input":"asb-rate-limit-fixture"}`)
+	if failure.Code != http.StatusTooManyRequests || atomic.LoadInt32(addCalls) != 2 || !account.IsAvailable() {
+		t.Fatalf("ASB rejection must not replay or penalize the shared account: %d %s", failure.Code, failure.Body)
+	}
+	db.FlushUsageLogs()
+	failed, err := db.ListUsageLogsByFilter(t.Context(), database.UsageLogFilter{
+		Start: now.Add(-time.Minute), End: now.Add(time.Minute), Channel: database.UpstreamChannelAeon, StatusCode: http.StatusTooManyRequests,
+	})
+	if err != nil || len(failed) != 1 {
+		t.Fatalf("expected one failed ASB usage row; rows=%d err=%v", len(failed), err)
 	}
 }

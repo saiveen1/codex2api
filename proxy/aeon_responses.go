@@ -370,7 +370,10 @@ func ExecuteAeonResponsesRequest(ctx context.Context, account *auth.Account, req
 	}
 
 	responseID := "resp_aeon_" + randomAeonID()
-	client := aeonHTTPClient(cfg)
+	client, err := aeonHTTPClient(cfg)
+	if err != nil {
+		return aeonErrorResponse(err, stream, responseID)
+	}
 
 	dynamicTools := aeonDynamicTools(requestBody)
 	result, err := executeAeonSingleTurn(ctx, client, cfg, model, prompt, dynamicTools)

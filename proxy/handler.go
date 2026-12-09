@@ -1813,6 +1813,9 @@ func populateInternalUsageMetaFromContext(c *gin.Context, input *database.UsageL
 }
 
 func (h *Handler) logUsageForRequest(c *gin.Context, input *database.UsageLogInput) {
+	if input.Channel == "" && isAeonRequest(c) && input.AccountID > 0 {
+		input.Channel = database.UpstreamChannelAeon
+	}
 	applyDaybreakUsageModel(c, input)
 	populateAPIKeyMetaFromContext(c, input)
 	populateInternalUsageMetaFromContext(c, input)
@@ -3622,7 +3625,7 @@ func (h *Handler) authMiddlewareWithQuotaRead(allowQuotaRead bool) gin.HandlerFu
 		c.Set(contextAPIKeyName, strings.TrimSpace(apiKeyRow.Name))
 		c.Set(contextAPIKeyMasked, security.MaskAPIKey(apiKeyRow.Key))
 		c.Set(contextAPIKeyRow, apiKeyRow)
-		if rejectChatGPTWebEndpoint(c) {
+		if rejectChatGPTWebEndpoint(c) || rejectAeonEndpoint(c) {
 			return
 		}
 		if rejectExternalSchedulerIngress(c, apiKeyRow) {
@@ -4225,6 +4228,9 @@ func (h *Handler) Responses(c *gin.Context) {
 		api.SendError(c, contextErr)
 		return
 	}
+	if rejectUnsupportedAeonInput(c, rawBody) {
+		return
+	}
 	// [OutputGuard 门禁与状态机初始化] 必须在 attempt 循环外初始化一次，
 	// 跨 attempt 继承事件与字节预算，严禁每次 attempt 重建。
 	if outputGuardHTTPGateArmed() && !RequireOutputGuardReadyHTTP(c) {
@@ -4261,6 +4267,7 @@ func (h *Handler) Responses(c *gin.Context) {
 
 	supportedModels := h.supportedModelIDs(c.Request.Context())
 	upstreamChannel := requestUpstreamChannel(c)
+	useAeon := upstreamChannel == database.UpstreamChannelAeon
 	var requestModel, mappedModel string
 	var mappingApplied bool
 	nativeAntigravityModel := false
@@ -4278,7 +4285,10 @@ func (h *Handler) Responses(c *gin.Context) {
 			}
 		}
 	}
-	if upstreamChannel == database.UpstreamChannelAntigravity || nativeAntigravityModel {
+	if useAeon {
+		requestModel = strings.TrimSpace(gjson.GetBytes(rawBody, "model").String())
+		mappedModel = requestModel
+	} else if upstreamChannel == database.UpstreamChannelAntigravity || nativeAntigravityModel {
 		// Antigravity is a native, fixed public surface. Do not let global Codex
 		// aliases or synthesized reasoning aliases rewrite an Antigravity-only
 		// request before validation; the adapter performs the sole public->wire
@@ -4303,6 +4313,8 @@ func (h *Handler) Responses(c *gin.Context) {
 	validator := api.NewValidator(rawBody)
 	rules := api.ResponsesAPIValidationRulesForModel(mappedModel)
 	switch upstreamChannel {
+	case database.UpstreamChannelAeon:
+		rules["model"] = append(rules["model"], api.ModelValidator(AeonVisibleModelIDs))
 	case database.UpstreamChannelGrok:
 		// grok 渠道 Key 的模型由 Grok 上游校验，跳过网关侧模型白名单。
 	case database.UpstreamChannelAntigravity:
@@ -4421,7 +4433,9 @@ func (h *Handler) Responses(c *gin.Context) {
 	// routing belong to the external scheduler.
 	rateLimitGate := modelRateLimitGateFor(pin)
 	var accountFilter auth.AccountFilter
-	if nativeRemoteCompactionV2 {
+	if useAeon {
+		accountFilter = aeonChannelAccountFilterWithGate(effectiveModel, rateLimitGate)
+	} else if nativeRemoteCompactionV2 {
 		accountFilter = accountFilterForInlineCompactionModelWithGate(logModel, effectiveModel, allowCodexAccounts, rateLimitGate)
 	} else {
 		accountFilter = accountFilterForResponsesModelWithGate(logModel, effectiveModel, allowCodexAccounts, rateLimitGate)
@@ -4698,7 +4712,7 @@ func (h *Handler) Responses(c *gin.Context) {
 		attemptLogEffectiveModel := logEffectiveModel
 		// relay/Grok 账号默认走 HTTP，这里排除全局强制 WS，避免日志把它们错标成 via_websocket。
 		// 打开了上游 WebSocket 的 OpenAI Responses 中转账号在体积判断之后单独改回 WS。
-		useWebsocket := h.shouldUseWebsocketForHTTP() && !wsHTTPFallback.ForceHTTP() && !account.IsRelayStyle()
+		useWebsocket := !useAeon && h.shouldUseWebsocketForHTTP() && !wsHTTPFallback.ForceHTTP() && !account.IsRelayStyle()
 		// 生图请求强制走 HTTP：WebSocket 传输大体积图片数据会卡死（issue #220）；
 		// 自然语言生图意图也需保留 image_generation 工具（issue #288）。
 		if useWebsocket && rawResponsesBodyShouldForceHTTPForImageGeneration(rawBody) {
@@ -4735,7 +4749,7 @@ func (h *Handler) Responses(c *gin.Context) {
 			downstreamHeaders.Del(codexTurnStateHeader)
 		}
 
-		if account.IsRelayStyle() {
+		if account.IsRelayStyle() || useAeon {
 			serviceTier := clientTier
 			relayContinuationAttempted = true
 			if lastUpstreamCancel != nil {
@@ -4767,7 +4781,10 @@ func (h *Handler) Responses(c *gin.Context) {
 			var mappedBody []byte
 			var mappedModel string
 			var accountMappingApplied bool
-			if account.IsAntigravityAPI() {
+			if useAeon {
+				upstreamEndpoint = account.AeonConfig().GRPCURL
+				upstreamBody = rawBody
+			} else if account.IsAntigravityAPI() {
 				// Antigravity exposes only native public model IDs. Account-level
 				// OpenAI aliases are deliberately ignored so the adapter receives
 				// the public ID once and performs the single public->wire mapping.
@@ -4790,6 +4807,9 @@ func (h *Handler) Responses(c *gin.Context) {
 					}
 					upstreamEndpoint = antigravityUpstreamEndpoint(isStream)
 					return resp, err
+				}
+				if useAeon {
+					return ExecuteAeonResponsesRequest(upstreamCtx, account, upstreamBody, proxyURL, downstreamHeaders)
 				}
 				return ExecuteRelayStyleProtocolRequest(upstreamCtx, account, GrokProtocolResponses, rawBody, upstreamBody, proxyURL, downstreamHeaders)
 			})
@@ -4884,6 +4904,20 @@ func (h *Handler) Responses(c *gin.Context) {
 				markPinnedUpstreamResponse(c, resp)
 				if continuousRetryCommitExpired(c, continuousRetryProtocolResponses) {
 					h.store.Release(account)
+					return
+				}
+				if useAeon {
+					// An ASB error does not establish normal Codex health or quota.
+					h.store.Release(account)
+					h.logUsageForRequest(c, &database.UsageLogInput{
+						AccountID: account.ID(), Model: logModel, EffectiveModel: attemptLogEffectiveModel,
+						Endpoint: "/v1/responses", InboundEndpoint: "/v1/responses", UpstreamEndpoint: upstreamEndpoint,
+						StatusCode: resp.StatusCode, DurationMs: durationMs, Stream: isStream, AttemptIndex: attempt + 1,
+						ErrorMessage: usageLogErrorMessage(resp.StatusCode, errBody), UpstreamErrorKind: upstreamErrorKind(resp.StatusCode, errBody, codex429Decision{}),
+					})
+					if !isStream || !writeCommittedResponsesRetryError(c, usageLogErrorMessage(resp.StatusCode, errBody)) {
+						h.sendFinalUpstreamError(c, resp.StatusCode, errBody)
+					}
 					return
 				}
 				antigravityRefreshFailed := false
@@ -10002,7 +10036,7 @@ func (h *Handler) handleUpstreamError(c *gin.Context, account *auth.Account, sta
 // Antigravity 渠道或没有 ChatGPT 账号时，把 Cockpit 同一份目录改写成 manifest。
 // 其余客户端返回 OpenAI 兼容列表。
 func (h *Handler) listModelsOrManifest(c *gin.Context) {
-	if !isChatGPTWebRequest(c) && strings.TrimSpace(c.Query("client_version")) != "" {
+	if !isAeonRequest(c) && !isChatGPTWebRequest(c) && strings.TrimSpace(c.Query("client_version")) != "" {
 		h.CodexModelsManifestHandler(c)
 		return
 	}

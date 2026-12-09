@@ -7190,6 +7190,7 @@
     "allowedGroupsHint": "未選擇表示此金鑰可使用全部帳號群組。",
     "limits": {
       "upstreamChannelChatGPTWeb": "ChatGPT Web",
+      "upstreamChannelAeon": "Codex ASB",
       "title": "進階限制",
       "active": "已啟用",
       "show": "展開",
@@ -7272,6 +7273,7 @@
       "upstreamChannelKiro": "Kiro",
       "upstreamChannelOpenCode": "OpenCode",
       "upstreamChannelHint": {
+        "aeon": "實驗渠道。使用既有 Codex 登入帳號，僅支援 HTTP 文字 Responses；工具、圖片及續接請使用一般 Codex Key。失敗時不會切換渠道。",
         "chatgpt_web": "同一個 Web Key 可用於對話和生圖。生圖請求中的精確尺寸、遮罩等不支援的選項會明確拒絕；一次請求多張圖片時，部分圖片可能失敗。",
         "auto": "不限渠道：請求依模型路由到 Codex、Grok、Antigravity、Claude 或 Kiro 帳號。",
         "codex": "此 Key 只調度 Codex 帳號，不會使用其他渠道帳號。",

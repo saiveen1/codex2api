@@ -16,6 +16,7 @@ package proxy
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -206,7 +207,8 @@ var globalAeonPool = &aeonSessionPool{
 func aeonStandbyKey(cfg auth.AeonAccountConfig, model string, dynamicTools []any) string {
 	// 线程的工具体系在 Prewarm 时就定死了，工具不同必须分开预热。
 	sig, _ := json.Marshal(dynamicTools)
-	return strings.Join([]string{cfg.AccountID, model, string(sig)}, "\x00")
+	key := strings.Join([]string{cfg.AccessToken, cfg.AccountID, cfg.GRPCURL, cfg.ProxyURL, model, string(sig)}, "\x00")
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(key)))
 }
 
 // take 取一个可用 standby；没有就现开一个。
@@ -233,7 +235,7 @@ func (p *aeonSessionPool) take(ctx context.Context, client *http.Client, cfg aut
 	p.mu.Unlock()
 
 	if reused {
-		p.replenishAsync(cfg, model, dynamicTools)
+		p.replenishAsync(client, cfg, model, dynamicTools)
 		return threadID, true, nil
 	}
 
@@ -241,12 +243,12 @@ func (p *aeonSessionPool) take(ctx context.Context, client *http.Client, cfg aut
 	if preErr != nil {
 		return "", false, preErr
 	}
-	p.replenishAsync(cfg, model, dynamicTools)
+	p.replenishAsync(client, cfg, model, dynamicTools)
 	return tid, false, nil
 }
 
 // replenishAsync 后台补一个 standby，失败静默（下次现开）。
-func (p *aeonSessionPool) replenishAsync(cfg auth.AeonAccountConfig, model string, dynamicTools []any) {
+func (p *aeonSessionPool) replenishAsync(client *http.Client, cfg auth.AeonAccountConfig, model string, dynamicTools []any) {
 	key := aeonStandbyKey(cfg, model, dynamicTools)
 
 	p.mu.Lock()
@@ -271,7 +273,7 @@ func (p *aeonSessionPool) replenishAsync(cfg auth.AeonAccountConfig, model strin
 		}()
 		ctx, cancel := context.WithTimeout(context.Background(), time.Duration(auth.AeonRPCTimeoutMS)*time.Millisecond)
 		defer cancel()
-		tid, err := aeonPrewarm(ctx, aeonHTTPClient(cfg), cfg, model, dynamicTools)
+		tid, err := aeonPrewarm(ctx, client, cfg, model, dynamicTools)
 		if err != nil {
 			return
 		}
@@ -286,7 +288,7 @@ func (p *aeonSessionPool) replenishAsync(cfg auth.AeonAccountConfig, model strin
 // ---------- 出站客户端 ----------
 
 // aeonHTTPClient 返回该账号专用的 HTTP 客户端（复用既有代理传输构造）。
-func aeonHTTPClient(cfg auth.AeonAccountConfig) *http.Client {
+func aeonHTTPClient(cfg auth.AeonAccountConfig) (*http.Client, error) {
 	transport := &http.Transport{
 		ForceAttemptHTTP2:     true,
 		MaxIdleConns:          16,
@@ -296,10 +298,14 @@ func aeonHTTPClient(cfg auth.AeonAccountConfig) *http.Client {
 		ExpectContinueTimeout: 2 * time.Second,
 	}
 	if strings.TrimSpace(cfg.ProxyURL) != "" {
-		_ = auth.ConfigureTransportProxy(transport, cfg.ProxyURL, nil)
+		if err := auth.ConfigureTransportProxy(transport, cfg.ProxyURL, nil); err != nil {
+			return nil, errors.New("aeon: invalid account proxy configuration")
+		}
 	}
-	// 不设全局 Timeout：Attach 是长连接流，只靠各自 context 控时。
-	return &http.Client{Transport: transport}
+	// Do not redirect a credential-bearing request away from its configured endpoint.
+	return &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}}, nil
 }
 
 // ---------- 最小闭环：单轮文本 ----------
@@ -410,7 +416,7 @@ func executeAeonSingleTurn(ctx context.Context, client *http.Client, cfg auth.Ae
 		var env map[string]any
 		if decErr := dec.Decode(&env); decErr != nil {
 			if decErr == io.EOF {
-				break
+				return nil, &AeonRPCError{Method: aeonMethodAttach, HTTPStatus: http.StatusBadGateway, Message: "stream ended before turnCompleted"}
 			}
 			return nil, fmt.Errorf("aeon: stream decode failed: %w", decErr)
 		}
@@ -418,6 +424,9 @@ func executeAeonSingleTurn(ctx context.Context, client *http.Client, cfg auth.Ae
 
 		// 工具请求：Cloud 把要执行的动作作为 serverRequest 挂在 result 下。
 		if sr := gjson.GetBytes(notifRaw, "result.serverRequest.itemToolCall.params"); sr.Exists() {
+			if len(dynamicTools) == 0 {
+				return nil, &AeonRPCError{Method: aeonMethodAttach, HTTPStatus: http.StatusBadGateway, Message: "unexpected tool request in text-only turn"}
+			}
 			if call, ok := aeonParseToolCall(sr); ok {
 				result.ToolCalls = append(result.ToolCalls, call)
 			}
@@ -450,6 +459,10 @@ func executeAeonSingleTurn(ctx context.Context, client *http.Client, cfg auth.Ae
 				"total_tokens":          last.Get("totalTokens").Int(),
 			}
 		case notif.Get("turnCompleted").Exists():
+			turn := notif.Get("turnCompleted.params.turn")
+			if status := turn.Get("status").String(); turn.Get("error").IsObject() || (status != "" && status != "TURN_STATUS_COMPLETED") {
+				return nil, &AeonRPCError{Method: aeonMethodAttach, HTTPStatus: http.StatusBadGateway, Message: "upstream turn did not complete"}
+			}
 			result.Text = text.String()
 			if result.Usage == nil {
 				result.Usage = map[string]any{"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
@@ -457,10 +470,4 @@ func executeAeonSingleTurn(ctx context.Context, client *http.Client, cfg auth.Ae
 			return result, nil
 		}
 	}
-
-	result.Text = text.String()
-	if result.Usage == nil {
-		result.Usage = map[string]any{"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
-	}
-	return result, nil
 }

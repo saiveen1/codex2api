@@ -245,7 +245,7 @@ function accountGroupsForUpstreamChannel(
 ): AccountGroup[] {
   return channel === "auto"
     ? groups
-    : groups.filter((group) => group.channel === (channel === "chatgpt_web" ? "codex" : channel));
+    : groups.filter((group) => group.channel === (channel === "chatgpt_web" || channel === "aeon" ? "codex" : channel));
 }
 
 function compatibleGroupIdsForUpstreamChannel(
@@ -377,6 +377,7 @@ export default function APIKeys() {
       channelFilter !== "all" &&
       channelFilter !== "auto" &&
       channelFilter !== "chatgpt_web" &&
+      channelFilter !== "aeon" &&
       !isChannelVisible(channelFilter)
     ) {
       setChannelFilter("all");
@@ -518,6 +519,7 @@ export default function APIKeys() {
   const modelOptionsForChannel = useCallback(
     (channel: UpstreamChannel): string[] => {
       if (channel === "chatgpt_web") return WEB_IMAGE_MODELS;
+      if (channel === "aeon") return ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-terra", "gpt-6.1-sol", "gpt-6-sol", "gpt-6-luna", "gpt-6-astra", "gpt-5.6-luna"];
       if (channel === "grok") return grokModelOptions;
       if (channel === "antigravity") return antigravityModelOptions;
       if (channel === "codex") return modelOptions;
@@ -705,6 +707,7 @@ export default function APIKeys() {
       antigravity: t("apiKeys.limits.upstreamChannelAntigravity"),
       claude: t("apiKeys.limits.upstreamChannelClaude"),
       chatgpt_web: t("apiKeys.limits.upstreamChannelChatGPTWeb"),
+      aeon: t("apiKeys.limits.upstreamChannelAeon"),
       kiro: t("apiKeys.limits.upstreamChannelKiro"),
       opencode: t("apiKeys.limits.upstreamChannelOpenCode", {
         defaultValue: "OpenCode",
@@ -713,7 +716,7 @@ export default function APIKeys() {
     return [
       { label: t("apiKeys.channelFilterAll"), value: "all" },
       { label: t("apiKeys.limits.upstreamChannelAutoTab"), value: "auto" },
-      ...([...visibleChannels, "chatgpt_web"] as const).map((ch) => ({
+      ...([...visibleChannels, "chatgpt_web", "aeon"] as const).map((ch) => ({
         label: channelLabels[ch],
         value: ch,
       })),
@@ -3240,6 +3243,7 @@ function limitsFromAPIKey(limits: APIKeyLimits | undefined): LimitsFormState {
       limits.upstream_channel === "antigravity"
       || limits.upstream_channel === "claude"
       || limits.upstream_channel === "chatgpt_web"
+      || limits.upstream_channel === "aeon"
       || limits.upstream_channel === "kiro"
       || limits.upstream_channel === "opencode"
         ? limits.upstream_channel
@@ -3348,6 +3352,11 @@ function UpstreamChannelPicker({
       icon: <ChannelLogo channel="codex" size={18} />,
     },
     {
+      key: "aeon",
+      label: t("apiKeys.limits.upstreamChannelAeon"),
+      icon: <ChannelLogo channel="codex" size={18} />,
+    },
+    {
       key: "kiro",
       label: t("apiKeys.limits.upstreamChannelKiro"),
       icon: <ChannelLogo channel="kiro" size={18} />,
@@ -3362,6 +3371,7 @@ function UpstreamChannelPicker({
     (option) =>
       option.key === "auto" ||
       option.key === "chatgpt_web" ||
+      option.key === "aeon" ||
       option.key === value ||
       isChannelVisible(option.key),
   );

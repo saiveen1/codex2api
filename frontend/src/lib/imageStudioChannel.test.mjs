@@ -9,6 +9,8 @@ test('Web requires an explicitly matching key; default retains automatic and oth
   assert.equal(imageKeyMatchesSource('default', '', undefined, false), true)
   assert.equal(imageKeyMatchesSource('default', '2', 'grok', true), true)
   assert.equal(imageKeyMatchesSource('default', '2', 'chatgpt_web', true), false)
+  assert.equal(imageKeyMatchesSource('default', '2', 'aeon', true), false)
+  assert.equal(imageKeyMatchesSource('web', '2', 'aeon', true), false)
   assert.equal(imageKeyMatchesSource('default', '2', undefined, false), false)
 })
 

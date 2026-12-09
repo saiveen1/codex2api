@@ -7189,9 +7189,11 @@
       "upstreamChannelAntigravity": "Antigravity",
       "upstreamChannelClaude": "Claude",
       "upstreamChannelChatGPTWeb": "ChatGPT Web",
+      "upstreamChannelAeon": "Codex ASB",
       "upstreamChannelKiro": "Kiro",
       "upstreamChannelOpenCode": "OpenCode",
       "upstreamChannelHint": {
+        "aeon": "Experimental. Uses existing Codex login accounts for text-only HTTP Responses. Use a normal Codex key for tools, images, or continuation. Failures do not switch channels.",
         "chatgpt_web": "Use the same Web key for chat and image generation. Image requests reject unsupported options such as exact dimensions and masks. When requesting multiple images, some may fail.",
         "auto": "No restriction: requests are routed by model to Codex, Grok, Antigravity, Claude, or Kiro accounts.",
         "codex": "This key only dispatches to Codex accounts; Grok, Antigravity, Claude, and Kiro accounts are excluded.",

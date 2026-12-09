@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"strings"
 	"time"
+
+	"github.com/codex2api/database"
 )
 
 // UpstreamAeon 是 Codex Aeon（codex-cloud-backend 的 aeon_child 线程通道）
@@ -71,15 +73,31 @@ func (a *Account) isAeonLocked() bool {
 	if a == nil {
 		return false
 	}
-	// 显式配置优先：Aeon 端点存在即表示“用我这把 Codex 凭据走私有线程通道”。
-	if strings.TrimSpace(a.Aeon.GRPCURL) != "" {
-		return strings.TrimSpace(a.AccessToken) != ""
+	return strings.EqualFold(strings.TrimSpace(a.UpstreamType), UpstreamAeon) && strings.TrimSpace(a.AccessToken) != ""
+}
+
+// CanUseAeon reports whether the dedicated Key can use this OAuth account.
+func (a *Account) CanUseAeon() bool {
+	if a == nil {
+		return false
 	}
-	if strings.ToLower(strings.TrimSpace(a.UpstreamType)) == UpstreamAeon {
-		return strings.TrimSpace(a.AccessToken) != ""
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.canUseAeonLocked()
+}
+
+func (a *Account) canUseAeonLocked() bool {
+	if strings.TrimSpace(a.AccessToken) == "" {
+		return false
 	}
-	// 其余情况一律保持原有通道语义，不隐式改写 Codex / 中转账号。
-	return false
+	switch strings.ToLower(strings.TrimSpace(a.UpstreamType)) {
+	case UpstreamAeon:
+		return true
+	case "", "codex":
+		return !a.isCodexAgentIdentityLocked() && strings.TrimSpace(a.BaseURL) == "" && strings.TrimSpace(a.APIKey) == ""
+	default:
+		return false
+	}
 }
 
 // IsAeon 判断账号是否为 Codex Aeon 上游账号。
@@ -111,18 +129,20 @@ func (a *Account) AeonConfig() AeonAccountConfig {
 	}
 	a.mu.RLock()
 	defer a.mu.RUnlock()
-	if !a.isAeonLocked() {
+	if !a.canUseAeonLocked() {
 		return AeonAccountConfig{}
 	}
 	cfg := AeonAccountConfig{
 		AccessToken:  strings.TrimSpace(a.AccessToken),
 		ProxyURL:     strings.TrimSpace(a.ProxyURL),
-		Models:       append([]string(nil), a.Models...),
 		AccountID:    strings.TrimSpace(a.Aeon.AccountID),
 		GRPCURL:      strings.TrimRight(strings.TrimSpace(a.Aeon.GRPCURL), "/"),
 		UserAgent:    strings.TrimSpace(a.Aeon.UserAgent),
 		Originator:   strings.TrimSpace(a.Aeon.Originator),
 		DefaultModel: strings.TrimSpace(a.Aeon.DefaultModel),
+	}
+	if a.isAeonLocked() || a.codexModelsSource == "" || a.codexModelsSource == database.CodexModelsManual {
+		cfg.Models = append([]string(nil), a.Models...)
 	}
 	if cfg.AccountID == "" {
 		cfg.AccountID = strings.TrimSpace(a.AccountID)
@@ -190,21 +210,4 @@ func AeonAccessTokenExpiry(token string) time.Time {
 		return time.Time{}
 	}
 	return time.Unix(claims.Exp, 0)
-}
-
-// WithoutAeon 返回一份不带 Aeon 开关的账号副本，用于 ASB 失败后回落原通道。
-// 复制而不是改写原账号，避免一次失败把账号的通道选择改掉。
-func (a *Account) WithoutAeon() *Account {
-	if a == nil {
-		return nil
-	}
-	a.mu.RLock()
-	defer a.mu.RUnlock()
-	clone := *a
-	clone.Aeon = AeonCredential{}
-	if strings.EqualFold(strings.TrimSpace(clone.UpstreamType), UpstreamAeon) {
-		// 纯 aeon 账号没有原通道可回落。
-		return nil
-	}
-	return &clone
 }

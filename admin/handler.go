@@ -1122,6 +1122,8 @@ func parseUsageChannel(c *gin.Context) string {
 		return database.UpstreamChannelKiro
 	case database.UpstreamChannelOpenCode:
 		return database.UpstreamChannelOpenCode
+	case database.UpstreamChannelAeon:
+		return database.UpstreamChannelAeon
 	}
 	return ""
 }
@@ -1717,6 +1719,10 @@ func (h *Handler) GetStats(c *gin.Context) {
 			TodayRequests: todayByChannel[ch],
 		}
 	}
+	// ASB shares the Codex pool; only its requests are counted separately.
+	asb := channels[database.UpstreamChannelCodex]
+	asb.TodayRequests = todayByChannel[database.UpstreamChannelAeon]
+	channels[database.UpstreamChannelAeon] = asb
 
 	c.JSON(http.StatusOK, statsResponse{
 		Total:         accountCounts.total,
