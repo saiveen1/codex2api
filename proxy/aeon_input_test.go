@@ -25,6 +25,17 @@ func TestAeonInputValuesText(t *testing.T) {
 		`[{"text":{"text":"rules\n\n[system]\nsystem\n\n[developer]\ndeveloper\n\nfirst\nsecond\n\n[assistant]\nreply\n\n[tool result]\nhistory\n\nagain"}}]`)
 }
 
+func TestAeonCompletedWebSearchHistory(t *testing.T) {
+	const action = `{"type":"search","query":"example","queries":["example"],"sources":[{"type":"url","url":"https://example.test"}]}`
+	body := `{"input":[` + strings.Repeat(`{"role":"user","content":""},`, 105) +
+		`{"type":"web_search_call","status":"completed","action":` + action + `},{"role":"user","content":"continue"}]}`
+	wire, _ := json.Marshal([]any{map[string]any{"text": map[string]string{"text": "[historical web search]\n" + action + "\n\ncontinue"}}})
+	assertAeonInputWire(t, body, string(wire))
+	if _, err := aeonInputValues([]byte(strings.Replace(body, "completed", "in_progress", 1))); err == nil {
+		t.Fatal("accepted an unfinished hosted search")
+	}
+}
+
 func TestAeonInputValuesImageWire(t *testing.T) {
 	red := "data:image/png;base64," + base64.StdEncoding.EncodeToString(aeonInputTestPNG(t, 255))
 	blueBase64 := base64.StdEncoding.EncodeToString(aeonInputTestPNG(t, 0))

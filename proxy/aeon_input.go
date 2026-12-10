@@ -154,6 +154,14 @@ func (b *aeonInputBuilder) item(item gjson.Result) error {
 		case typ.String() == "function_call_output" || typ.String() == "custom_tool_call_output":
 			// Historical results only; this does not resume a parked turn.
 			return b.content(item.Get("output"), "[tool result]")
+		case typ.String() == "web_search_call":
+			// Preserve a completed hosted search as history in AddUserMessage.
+			action := item.Get("action")
+			if item.Get("status").Str != "completed" || !action.IsObject() {
+				return errors.New("aeon: expected a completed web search with an action")
+			}
+			b.text("[historical web search]\n"+action.Raw, "\n\n")
+			return nil
 		case typ.String() == "reasoning" || typ.String() == "function_call" || typ.String() == "custom_tool_call":
 			// These items carry protocol state, not user-visible input parts.
 			return nil
