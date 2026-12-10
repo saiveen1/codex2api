@@ -8,6 +8,7 @@ package proxy
 import (
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strings"
 
 	"github.com/codex2api/proxy/internal/jsonbody"
@@ -66,6 +67,42 @@ func aeonToolKey(ns, name string) string {
 		return name
 	}
 	return ns + "\x00" + name
+}
+
+// The client transcript uses the original names. Terra also sees cloud tools
+// with those names, so give it the actual registered aliases for this turn.
+func aeonClientToolRouting(kinds map[string]aeonToolKind) string {
+	active := false
+	aliases := make(map[string]string)
+	for wire, kind := range kinds {
+		if kind.disabled {
+			continue
+		}
+		active = true
+		if ns, _, scoped := strings.Cut(wire, "\x00"); scoped {
+			if kind.namespace == "functions" || kind.namespace == "collaboration" {
+				aliases[kind.namespace] = ns
+				if kind.namespace == "functions" && kind.name == "exec" && kind.nonemptySource {
+					aliases["functions.exec"] = ns + ".exec (send JavaScript in the input field to call the client's tools)"
+				}
+			}
+		} else if cloudBuiltinToolNames[kind.name] {
+			aliases[kind.name] = wire
+		}
+	}
+	if !active {
+		return ""
+	}
+	lines := []string{"Workspace tools are provided by the connected client and execute with its permissions. For workspace operations, call the registered dynamic tools and use their returned results. These tools work independently of any cloud execution environment. For wrapped custom tools, put the complete raw input in the input string field."}
+	var mappings []string
+	for original, registered := range aliases {
+		mappings = append(mappings, original+" -> "+registered)
+	}
+	sort.Strings(mappings)
+	if len(mappings) > 0 {
+		lines = append(lines, "Use these registered names for the corresponding client tools or namespaces:", strings.Join(mappings, "\n"))
+	}
+	return strings.Join(lines, "\n")
 }
 
 func aeonToolName(v gjson.Result) bool {

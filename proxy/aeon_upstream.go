@@ -776,6 +776,11 @@ func executeAeonTurnWithTimeouts(ctx context.Context, client *http.Client, cfg a
 				"values": values,
 			},
 		}
+		if model == "gpt-6.1-terra" {
+			if routing := aeonClientToolRouting(kinds); routing != "" {
+				addReq["developerInstructions"] = routing
+			}
+		}
 		if wireTier != "" {
 			addReq["serviceTier"] = map[string]string{"string": wireTier}
 		} else if chat || aeonWireServiceTier(actualTier) != "" {

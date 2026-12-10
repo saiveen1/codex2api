@@ -43,6 +43,9 @@ func TestAeonParkedTurnRoundTrip(t *testing.T) {
 			}
 			io.WriteString(w, `{"thread":{"id":"H"}}`)
 		case aeonMethodAddMessage:
+			if !strings.Contains(req.Get("developerInstructions").String(), "functions -> client_functions_2") {
+				t.Error("Terra did not receive the registered namespace alias")
+			}
 			if req.Get("input.values.0.text.text").String() != strings.Repeat("prior\n\n", repeated)+"hello\n\nworld" {
 				t.Errorf("lost message or leaked declaration: %s", req.Raw)
 			}
@@ -118,7 +121,7 @@ func TestAeonParkedTurnRoundTrip(t *testing.T) {
 		}
 		return raw
 	}
-	park := post([]byte(`{"model":"gpt-6.2-sol","input":[`+initialItems+`],"tools":[{"type":"function","name":"client_functions"},{"type":"function","name":"lookup"}]}`), 200)
+	park := post([]byte(`{"model":"gpt-6.1-terra","input":[`+initialItems+`],"tools":[{"type":"function","name":"client_functions"},{"type":"function","name":"lookup"}]}`), 200)
 	close(lateGate)
 	firstPark := aeonParkStore.entries[gjson.GetBytes(park, "id").String()]
 	if firstPark == nil || firstPark.late == nil {
