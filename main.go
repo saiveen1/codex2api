@@ -773,7 +773,7 @@ func main() {
 	}
 	go func() {
 		if err := proxy.LoadAeonHandoff("/data/.asb-handoff-v1"); err != nil {
-			log.Printf("加载 ASB 续调记录失败: %v", err)
+			log.Fatalf("加载 ASB 续调记录失败: %v", err)
 		}
 		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			log.Fatalf("HTTP 服务启动失败: %v", err)

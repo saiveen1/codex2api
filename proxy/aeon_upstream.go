@@ -190,7 +190,7 @@ func aeonCallUnary(ctx context.Context, client *http.Client, cfg auth.AeonAccoun
 	return aeonSendUnary(ctx, client, cfg, method, request, nil)
 }
 
-func aeonSendUnary(ctx context.Context, client *http.Client, cfg auth.AeonAccountConfig, method string, request any, beforeSend func()) (map[string]any, error) {
+func aeonSendUnary(ctx context.Context, client *http.Client, cfg auth.AeonAccountConfig, method string, request any, beforeSend func() error) (map[string]any, error) {
 	if client == nil {
 		client = http.DefaultClient
 	}
@@ -210,7 +210,10 @@ func aeonSendUnary(ctx context.Context, client *http.Client, cfg auth.AeonAccoun
 		if err := callCtx.Err(); err != nil {
 			return nil, err
 		}
-		beforeSend() // From Do onward the server may have received the reply, even on error.
+		// From Do onward the server may have received the reply, even on error.
+		if err := beforeSend(); err != nil {
+			return nil, err
+		}
 	}
 	RecordUpstreamUserAgent(req.Context(), req.UserAgent())
 	resp, err := client.Do(req)
@@ -789,7 +792,7 @@ func executeAeonTurnWithTimeouts(ctx context.Context, client *http.Client, cfg a
 			addReq["serviceTier"] = map[string]any{"null": struct{}{}}
 			actualTier = "" // clearing a tier is not confirmation
 		}
-		var beforeSend func()
+		var beforeSend func() error
 		if chat && resume.slot != nil {
 			beforeSend = resume.slot.beginReply
 		}

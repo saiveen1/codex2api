@@ -118,6 +118,9 @@ func SaveAeonHandoff(path string) error {
 	var state [2]map[string]parkedSnapshot
 	count := 0
 	for i, s := range stores {
+		if s.journalDir != "" {
+			continue // Per-handle files are authoritative, even on an unclean stop.
+		}
 		s.Lock()
 		s.pruneLocked(time.Now())
 		state[i] = make(map[string]parkedSnapshot, len(s.entries))
@@ -148,6 +151,9 @@ func SaveAeonHandoff(path string) error {
 // LoadAeonHandoff consumes the single-instance deployment checkpoint before
 // serving traffic. Removing it first prevents a later restart from reusing IDs.
 func LoadAeonHandoff(path string) error {
+	if err := aeonParkStore.loadPending(path + ".pending"); err != nil {
+		return err
+	}
 	f, err := os.Open(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
@@ -164,6 +170,15 @@ func LoadAeonHandoff(path string) error {
 	for _, entries := range state {
 		if len(entries) > aeonParkCapacity {
 			return fmt.Errorf("ASB checkpoint exceeds capacity")
+		}
+	}
+	// Import legacy tool handles before removing the old checkpoint. No HTTP
+	// listener is open while importing, so a restart can safely repeat this.
+	for id, v := range state[0] {
+		if time.Now().Before(v.Expires) {
+			if err := aeonParkStore.writePending(id, v); err != nil {
+				return err
+			}
 		}
 	}
 	if err = os.Remove(path); err != nil {

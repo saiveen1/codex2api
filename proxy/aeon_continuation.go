@@ -284,8 +284,9 @@ type aeonParkSlot struct {
 
 type aeonContinuationStore struct {
 	sync.Mutex
-	entries map[string]*aeonParked
-	slots   map[string]*aeonParkSlot
+	journalDir string // single-instance, shared across container replacements
+	entries    map[string]*aeonParked
+	slots      map[string]*aeonParkSlot
 }
 
 func newAeonContinuationStore() *aeonContinuationStore {
@@ -317,7 +318,22 @@ func (store *aeonContinuationStore) checkoutLocked(key string, p *aeonParked) *a
 	return s
 }
 
-func (s *aeonParkSlot) beginReply() { s.restore = nil }
+func (s *aeonParkSlot) beginReply() error {
+	store := s.store
+	if store == nil || store.journalDir == "" {
+		s.restore = nil
+		return nil
+	}
+	store.Lock()
+	defer store.Unlock()
+	if s.restore != nil {
+		if err := store.removePending(s.key); err != nil {
+			return err
+		}
+	}
+	s.restore = nil
+	return nil
+}
 
 func (s *aeonParkSlot) release() {
 	if s == nil {
@@ -338,6 +354,9 @@ func (s *aeonParkSlot) release() {
 func (store *aeonContinuationStore) pruneLocked(now time.Time) {
 	for id, p := range store.entries {
 		if !now.Before(p.expires) {
+			if store.journalDir != "" {
+				_ = store.removePending(id) // expired records are also discarded on startup
+			}
 			delete(store.entries, id)
 		}
 	}
@@ -355,13 +374,20 @@ func (store *aeonContinuationStore) save(s *aeonParkSlot, id string, p *aeonPark
 		if store.slots[s.key] != s {
 			return errors.New("invalid ASB continuation reservation")
 		}
-		delete(store.slots, s.key)
 	} else if len(store.entries)+len(store.slots) >= aeonParkCapacity {
 		// Crossing between tool and chat stores doesn't reserve room in the
 		// destination. Never evict live IDs to admit a new entry.
 		return &AeonRPCError{Method: method, HTTPStatus: http.StatusTooManyRequests, Message: fullMessage}
 	}
 	p.expires = now.Add(aeonParkTTL)
+	if store.journalDir != "" {
+		if err := store.persistPending(id, p); err != nil {
+			return err
+		}
+	}
+	if s != nil && s.store == store {
+		delete(store.slots, s.key)
+	}
 	store.entries[id] = p
 	return nil
 }

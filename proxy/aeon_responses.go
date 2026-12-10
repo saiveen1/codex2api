@@ -481,6 +481,7 @@ func executeAeonResponsesRequestForTier(ctx context.Context, account *auth.Accou
 				if err := slot.park(responseID, p); err != nil {
 					return aeonErrorResponse(err)
 				}
+				result.late = p.late
 			}
 		}
 
