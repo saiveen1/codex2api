@@ -220,6 +220,17 @@ func TestAeonToolValidator(t *testing.T) {
 	}
 }
 
+func TestAeonResumeFailureGuards(t *testing.T) {
+	for _, tc := range []struct {
+		status int
+		detail string
+	}{{400, "thread access denied"}, {400, "thread not found"}, {400, "thread is archived"}, {400, "unknown thread"}, {401, "unauthorized"}, {403, "forbidden"}, {429, "rate limit"}, {502, "upstream unavailable"}} {
+		if aeonMayAttachAfterResume(&AeonRPCError{Method: aeonMethodResume, HTTPStatus: tc.status, Message: tc.detail, Body: []byte(`{}`)}) {
+			t.Fatalf("continued after %d %s", tc.status, tc.detail)
+		}
+	}
+}
+
 func TestAeonCompletedChatResume(t *testing.T) {
 	var resumes, attaches, adds atomic.Int32
 	pngURL := "data:image/png;base64," + base64.StdEncoding.EncodeToString(aeonInputTestPNG(t, 5))
@@ -233,7 +244,10 @@ func TestAeonCompletedChatResume(t *testing.T) {
 			if req.Get("threadId").String() != "H" || !req.Get("wait").Bool() || req.Get("sharedAccess").Bool() {
 				t.Error("unexpected Resume options")
 			}
-			resumes.Add(1)
+			if resumes.Add(1) == 1 {
+				http.Error(w, `{"code":"INVALID_ARGUMENT","message":"ephemeral thread cannot resume from storage"}`, http.StatusBadRequest)
+				return
+			}
 			io.WriteString(w, `{"thread":{"id":"H"}}`)
 		case aeonMethodAttach:
 			n := attaches.Add(1)

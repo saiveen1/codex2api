@@ -467,6 +467,22 @@ func aeonServerOverloaded(detail gjson.Result) bool {
 	return code.String() == aeonOverloadCode
 }
 
+// Resume is a wake-up probe, not turn admission. An ephemeral thread can
+// reject a cold resume yet still accept authenticated Attach on its original ID.
+func aeonMayAttachAfterResume(err error) bool {
+	rpc, ok := err.(*AeonRPCError)
+	if !ok || rpc.Method != aeonMethodResume || rpc.HTTPStatus != http.StatusBadRequest || len(rpc.Body) == 0 {
+		return false
+	}
+	detail := strings.ToLower(rpc.Code + " " + rpc.Message)
+	for _, blocked := range []string{"denied", "forbidden", "permission", "unauth", "not found", "not_found", "unknown thread", "archived", "rate limit", "quota", "overload"} {
+		if strings.Contains(detail, blocked) {
+			return false
+		}
+	}
+	return true
+}
+
 func aeonOverloadError() error {
 	return &AeonRPCError{Method: aeonMethodAttach, Code: aeonOverloadCode, HTTPStatus: http.StatusServiceUnavailable, Message: "upstream model is at capacity"}
 }
@@ -568,7 +584,7 @@ func executeAeonTurnWithTimeouts(ctx context.Context, client *http.Client, cfg a
 		method = aeonMethodResume
 		threadID = resume.park.thread
 		res, err := aeonCallUnary(ctx, client, cfg, method, map[string]any{"threadId": threadID, "wait": true, "sharedAccess": false})
-		if err != nil {
+		if err != nil && (!aeonMayAttachAfterResume(err) || ctx.Err() != nil) {
 			return nil, err
 		}
 		if thread, ok := res["thread"].(map[string]any); ok {
