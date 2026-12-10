@@ -140,6 +140,9 @@ func aeonResponsesJSON(result *AeonResponsesResult, responseID string, requestBo
 	if result.Usage != nil {
 		payload["usage"] = result.Usage
 	}
+	if result.ActualServiceTier != "" {
+		payload["service_tier"] = result.ActualServiceTier
+	}
 	out, _ := json.Marshal(payload)
 	return out
 }
@@ -211,6 +214,9 @@ func aeonResponsesSSE(result *AeonResponsesResult, responseID string, requestBod
 	})
 	if result.Usage != nil {
 		completed["usage"] = result.Usage
+	}
+	if result.ActualServiceTier != "" {
+		completed["service_tier"] = result.ActualServiceTier
 	}
 	emit("response.completed", map[string]any{"type": "response.completed", "response": completed})
 	sb.WriteString("data: [DONE]\n\n")
@@ -303,10 +309,26 @@ func randomAeonID() string {
 // ExecuteAeonResponsesRequest 是 Aeon 通道的 relay 执行器。
 // 与 ExecuteOpenAIResponsesRequest 同形，可直接插进 ExecuteRelayStyleRequest。
 func ExecuteAeonResponsesRequest(ctx context.Context, account *auth.Account, requestBody []byte, proxyOverride string, headers http.Header) (*http.Response, error) {
-	return executeAeonResponsesRequest(ctx, account, requestBody, proxyOverride, nil)
+	tier := aeonRequestTier(requestBody, headers, account.IsForceFast())
+	return executeAeonResponsesRequestForTier(ctx, account, requestBody, proxyOverride, tier, nil)
 }
 
 func executeAeonResponsesRequest(ctx context.Context, account *auth.Account, requestBody []byte, proxyOverride string, onText func()) (*http.Response, error) {
+	tier := aeonRequestTier(requestBody, nil, account.IsForceFast())
+	return executeAeonResponsesRequestForTier(ctx, account, requestBody, proxyOverride, tier, onText)
+}
+
+// Internal executor metadata, not upstream response headers. Keep the requested
+// tier separate so a missing ASB confirmation is not reported as an actual tier.
+const aeonRequestedTierHeader = "X-Aeon-Requested-Service-Tier"
+const aeonActualTierHeader = "X-Aeon-Actual-Service-Tier"
+
+func executeAeonResponsesRequestForTier(ctx context.Context, account *auth.Account, requestBody []byte, proxyOverride, requestedTier string, onText func()) (resp *http.Response, err error) {
+	defer func() {
+		if resp != nil && requestedTier != "" {
+			resp.Header.Set(aeonRequestedTierHeader, requestedTier)
+		}
+	}()
 	cfg := account.AeonConfig()
 	if cfg.AccessToken == "" {
 		return nil, ErrNoAvailableAccount()
@@ -328,7 +350,7 @@ func executeAeonResponsesRequest(ctx context.Context, account *auth.Account, req
 	if claimID <= 0 {
 		claimID = -1
 	} // never use read-only lookup semantics in the executor
-	resume, err := aeonLookupContinuation(owner, requestBody, claimID, credential)
+	resume, err := aeonLookupContinuationForTier(owner, requestBody, claimID, credential, requestedTier)
 	if err != nil {
 		if _, ok := err.(*AeonRPCError); ok {
 			return aeonErrorResponse(err)
@@ -343,6 +365,9 @@ func executeAeonResponsesRequest(ctx context.Context, account *auth.Account, req
 		model = resume.park.model
 		kinds = resume.park.kinds
 		values = resume.values
+		if !resume.chat || requestedTier == "" {
+			requestedTier = resume.park.requestedServiceTier
+		}
 	} else {
 		inputBody, err := plan.inputBody(requestBody)
 		if err != nil {
@@ -369,13 +394,14 @@ func executeAeonResponsesRequest(ctx context.Context, account *auth.Account, req
 		return aeonErrorResponse(err)
 	}
 	defer client.CloseIdleConnections()
-	result, err := executeAeonTurn(ctx, client, cfg, model, values, dynamicTools, kinds, resume, onText)
+	result, err := executeAeonTurn(ctx, client, cfg, model, requestedTier, values, dynamicTools, kinds, resume, onText)
 	if err != nil {
 		return aeonErrorResponse(err)
 	}
 	storeChat := len(result.ToolCalls) == 0 && owner != 0 && account.DBID > 0 && root.Get("store").Type != gjson.False
 	if len(result.ToolCalls) > 0 || storeChat {
-		p := &aeonParked{owner: owner, account: account.DBID, credential: credential, thread: strings.Clone(result.ThreadID), turn: strings.Clone(result.TurnID), model: strings.Clone(model), kinds: kinds, completedTurns: result.previousTurns}
+		p := &aeonParked{owner: owner, account: account.DBID, credential: credential, thread: strings.Clone(result.ThreadID), turn: strings.Clone(result.TurnID), model: strings.Clone(model), kinds: kinds, completedTurns: result.previousTurns,
+			requestedServiceTier: requestedTier, actualServiceTier: result.ActualServiceTier}
 		if resume != nil {
 			p.tools, p.additional = resume.park.tools, resume.park.additional
 		} else {
@@ -391,24 +417,27 @@ func executeAeonResponsesRequest(ctx context.Context, account *auth.Account, req
 			p.seenText, p.seenRequests = result.seenText, result.seenRequests
 			if resume != nil && !resume.chat {
 				p.instructions = resume.park.instructions
-				p.history = append(p.history, resume.park.history...)
-				p.history = append(p.history, resume.outputHashes...)
+				p.history = resume.park.history
+				for _, digest := range resume.outputHashes {
+					p.history.add(digest)
+				}
 			} else {
 				p.instructions = aeonDigestJSON(root.Get("instructions").Raw, false)
 				input := root.Get("input")
 				if input.IsArray() {
 					input.ForEach(func(_, it gjson.Result) bool {
-						p.history = append(p.history, aeonDigestJSON(it.Raw, true))
-						return len(p.history) <= aeonMaxChainItems
+						p.history.add(aeonDigestJSON(it.Raw, true))
+						return true
 					})
 				} else if input.Exists() {
-					p.history = append(p.history, aeonDigestJSON(input.Raw, true))
+					p.history.add(aeonDigestJSON(input.Raw, true))
 				}
 			}
 			for _, it := range aeonOutputItems(result, responseID, requestBody) {
 				raw, _ := json.Marshal(it)
-				p.history = append(p.history, aeonDigestJSON(string(raw), true))
-				p.lastItems++
+				digest := aeonDigestJSON(string(raw), true)
+				p.history.add(digest)
+				p.lastOutput.add(digest)
 			}
 			for _, c := range result.ToolCalls {
 				p.calls = append(p.calls, aeonPendingCall{id: c.CallID, request: c.RequestID, custom: c.Custom})
@@ -431,6 +460,9 @@ func executeAeonResponsesRequest(ctx context.Context, account *auth.Account, req
 	header := make(http.Header, 3)
 	header.Set("Content-Type", contentType)
 	header.Set("X-Aeon-Thread-Id", result.ThreadID)
+	if result.ActualServiceTier != "" {
+		header.Set(aeonActualTierHeader, result.ActualServiceTier)
+	}
 	if result.TurnID != "" {
 		header.Set("X-Aeon-Turn-Id", result.TurnID)
 	}

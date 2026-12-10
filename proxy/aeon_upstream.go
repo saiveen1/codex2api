@@ -170,8 +170,30 @@ func truncateAeon(s string, max int) string {
 	return s[:max]
 }
 
+// Confirmation must come from an ASB response, never from the request.
+func aeonConfirmedTier(value gjson.Result) string {
+	if value.IsObject() {
+		if tier := value.Get("string"); tier.Type == gjson.String {
+			return normalizeAeonServiceTier(tier.Str)
+		}
+		if value.Get("null").Exists() {
+			return "default"
+		}
+		return ""
+	}
+	if value.Type == gjson.String {
+		return normalizeAeonServiceTier(value.Str)
+	}
+	return ""
+}
+
+type aeonPrewarmedThread struct {
+	id            string
+	confirmedTier string
+}
+
 // aeonPrewarm 开一个 ephemeral aeon_child 线程。
-func aeonPrewarm(ctx context.Context, client *http.Client, cfg auth.AeonAccountConfig, model string, dynamicTools []any) (string, error) {
+func aeonPrewarm(ctx context.Context, client *http.Client, cfg auth.AeonAccountConfig, model, tier string, dynamicTools []any) (aeonPrewarmedThread, error) {
 	req := map[string]any{
 		"ephemeral":                  true,
 		"threadSource":               auth.AeonThreadSource,
@@ -185,24 +207,27 @@ func aeonPrewarm(ctx context.Context, client *http.Client, cfg auth.AeonAccountC
 	if len(dynamicTools) > 0 {
 		req["dynamicTools"] = map[string]any{"values": dynamicTools}
 	}
+	if tier != "" {
+		req["serviceTier"] = map[string]string{"string": tier}
+	}
 	res, err := aeonCallUnary(ctx, client, cfg, aeonMethodPrewarm, req)
 	if err != nil {
-		return "", err
+		return aeonPrewarmedThread{}, err
 	}
 	// map 必须重新序列化才能用 gjson 取；fmt.Sprint 给的是 map[...] 字面量，永远取不到。
 	rawRes, _ := json.Marshal(res)
 	threadID := gjson.GetBytes(rawRes, "thread.id").String()
 	if threadID == "" {
-		return "", &AeonRPCError{Method: aeonMethodPrewarm, Message: "Prewarm returned no thread.id"}
+		return aeonPrewarmedThread{}, &AeonRPCError{Method: aeonMethodPrewarm, Message: "Prewarm returned no thread.id"}
 	}
-	return threadID, nil
+	return aeonPrewarmedThread{id: threadID, confirmedTier: aeonConfirmedTier(gjson.GetBytes(rawRes, "serviceTier"))}, nil
 }
 
 // ---------- 线程池 ----------
 
 type aeonStandby struct {
 	key       string
-	threadID  string
+	thread    aeonPrewarmedThread
 	createdAt time.Time
 }
 
@@ -227,9 +252,13 @@ func aeonStandbyKey(cfg auth.AeonAccountConfig, model string, dynamicTools []any
 	return fmt.Sprintf("%x", sha256.Sum256([]byte(key)))
 }
 
+func aeonTierStandbyKey(cfg auth.AeonAccountConfig, model, tier string, dynamicTools []any) string {
+	return aeonStandbyKey(cfg, model, dynamicTools) + ":" + tier
+}
+
 // take 取一个可用 standby；没有就现开一个。
-func (p *aeonSessionPool) take(ctx context.Context, client *http.Client, cfg auth.AeonAccountConfig, model string, dynamicTools []any) (threadID string, reused bool, err error) {
-	key := aeonStandbyKey(cfg, model, dynamicTools)
+func (p *aeonSessionPool) take(ctx context.Context, client *http.Client, cfg auth.AeonAccountConfig, model, tier string, dynamicTools []any) (aeonPrewarmedThread, error) {
+	key := aeonTierStandbyKey(cfg, model, tier, dynamicTools)
 
 	p.mu.Lock()
 	now := time.Now()
@@ -242,30 +271,25 @@ func (p *aeonSessionPool) take(ctx context.Context, client *http.Client, cfg aut
 	p.standby = kept
 	for i, s := range p.standby {
 		if s.key == key {
-			threadID = s.threadID
 			p.standby = append(p.standby[:i], p.standby[i+1:]...)
-			reused = true
-			break
+			p.mu.Unlock()
+			p.replenishAsync(client, cfg, model, tier, dynamicTools)
+			return s.thread, nil
 		}
 	}
 	p.mu.Unlock()
 
-	if reused {
-		p.replenishAsync(client, cfg, model, dynamicTools)
-		return threadID, true, nil
+	thread, err := aeonPrewarm(ctx, client, cfg, model, tier, dynamicTools)
+	if err != nil {
+		return aeonPrewarmedThread{}, err
 	}
-
-	tid, preErr := aeonPrewarm(ctx, client, cfg, model, dynamicTools)
-	if preErr != nil {
-		return "", false, preErr
-	}
-	p.replenishAsync(client, cfg, model, dynamicTools)
-	return tid, false, nil
+	p.replenishAsync(client, cfg, model, tier, dynamicTools)
+	return thread, nil
 }
 
 // replenishAsync 后台补一个 standby，失败静默（下次现开）。
-func (p *aeonSessionPool) replenishAsync(client *http.Client, cfg auth.AeonAccountConfig, model string, dynamicTools []any) {
-	key := aeonStandbyKey(cfg, model, dynamicTools)
+func (p *aeonSessionPool) replenishAsync(client *http.Client, cfg auth.AeonAccountConfig, model, tier string, dynamicTools []any) {
+	key := aeonTierStandbyKey(cfg, model, tier, dynamicTools)
 
 	p.mu.Lock()
 	if p.replenish[key] || len(p.standby)+len(p.replenish) >= auth.AeonMaxStandby {
@@ -289,14 +313,14 @@ func (p *aeonSessionPool) replenishAsync(client *http.Client, cfg auth.AeonAccou
 		}()
 		ctx, cancel := context.WithTimeout(context.Background(), time.Duration(auth.AeonRPCTimeoutMS)*time.Millisecond)
 		defer cancel()
-		tid, err := aeonPrewarm(ctx, client, cfg, model, dynamicTools)
+		thread, err := aeonPrewarm(ctx, client, cfg, model, tier, dynamicTools)
 		if err != nil {
 			return
 		}
 		p.mu.Lock()
 		defer p.mu.Unlock()
 		if len(p.standby) < auth.AeonMaxStandby {
-			p.standby = append(p.standby, aeonStandby{key: key, threadID: tid, createdAt: time.Now()})
+			p.standby = append(p.standby, aeonStandby{key: key, thread: thread, createdAt: time.Now()})
 		}
 	}()
 }
@@ -343,12 +367,13 @@ func aeonOverloadError() error {
 
 // AeonResponsesResult 是一次调用的结果，用于构造 Responses 响应体。
 type AeonResponsesResult struct {
-	Model      string
-	Text       string
-	ThreadID   string
-	TurnID     string
-	Usage      map[string]any
-	StatusCode int
+	Model             string
+	Text              string
+	ThreadID          string
+	TurnID            string
+	Usage             map[string]any
+	StatusCode        int
+	ActualServiceTier string
 	// ToolCalls 是本次调用要求客户端执行的工具；非空时本轮以工具调用结束。
 	ToolCalls     []aeonToolCallItem
 	previousTurns map[aeonDigest]bool
@@ -366,10 +391,10 @@ func executeAeonSingleTurn(ctx context.Context, client *http.Client, cfg auth.Ae
 		return nil, errors.New("aeon: empty prompt")
 	}
 	values := []any{map[string]any{"text": map[string]any{"text": prompt}}}
-	return executeAeonTurn(ctx, client, cfg, model, values, dynamicTools, nil, nil, onText)
+	return executeAeonTurn(ctx, client, cfg, model, "", values, dynamicTools, nil, nil, onText)
 }
 
-func executeAeonTurn(ctx context.Context, client *http.Client, cfg auth.AeonAccountConfig, model string, values, dynamicTools []any, kinds map[string]aeonToolKind, resume *aeonResume, onText func()) (_ *AeonResponsesResult, turnErr error) {
+func executeAeonTurn(ctx context.Context, client *http.Client, cfg auth.AeonAccountConfig, model, requestedTier string, values, dynamicTools []any, kinds map[string]aeonToolKind, resume *aeonResume, onText func()) (_ *AeonResponsesResult, turnErr error) {
 	ctx, cancel := context.WithTimeout(ctx, aeonTurnTimeout)
 	defer cancel()
 	method := aeonMethodPrewarm
@@ -396,7 +421,8 @@ func executeAeonTurn(ctx context.Context, client *http.Client, cfg auth.AeonAcco
 		model = cfg.DefaultModel
 	}
 
-	var threadID, turnID string
+	var threadID, turnID, actualTier string
+	wireTier := aeonWireServiceTier(requestedTier)
 	previousTurns := make(map[aeonDigest]bool)
 	if resume != nil {
 		maps.Copy(previousTurns, resume.park.completedTurns)
@@ -435,12 +461,13 @@ func executeAeonTurn(ctx context.Context, client *http.Client, cfg auth.AeonAcco
 		}
 	} else if resume != nil {
 		threadID, turnID = resume.park.thread, resume.park.turn
+		actualTier = resume.park.actualServiceTier // same running turn, not a new admission
 	} else {
-		var err error
-		threadID, _, err = globalAeonPool.take(ctx, client, cfg, model, dynamicTools)
+		thread, err := globalAeonPool.take(ctx, client, cfg, model, wireTier, dynamicTools)
 		if err != nil {
 			return nil, err
 		}
+		threadID, actualTier = thread.id, thread.confirmedTier
 	}
 
 	method = aeonMethodAttach
@@ -533,12 +560,25 @@ func executeAeonTurn(ctx context.Context, client *http.Client, cfg auth.AeonAcco
 				"values": values,
 			},
 		}
+		if wireTier != "" {
+			addReq["serviceTier"] = map[string]string{"string": wireTier}
+		} else if chat || aeonWireServiceTier(actualTier) != "" {
+			// Resume keeps the thread's old tier; clear it for a default turn.
+			// Also clear an unsolicited non-default Prewarm tier.
+			addReq["serviceTier"] = map[string]any{"null": struct{}{}}
+			actualTier = "" // clearing a tier is not confirmation
+		}
 		addRes, err := aeonCallUnary(ctx, client, cfg, aeonMethodAddMessage, addReq)
 		if err != nil {
 			return nil, err
 		}
 		// 同样：先把 map 序列化回 JSON 再取字段。
 		rawAdd, _ := json.Marshal(addRes)
+		if confirmed := aeonConfirmedTier(gjson.GetBytes(rawAdd, "turn.serviceTier")); confirmed != "" {
+			actualTier = confirmed
+		} else if confirmed := aeonConfirmedTier(gjson.GetBytes(rawAdd, "serviceTier")); confirmed != "" {
+			actualTier = confirmed
+		}
 		turnID = gjson.GetBytes(rawAdd, "turn.id").String()
 		if chat && turnID != "" && previousTurns[sha256.Sum256([]byte(turnID))] {
 			return nil, &AeonRPCError{Method: method, HTTPStatus: 502, Message: "ASB returned an already completed turn ID"}
@@ -567,7 +607,7 @@ func executeAeonTurn(ctx context.Context, client *http.Client, cfg auth.AeonAcco
 	}
 	method = aeonMethodAttach
 	admitted, bound = true, turnID != ""
-	result := &AeonResponsesResult{Model: model, ThreadID: threadID, TurnID: turnID, StatusCode: http.StatusOK}
+	result := &AeonResponsesResult{Model: model, ThreadID: threadID, TurnID: turnID, StatusCode: http.StatusOK, ActualServiceTier: actualTier}
 	result.previousTurns = previousTurns
 	result.seenRequests = make(map[string]bool)
 	result.seenText = make(map[aeonDigest]aeonTextPrefix)
@@ -750,6 +790,11 @@ func executeAeonTurn(ctx context.Context, client *http.Client, cfg auth.AeonAcco
 			} else if chat || event != "error" {
 				// Do not let an old text or terminal event claim an unbound turn.
 				continue
+			}
+		}
+		if (event == "turnStarted" || event == "turnCompleted") && id != "" && id == result.TurnID {
+			if confirmed := aeonConfirmedTier(params.Get("turn.serviceTier")); confirmed != "" {
+				result.ActualServiceTier = confirmed
 			}
 		}
 		switch event {

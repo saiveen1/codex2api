@@ -85,19 +85,47 @@ func TestAeonInputValuesRejectsWithoutPartialWireOrPayloadLeak(t *testing.T) {
 
 func TestAeonInputValuesLimits(t *testing.T) {
 	oversizedFile := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{'x'}, aeonInputMaxFile+1))
+	image := `{"type":"input_image","image_url":"data:image/png;base64,` + base64.StdEncoding.EncodeToString(aeonInputTestPNG(t, 0)) + `"}`
 	for _, tc := range []struct{ body, diagnostic string }{
 		{`{"input":[`, "invalid input JSON"},
 		{`{"input":[]}`, "no usable input"},
-		{`{"input":"` + strings.Repeat("a", aeonInputMaxText+1) + `"}`, "text limit"},
-		{`{"input":"` + strings.Repeat("<", aeonInputMaxText) + `"}`, "ASB message size limit"},
+		// HTML escaping increases the actual JSON size beyond the raw text size.
+		{`{"input":[` + image + `,"` + strings.Repeat("<", aeonInputMaxWire/6) + `",` + image + `]}`, "ASB message size limit"},
+		{`{"input":[` + strings.Repeat(image+`,`, aeonInputMaxImages) + image + `]}`, "too many input images"},
 		{`{"input":[{"type":"input_file","file_data":"` + oversizedFile + `"}]}`, "size limit"},
-		{`{"input":[` + strings.Repeat(`"a",`, aeonInputMaxParts) + `"a"]}`, "too many input"},
+		{`{"input":[` + strings.Repeat(`"a",`, maxResponsesInputItems) + `"a"]}`, "too many input"},
+		{`{"input":[{"role":"user","content":[` + strings.Repeat(`"a",`, maxResponsesInputItems) + `"a"]}]}`, "too many content part"},
 	} {
 		got, err := aeonInputValues([]byte(tc.body))
 		if got != nil || err == nil || !strings.Contains(err.Error(), tc.diagnostic) {
 			t.Fatalf("wanted no partial wire and a %q error; returned %d item(s), err=%v", tc.diagnostic, len(got), err)
 		}
 	}
+}
+
+func TestAeonFileInspectionAcrossFormerTextLimit(t *testing.T) {
+	data := bytes.Repeat([]byte{'f'}, aeonInputMaxFile)
+	part := `{"type":"input_file","file_data":"` + base64.StdEncoding.EncodeToString(data) + `"}`
+	request := func(count int) []byte {
+		return []byte(`{"input":[` + strings.TrimSuffix(strings.Repeat(part+",", count), ",") + `]}`)
+	}
+	inspected, err := aeonFileInspectionBody(request(5))
+	if err != nil || bytes.Count(inspected, data) != 5 {
+		t.Fatalf("inspection omitted a valid file: %v", err)
+	}
+	part = `{"type":"input_file","file_data":"eA=="}`
+	if out, err := aeonFileInspectionBody(request(aeonInputMaxFiles + 1)); err == nil || out != nil {
+		t.Fatal("inspection accepted too many files")
+	}
+}
+
+func TestAeonCompletedHistoryPreservesEscapedPayload(t *testing.T) {
+	body := []byte(` {"input":[{"type":"function_call","name":"look\"up","call_id":"x","arguments":"{\"html\":\"<hi>\"}"},{"type":"function_call_output","call_id":"x","output":[{"type":"input_text","text":"one\nline"}]},{"role":"user","content":"next?"}]}`)
+	out, err := aeonCompletedHistory(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertAeonInputWire(t, string(out), `[{"text":{"text":"[assistant]\n[Tool call look\"up] {\"html\":\"\u003chi\u003e\"}\n\n[tool]\n[Result of look\"up]\none\nline\n\nnext?"}}]`)
 }
 
 func assertAeonInputWire(t *testing.T, body, want string) {

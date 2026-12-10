@@ -1,12 +1,12 @@
 {
   "forceFast": {
     "label": "強制 Fast",
-    "hint": "僅影響傳送至官方 Codex 的模型請求。",
+    "hint": "適用於官方 Codex 與 Codex ASB 的模型請求。",
     "precedenceTitle": "強制 Fast 的覆寫優先順序",
     "passthrough": "透傳",
     "force": "強制",
     "precedence": "依序檢查 API Key → 實際選用帳號所屬的群組 → 帳號。選擇透傳就繼續檢查，遇到第一個強制就停止；任一所屬群組設為強制即命中。重試換帳號時會重新判斷。",
-    "override": "命中強制時，以 priority 覆寫用戶端與一般請求內容規則指定的服務等級。全部透傳時，不額外改寫等級，沿用既有行為。"
+    "override": "命中強制時向上游要求快速等級：一般 Codex 使用 priority，Codex ASB 使用 fast。全部透傳時，不額外改寫等級，沿用既有行為。"
   },
   "proxySubscriptions": {
     "title": "代理訂閱",

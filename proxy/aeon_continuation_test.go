@@ -20,6 +20,9 @@ import (
 
 func TestAeonParkedTurnRoundTrip(t *testing.T) {
 	const declaration = `{"type":"additional_tools","name":"functions","tools":[{"type":"custom","name":"apply_patch"}]}`
+	// Long client replays must remain verifiable without retaining one digest per item.
+	const repeated = 600
+	initialItems := strings.Repeat(`"prior",`, repeated) + `"hello",` + declaration + `,"world"`
 	pngURL := "data:image/png;base64," + base64.StdEncoding.EncodeToString(aeonInputTestPNG(t, 255))
 	const custom = `{"result":{"serverRequest":{"itemToolCall":{"id":{"integer":9007199254740993},"params":{"turnId":"T","callId":"same","namespace":"client_functions_2","tool":"apply_patch","arguments":{"input":"raw\ninput"}}}}}}`
 	const fn = `{"result":{"serverRequest":{"itemToolCall":{"id":{"string":"r2"},"params":{"turnId":"T","callId":"same","tool":"lookup","arguments":{"n":9007199254740993}}}}}}`
@@ -38,7 +41,7 @@ func TestAeonParkedTurnRoundTrip(t *testing.T) {
 			}
 			io.WriteString(w, `{"thread":{"id":"H"}}`)
 		case aeonMethodAddMessage:
-			if req.Get("input.values.0.text.text").String() != "hello\n\nworld" {
+			if req.Get("input.values.0.text.text").String() != strings.Repeat("prior\n\n", repeated)+"hello\n\nworld" {
 				t.Errorf("lost message or leaked declaration: %s", req.Raw)
 			}
 			adds.Add(1)
@@ -94,7 +97,7 @@ func TestAeonParkedTurnRoundTrip(t *testing.T) {
 		}
 		return raw
 	}
-	park := post([]byte(`{"model":"gpt-6.2-sol","input":["hello",`+declaration+`,"world"],"tools":[{"type":"function","name":"client_functions"},{"type":"function","name":"lookup"}]}`), 200)
+	park := post([]byte(`{"model":"gpt-6.2-sol","input":[`+initialItems+`],"tools":[{"type":"function","name":"client_functions"},{"type":"function","name":"lookup"}]}`), 200)
 	items := gjson.GetBytes(park, "output").Array()
 	if len(items) != 3 || items[0].Get("content.0.text").String() != "before" || items[1].Get("input").String() != "raw\ninput" || items[1].Get("type").String() != "custom_tool_call" || items[1].Get("name").String() != "apply_patch" || items[1].Get("namespace").String() != "functions" || items[2].Get("arguments").String() != `{"n":9007199254740993}` {
 		t.Fatalf("bad parked response %s", park)
@@ -119,11 +122,12 @@ func TestAeonParkedTurnRoundTrip(t *testing.T) {
 	if answers.Load() != 0 {
 		t.Fatal("rejected output reached server")
 	}
-	prefix := []string{`{"role":"user","content":"hello"}`, declaration, `"world"`}
+	prefix := []string{strings.Repeat(`"prior",`, repeated) + `{"role":"user","content":"hello"}`, declaration, `"world"`}
 	for _, it := range items {
 		prefix = append(prefix, it.Raw)
 	}
 	body := []byte(fmt.Sprintf(`{"previous_response_id":%q,"input":[%s,%s]}`, gjson.GetBytes(park, "id").String(), strings.Join(prefix, ","), outputs))
+	post([]byte(strings.Replace(string(body), `"prior"`, `"edited"`, 1)), 400)
 	post([]byte(strings.Replace(string(body), `"name":"functions"`, `"name":"other"`, 1)), 400)
 	post(body, http.StatusBadGateway)
 	if answers.Load() != 0 || attaches.Load() != 2 {

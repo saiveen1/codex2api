@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/codex2api/database"
+	"github.com/codex2api/security"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
 )
@@ -401,7 +402,11 @@ func TestAeonFileResolvedExpansionLimits(t *testing.T) {
 	}
 	prefix := `{"input":[` + parts[0] + `],"metadata":"`
 	suffix := `"}`
-	body := prefix + strings.Repeat("x", aeonInputMaxBody-len(prefix)-len(suffix)) + suffix
+	// The expanded body is checked against the configured gateway budget.
+	previousLimit := security.MaxRequestBodySize
+	security.MaxRequestBodySize = 2 << 20
+	t.Cleanup(func() { security.MaxRequestBodySize = previousLimit })
+	body := prefix + strings.Repeat("x", security.MaxRequestBodySize-len(prefix)-len(suffix)) + suffix
 	if out, err := s.resolve(1, []byte(body)); err != errAeonFileExpansion || out != nil {
 		t.Fatalf("oversized expanded body: got %v", err)
 	}

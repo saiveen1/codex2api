@@ -16,16 +16,15 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/codex2api/proxy/internal/jsonbody"
+	"github.com/codex2api/security"
 	"github.com/tidwall/gjson"
 	_ "golang.org/x/image/webp"
 )
 
 const (
-	aeonInputMaxBody = 8 << 20
-	// The reference client reserves 256 KiB of ASB's 4 MiB request budget for the envelope.
+	// Only messages containing images are subject to the ASB forwarding limit.
 	aeonInputMaxWire   = (4 << 20) - (256 << 10)
-	aeonInputMaxText   = 1 << 20
-	aeonInputMaxParts  = 1024
 	aeonInputMaxImages = 16
 	aeonInputMaxImage  = 2 << 20
 	aeonInputMaxPixels = 16_000_000 // across all images; each is limited to half this
@@ -38,13 +37,13 @@ const (
 // preserve the order of text and images. Tool continuation happens before this
 // conversion. On failure, return no partial input and do not expose payloads.
 func aeonInputValues(body []byte) ([]any, error) {
-	if len(body) > aeonInputMaxBody {
+	if len(body) > security.MaxRequestBodySize {
 		return nil, errors.New("aeon: request body exceeds input limit")
 	}
 	if !utf8.Valid(body) || !json.Valid(body) {
 		return nil, errors.New("aeon: invalid input JSON")
 	}
-	root := gjson.ParseBytes(body)
+	root := jsonbody.View(body)
 	if !root.IsObject() {
 		return nil, errors.New("aeon: request must be an object")
 	}
@@ -53,16 +52,12 @@ func aeonInputValues(body []byte) ([]any, error) {
 		if instructions.Type != gjson.String {
 			return nil, errors.New("aeon: instructions must be text")
 		}
-		if err := b.text(instructions.String(), ""); err != nil {
-			return nil, err
-		}
+		b.text(instructions.String(), "")
 	}
 	input := root.Get("input")
 	switch {
 	case input.Type == gjson.String:
-		if err := b.text(input.String(), "\n\n"); err != nil {
-			return nil, err
-		}
+		b.text(input.String(), "\n\n")
 	case input.IsArray():
 		if err := aeonEachInput(input, "input item", b.item); err != nil {
 			return nil, err
@@ -75,9 +70,16 @@ func aeonInputValues(body []byte) ([]any, error) {
 	if len(b.values) == 0 || (!b.hasText && b.images == 0) {
 		return nil, errors.New("aeon: request contains no usable input")
 	}
-	wire, err := json.Marshal(b.values)
-	if err != nil || len(wire) > aeonInputMaxWire {
-		return nil, errors.New("aeon: input exceeds ASB message size limit")
+	if b.images > 0 {
+		// Reject rather than silently dropping any image. Escaping may increase
+		// the size, but can never shrink it below the unescaped content size.
+		if b.imageBytes+b.textBytes > aeonInputMaxWire {
+			return nil, errors.New("aeon: image input exceeds ASB message size limit")
+		}
+		wire, err := json.Marshal(b.values)
+		if err != nil || len(wire) > aeonInputMaxWire {
+			return nil, errors.New("aeon: image input exceeds ASB message size limit")
+		}
 	}
 	return b.values, nil
 }
@@ -86,6 +88,12 @@ func aeonEachInput(array gjson.Result, label string, consume func(gjson.Result) 
 	var err error
 	i := 0
 	array.ForEach(func(_, value gjson.Result) bool {
+		// Bound each array independently, without counting a message and its
+		// content against one transcript-wide part limit.
+		if i >= maxResponsesInputItems {
+			err = fmt.Errorf("aeon: too many %s entries", label)
+			return false
+		}
 		if cause := consume(value); cause != nil {
 			err = fmt.Errorf("%s %d: %w", label, i, cause)
 			return false
@@ -97,27 +105,24 @@ func aeonEachInput(array gjson.Result, label string, consume func(gjson.Result) 
 }
 
 type aeonInputBuilder struct {
-	values                          []any
-	pending                         strings.Builder
-	textBytes, parts, images, files int
-	pixels                          int64
-	hasText                         bool
+	values                []any
+	pending               strings.Builder
+	textBytes, imageBytes int
+	images, files         int
+	pixels                int64
+	hasText               bool
 }
 
-func (b *aeonInputBuilder) text(text, sep string) error {
+func (b *aeonInputBuilder) text(text, sep string) {
 	if text == "" {
-		return nil
+		return
 	}
 	if b.pending.Len() == 0 {
 		sep = ""
 	}
-	if b.textBytes+len(sep)+len(text) > aeonInputMaxText {
-		return errors.New("aeon: input exceeds text limit")
-	}
 	b.textBytes += len(sep) + len(text)
 	b.pending.WriteString(sep)
 	b.pending.WriteString(text)
-	return nil
 }
 
 func (b *aeonInputBuilder) flush() {
@@ -129,18 +134,7 @@ func (b *aeonInputBuilder) flush() {
 	}
 }
 
-func (b *aeonInputBuilder) count() error {
-	b.parts++
-	if b.parts > aeonInputMaxParts {
-		return errors.New("aeon: too many input items or content parts")
-	}
-	return nil
-}
-
 func (b *aeonInputBuilder) item(item gjson.Result) error {
-	if err := b.count(); err != nil {
-		return err
-	}
 	if item.IsObject() {
 		typ, role := item.Get("type"), item.Get("role")
 		switch {
@@ -175,12 +169,7 @@ func (b *aeonInputBuilder) content(content gjson.Result, label string) error {
 	case content.Type == gjson.String:
 		return turn.text(content.String())
 	case content.IsArray():
-		return aeonEachInput(content, "content part", func(part gjson.Result) error {
-			if err := b.count(); err != nil {
-				return err
-			}
-			return turn.part(part)
-		})
+		return aeonEachInput(content, "content part", turn.part)
 	case content.Type == gjson.Null:
 		return nil // empty historical messages carry no content
 	default:
@@ -201,11 +190,15 @@ func (t *aeonInputTurn) text(text string) error {
 	if t.first {
 		t.first = false
 		if t.label != "" {
-			text = t.label + "\n" + text
+			t.b.text(t.label, "\n\n")
+			t.b.text(text, "\n")
+		} else {
+			t.b.text(text, "\n\n")
 		}
-		return t.b.text(text, "\n\n")
+	} else {
+		t.b.text(text, "\n")
 	}
-	return t.b.text(text, "\n")
+	return nil
 }
 
 func (t *aeonInputTurn) part(part gjson.Result) error {
@@ -272,6 +265,10 @@ func (t *aeonInputTurn) image(part gjson.Result) error {
 	if err != nil {
 		return err
 	}
+	b.imageBytes += len("data:;base64,") + len(media) + base64.StdEncoding.EncodedLen(len(data))
+	if b.imageBytes+b.textBytes > aeonInputMaxWire {
+		return errors.New("aeon: image input exceeds ASB message size limit")
+	}
 	cfg, format, err := image.DecodeConfig(bytes.NewReader(data))
 	if err != nil || "image/"+format != media || cfg.Width <= 0 || cfg.Height <= 0 || cfg.Width > 4096 || cfg.Height > 4096 {
 		return errors.New("aeon: invalid image, mismatched MIME type, or dimensions exceed limit")
@@ -284,9 +281,7 @@ func (t *aeonInputTurn) image(part gjson.Result) error {
 		return errors.New("aeon: corrupt image data")
 	}
 	if t.first && t.label != "" {
-		if err := b.text(t.label, "\n\n"); err != nil {
-			return err
-		}
+		b.text(t.label, "\n\n")
 	}
 	t.first = false
 	b.flush()

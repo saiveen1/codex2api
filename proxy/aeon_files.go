@@ -19,6 +19,8 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/codex2api/proxy/internal/jsonbody"
+	"github.com/codex2api/security"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
 )
@@ -382,16 +384,15 @@ func resolveAeonFileIDs(owner int64, body []byte) ([]byte, error) {
 }
 
 func (s *aeonFileStore) resolve(owner int64, body []byte) ([]byte, error) {
-	if len(body) > aeonInputMaxBody {
+	if len(body) > security.MaxRequestBodySize {
 		return nil, errAeonFileExpansion
 	}
 	if !utf8.Valid(body) || !json.Valid(body) {
 		return nil, errors.New("aeon: invalid input JSON")
 	}
-	raw := string(body)
-	trimmed := strings.TrimLeft(raw, " \r\n\t")
-	root := gjson.Parse(trimmed)
-	root.Index = len(raw) - len(trimmed)
+	trimmed := bytes.TrimLeft(body, " \r\n\t")
+	root := jsonbody.View(trimmed)
+	root.Index = len(body) - len(trimmed)
 	if !root.IsObject() {
 		return nil, errors.New("aeon: request must be an object")
 	}
@@ -498,34 +499,41 @@ func (s *aeonFileStore) resolve(owner int64, body []byte) ([]byte, error) {
 		return nil, err
 	}
 
-	// Lock-free assembly from the immutable snapshot. The encoded attachments
-	// and the complete rewritten request both have independent size bounds.
-	var encodedBytes int
+	// Images stay encoded on the ASB wire; text files do not. All rewritten
+	// attachments still have to fit the shared request-body budget.
+	var imageBytes int
 	for i, f := range stored {
 		if refs[i].image != strings.HasPrefix(f.media, "image/") {
 			return nil, errors.New("aeon: use input_image for uploaded images and input_file for uploaded text or source code")
 		}
-		encodedBytes += len(f.media) + len("data:;base64,") + base64.StdEncoding.EncodedLen(len(f.data))
-		if encodedBytes > aeonInputMaxWire {
-			return nil, errAeonFileExpansion
+		if refs[i].image {
+			imageBytes += len(f.media) + len("data:;base64,") + base64.StdEncoding.EncodedLen(len(f.data))
+			if imageBytes > aeonInputMaxWire {
+				return nil, errAeonFileExpansion
+			}
 		}
 	}
-	out := make([]byte, 0, len(body))
+	parts := make([][]byte, len(refs))
 	end, outputSize := 0, len(body)
 	for i, ref := range refs {
 		start := ref.part.Index
 		partEnd := start + len(ref.part.Raw)
-		if start < end || partEnd > len(body) || raw[start:partEnd] != ref.part.Raw {
+		if start < end || partEnd > len(body) || string(body[start:partEnd]) != ref.part.Raw {
 			return nil, errors.New("aeon: could not locate attachment in input JSON")
 		}
-		part := ref.inline(stored[i])
-		outputSize += len(part) - len(ref.part.Raw)
-		if outputSize > aeonInputMaxBody {
-			return nil, errAeonFileExpansion
-		}
-		out = append(out, body[end:start]...)
-		out = append(out, part...)
+		parts[i] = ref.inline(stored[i])
+		outputSize += len(parts[i]) - len(ref.part.Raw)
 		end = partEnd
+	}
+	if outputSize > security.MaxRequestBodySize {
+		return nil, errAeonFileExpansion
+	}
+	out := make([]byte, 0, outputSize)
+	end = 0
+	for i, ref := range refs {
+		out = append(out, body[end:ref.part.Index]...)
+		out = append(out, parts[i]...)
+		end = ref.part.Index + len(ref.part.Raw)
 	}
 	return append(out, body[end:]...), nil
 }

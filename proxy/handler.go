@@ -4334,6 +4334,7 @@ func (h *Handler) Responses(c *gin.Context) {
 	switch upstreamChannel {
 	case database.UpstreamChannelAeon:
 		rules["model"] = append(rules["model"], api.ModelValidator(AeonVisibleModelIDs))
+		delete(rules, "service_tier") // ASB normalizes tier aliases and accepts explicit null.
 	case database.UpstreamChannelGrok:
 		// grok 渠道 Key 的模型由 Grok 上游校验，跳过网关侧模型白名单。
 	case database.UpstreamChannelAntigravity:
@@ -4387,7 +4388,9 @@ func (h *Handler) Responses(c *gin.Context) {
 		return
 	}
 
-	rawBody = normalizeServiceTierField(rawBody)
+	if !useAeon {
+		rawBody = normalizeServiceTierField(rawBody)
+	}
 	if err := ValidateResponsesFunctionNames(rawBody); err != nil {
 		api.SendError(c, api.NewAPIError(api.ErrCodeInvalidParameter, err.Error(), api.ErrorTypeInvalidRequest))
 		return
@@ -4408,9 +4411,12 @@ func (h *Handler) Responses(c *gin.Context) {
 	quotaFailover := false
 	ruleIdentity := h.payloadRuleIdentity(c)
 	reasoningEffort := extractReasoningEffort(rawBody)
-	clientTier := extractServiceTier(rawBody)
-	if clientTier != "" {
-		c.Set("x-service-tier", resolveServiceTier("", clientTier))
+	var clientTier string
+	if !useAeon {
+		clientTier = extractServiceTier(rawBody)
+		if clientTier != "" {
+			c.Set("x-service-tier", resolveServiceTier("", clientTier))
+		}
 	}
 
 	validateDone := time.Now()
@@ -4818,6 +4824,7 @@ func (h *Handler) Responses(c *gin.Context) {
 			if useAeon {
 				upstreamEndpoint = account.AeonConfig().GRPCURL
 				upstreamBody = rawBody
+				serviceTier = h.aeonRequestedServiceTier(c, account, rawBody)
 			} else if account.IsAntigravityAPI() {
 				// Antigravity exposes only native public model IDs. Account-level
 				// OpenAI aliases are deliberately ignored so the adapter receives
@@ -4843,7 +4850,7 @@ func (h *Handler) Responses(c *gin.Context) {
 					return resp, err
 				}
 				if useAeon {
-					return executeAeonResponsesRequest(withAeonOwner(upstreamCtx, apiKeyID), account, upstreamBody, proxyURL, ttftGuard.MarkFirstToken)
+					return executeAeonResponsesRequestForTier(withAeonOwner(upstreamCtx, apiKeyID), account, upstreamBody, proxyURL, serviceTier, ttftGuard.MarkFirstToken)
 				}
 				return ExecuteRelayStyleProtocolRequest(upstreamCtx, account, GrokProtocolResponses, rawBody, upstreamBody, proxyURL, downstreamHeaders)
 			})
@@ -4860,6 +4867,14 @@ func (h *Handler) Responses(c *gin.Context) {
 				stopTTFTGuard()
 				if timedOut {
 					reqErr = firstTokenTimeoutError(currentFirstTokenTimeout())
+				}
+				if useAeon {
+					// The ASB turn may already be admitted when the HTTP wrapper fails.
+					h.store.Release(account)
+					if !isStream || !writeCommittedResponsesRetryError(c, continuousRetryRequestErrorMessage(reqErr)) {
+						ErrorToGinResponse(c, reqErr)
+					}
+					return
 				}
 				kind := classifyTransportFailure(reqErr)
 				if wsHTTPFallback.ForceHTTP() {
@@ -4943,12 +4958,14 @@ func (h *Handler) Responses(c *gin.Context) {
 				if useAeon {
 					// An ASB error does not establish normal Codex health or quota.
 					h.store.Release(account)
-					h.logUsageForRequest(c, &database.UsageLogInput{
+					entry := &database.UsageLogInput{
 						AccountID: account.ID(), Model: logModel, EffectiveModel: attemptLogEffectiveModel,
 						Endpoint: "/v1/responses", InboundEndpoint: "/v1/responses", UpstreamEndpoint: upstreamEndpoint,
 						StatusCode: resp.StatusCode, DurationMs: durationMs, Stream: isStream, AttemptIndex: attempt + 1,
 						ErrorMessage: usageLogErrorMessage(resp.StatusCode, errBody), UpstreamErrorKind: firstGJSONString(errBody, "error.code"),
-					})
+					}
+					recordAeonUsageTiers(c, entry, resp)
+					h.logUsageForRequest(c, entry)
 					if !isStream || !writeCommittedResponsesRetryError(c, usageLogErrorMessage(resp.StatusCode, errBody)) {
 						h.sendFinalUpstreamError(c, resp.StatusCode, errBody)
 					}
@@ -5477,7 +5494,7 @@ func (h *Handler) Responses(c *gin.Context) {
 				wsHTTPFallback.LogHTTPAttemptCompletion("/v1/responses", account.ID(), attempt+1, totalDuration, firstTokenMs, outcome.logStatusCode)
 			}
 			downstreamWrote := streamAttempt.downstreamWrote(wroteAnyBody)
-			if shouldTransparentRetryStreamWithBudgets(outcome, &generalRetries, &rateLimitRetries, maxRetries, attemptMaxRateLimitRetries, downstreamWrote, c.Request.Context().Err(), writeErr, continuousRetryPolicy) {
+			if !useAeon && shouldTransparentRetryStreamWithBudgets(outcome, &generalRetries, &rateLimitRetries, maxRetries, attemptMaxRateLimitRetries, downstreamWrote, c.Request.Context().Err(), writeErr, continuousRetryPolicy) {
 				rememberContinuousRetryStreamFailure(c.Request.Context(), outcome, terminalFailurePayload)
 				_ = streamAttempt.Close()
 				clearNewAPIUpstreamCyberPolicyDecision(c)
@@ -5629,6 +5646,9 @@ func (h *Handler) Responses(c *gin.Context) {
 				BillingServiceTier:     usageTiers.BillingServiceTier,
 				PromptPolicyIncidentID: promptPolicyIncidentID,
 				AttemptIndex:           attempt + 1,
+			}
+			if useAeon {
+				recordAeonUsageTiers(c, logInput, resp)
 			}
 			if outcome.logStatusCode != http.StatusOK {
 				logInput.ErrorMessage = usageLogFailureMessage(outcome.logStatusCode, outcome.failureMessage)
@@ -7637,12 +7657,14 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 
 	if isAeonRequest(c) {
 		const chatEndpoint = "/v1/chat/completions"
-		if len(rawBody) > aeonInputMaxBody {
+		if len(rawBody) > security.MaxRequestBodySize {
 			writeOpenAICodedError(c, http.StatusRequestEntityTooLarge, "invalid_request", "ASB request exceeds the input limit")
 			return
 		}
 		validator := api.NewValidator(rawBody)
-		if !validator.ValidateRequest(api.ChatCompletionValidationRules()).Valid {
+		rules := api.ChatCompletionValidationRules()
+		delete(rules, "service_tier") // ASB normalizes tier aliases and accepts explicit null.
+		if !validator.ValidateRequest(rules).Valid {
 			api.SendError(c, validator.ToAPIError())
 			return
 		}
@@ -7653,7 +7675,7 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 			writeOpenAICodedError(c, http.StatusBadRequest, "invalid_request", "Invalid ASB model")
 			return
 		}
-		for _, field := range []string{"model", "stream", "store", "tools", "tool_choice", "parallel_tool_calls", "response_format", "stream_options", "include"} {
+		for _, field := range []string{"model", "stream", "store", "tools", "tool_choice", "parallel_tool_calls", "response_format", "stream_options", "include", "service_tier", "serviceTier", "speed"} {
 			if rejectDuplicateJSONField(c, rawBody, field) {
 				return
 			}
@@ -7661,7 +7683,7 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 		var unsupported bool
 		root.ForEach(func(key, value gjson.Result) bool {
 			switch key.String() {
-			case "model", "messages", "stream", "tools", "tool_choice", "parallel_tool_calls", "n":
+			case "model", "messages", "stream", "tools", "tool_choice", "parallel_tool_calls", "n", "service_tier", "serviceTier", "speed":
 				return true
 			case "include":
 				// Only forward the hosted search extension; do not expose other Responses includes in Chat.
@@ -7695,10 +7717,6 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 		// translator flattens tool output arrays and may remove malformed history;
 		// neither is suitable for a parked ASB turn.
 		messages := root.Get("messages").Array()
-		if len(messages) > aeonInputMaxParts {
-			writeOpenAICodedError(c, http.StatusBadRequest, "invalid_request", "Too many ASB messages")
-			return
-		}
 		lowerMessage := func(msg gjson.Result) (json.RawMessage, error) {
 			if !aeonOnlyFields(msg, "role", "content", "tool_calls", "tool_call_id") {
 				return nil, errors.New("Unsupported ASB Chat message field")
@@ -7712,7 +7730,7 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 			if content.Type == gjson.String || content.Type == gjson.Null {
 				return json.RawMessage(msg.Raw), nil
 			}
-			if !content.IsArray() || content.Get("#").Int() > aeonInputMaxParts {
+			if !content.IsArray() || content.Get("#").Int() > maxResponsesInputItems {
 				return nil, errors.New("ASB Chat content must be text or a bounded array of content parts")
 			}
 			parts := make([]json.RawMessage, 0, len(content.Array()))
@@ -8017,7 +8035,8 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 			return
 		}
 		// One executor call; no Codex transport fallback, retry or cooldown.
-		resp, err := executeAeonResponsesRequest(ctx, account, upstreamBody, proxyURL, func() {
+		tier := h.aeonRequestedServiceTier(c, account, rawBody)
+		resp, err := executeAeonResponsesRequestForTier(ctx, account, upstreamBody, proxyURL, tier, func() {
 			entry.FirstTokenMs = int(time.Since(start).Milliseconds())
 			noteUpstreamFirstToken(c)
 		})
@@ -8026,6 +8045,7 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 			return
 		}
 		defer resp.Body.Close()
+		recordAeonUsageTiers(c, &entry, resp)
 		markPinnedUpstreamResponse(c, resp)
 		if resp.StatusCode != http.StatusOK {
 			body, err := readUpstreamErrorBody(ctx, resp.Body)
@@ -8120,7 +8140,7 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 				}
 			}
 			usage = extractUsageFromResult(response.Get("usage"))
-			c.Data(http.StatusOK, "application/json", BuildCompactChatResponse(chunkID, logModel, response.Get("created_at").Int(), text.String(), "", toolCalls, usage, "", ""))
+			c.Data(http.StatusOK, "application/json", BuildCompactChatResponse(chunkID, logModel, response.Get("created_at").Int(), text.String(), "", toolCalls, usage, "", entry.ActualServiceTier))
 		}
 		entry.StatusCode = http.StatusOK
 		if usage != nil {

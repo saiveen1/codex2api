@@ -2066,7 +2066,7 @@ func (h *Handler) Messages(c *gin.Context) {
 // between Codex's media/tool conventions and ASB's same-turn tool replies.
 func prepareAeonMessages(rawBody []byte, model string) ([]byte, error) {
 	root := gjson.ParseBytes(rawBody)
-	if len(rawBody) > aeonInputMaxBody || root.Get("model").Type != gjson.String || !root.Get("messages").IsArray() || root.Get("messages.#").Int() == 0 {
+	if len(rawBody) > security.MaxRequestBodySize || root.Get("model").Type != gjson.String || !root.Get("messages").IsArray() || root.Get("messages.#").Int() == 0 {
 		return nil, errors.New("ASB Messages requires a model and a nonempty messages array within the input size limit")
 	}
 	for _, field := range []string{"mcp_servers", "container", "context_management", "access_programs", "output_config.format", "output_format"} {
@@ -2345,7 +2345,8 @@ func (h *Handler) serveAeonMessages(c *gin.Context, rawBody []byte, model string
 	}()
 	upstreamCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	resp, err := executeAeonResponsesRequest(withAeonOwner(upstreamCtx, apiKeyID), account, body, proxyURL, func() {
+	tier := h.aeonRequestedServiceTier(c, account, rawBody)
+	resp, err := executeAeonResponsesRequestForTier(withAeonOwner(upstreamCtx, apiKeyID), account, body, proxyURL, tier, func() {
 		usageLog.FirstTokenMs = int(time.Since(start).Milliseconds())
 		noteUpstreamFirstToken(c)
 	})
@@ -2357,6 +2358,7 @@ func (h *Handler) serveAeonMessages(c *gin.Context, rawBody []byte, model string
 		return
 	}
 	defer resp.Body.Close()
+	recordAeonUsageTiers(c, usageLog, resp)
 	markPinnedUpstreamResponse(c, resp)
 	if resp.StatusCode != http.StatusOK {
 		errBody, _ := readUpstreamErrorBody(ctx, resp.Body)

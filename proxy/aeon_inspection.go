@@ -2,6 +2,8 @@ package proxy
 
 import (
 	"fmt"
+
+	"github.com/codex2api/proxy/internal/jsonbody"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 )
@@ -10,7 +12,7 @@ import (
 // ingress and the actual executor payload untouched. Never traverse tool args.
 func aeonFileInspectionBody(body []byte) ([]byte, error) {
 	out := body
-	count, total := 0, 0
+	count := 0
 	visit := func(p gjson.Result, path string, top bool) error {
 		kind := p.Get("type").String()
 		if kind != "input_file" && kind != "file" {
@@ -26,10 +28,6 @@ func aeonFileInspectionBody(body []byte) ([]byte, error) {
 			return err
 		}
 		text := b.pending.String()
-		total += len(text)
-		if total > aeonInputMaxText {
-			return errAeonFileExpansion
-		}
 		var v any = map[string]any{"type": "input_text", "text": text}
 		if top {
 			v = map[string]any{"role": "user", "content": []any{v}}
@@ -38,7 +36,7 @@ func aeonFileInspectionBody(body []byte) ([]byte, error) {
 		out, err = sjson.SetBytes(out, path, v)
 		return err
 	}
-	in := gjson.GetBytes(body, "input")
+	in := jsonbody.GetView(body, "input")
 	if !in.IsArray() {
 		return body, nil
 	}

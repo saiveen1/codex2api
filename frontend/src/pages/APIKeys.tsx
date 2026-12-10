@@ -53,7 +53,7 @@ import type {
 import { canStartAPIKeyBulkReset } from "../lib/apiKeyOperationState";
 import { canResetAPIKeyWeeklyQuota } from "../lib/apiKeyQuota";
 import { createUUID } from "../lib/uuid";
-import { supportsChatGPTLive } from "../lib/apiKeyLive";
+import { supportsChatGPTLive, supportsForceFast } from "../lib/apiKeyLive";
 import {
   modelRequestLimitsFromAPIKey,
   modelRequestLimitsToPayload,
@@ -2557,7 +2557,7 @@ export default function APIKeys() {
                 }
               />
             ) : null}
-            {supportsChatGPTLive(createForm.limits.upstreamChannel) ? (
+            {supportsForceFast(createForm.limits.upstreamChannel) ? (
               <ForceFastField
                 force={createForm.limits.forceFast}
                 onChange={(forceFast) => updateCreateForm({ limits: { ...createForm.limits, forceFast } })}
@@ -2879,7 +2879,7 @@ export default function APIKeys() {
                             }
                           />
                         ) : null}
-                        {supportsChatGPTLive(editForm.limits.upstreamChannel) ? (
+                        {supportsForceFast(editForm.limits.upstreamChannel) ? (
                           <ForceFastField
                             force={editForm.limits.forceFast}
                             onChange={(forceFast) =>

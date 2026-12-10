@@ -2,3 +2,7 @@
 export function supportsChatGPTLive(channel: string): boolean {
   return channel === "auto" || channel === "codex";
 }
+
+export function supportsForceFast(channel: string): boolean {
+  return channel === "auto" || channel === "codex" || channel === "aeon";
+}

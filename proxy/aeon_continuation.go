@@ -6,12 +6,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"slices"
 	"strings"
 	"sync"
 	"time"
 	"unicode/utf8"
 
+	"github.com/codex2api/proxy/internal/jsonbody"
+	"github.com/codex2api/security"
 	"github.com/tidwall/gjson"
 )
 
@@ -89,12 +90,13 @@ func (p aeonTextPrefix) suffix(id string, full []byte, snapshot bool) ([]byte, e
 type aeonParked struct {
 	owner, account                  int64
 	thread, turn, model             string
+	requestedServiceTier            string
+	actualServiceTier               string
 	credential                      string // one-way fingerprint, never the token
 	tools, instructions, additional aeonDigest
 	completedTurns                  map[aeonDigest]bool
 	kinds                           map[string]aeonToolKind
-	history                         []aeonDigest
-	lastItems                       int
+	history, lastOutput             aeonHistoryDigest
 	calls                           []aeonPendingCall
 	seenRequests                    map[string]bool
 	seenText                        map[aeonDigest]aeonTextPrefix
@@ -286,7 +288,7 @@ func (s *aeonParkSlot) park(id string, p *aeonParked) error {
 	if p.owner == 0 || p.account <= 0 {
 		return errors.New("ASB tools require a key owner and stable account")
 	}
-	if len(p.history) > aeonMaxChainItems || len(p.seenRequests) > aeonMaxChainCalls || len(p.seenText) > aeonMaxChainItems || len(p.thread) > 256 || len(p.turn) > 256 || len(p.model) > 256 {
+	if len(p.seenRequests) > aeonMaxChainCalls || len(p.seenText) > aeonMaxChainItems || len(p.thread) > 256 || len(p.turn) > 256 || len(p.model) > 256 {
 		return errors.New("ASB tool continuation exceeded its limit")
 	}
 	aeonParkStore.Lock()
@@ -403,13 +405,17 @@ func aeonContinuationAccount(owner int64, body []byte) (int64, error) {
 }
 
 func aeonLookupContinuation(owner int64, body []byte, claimAccount int64, credential string) (*aeonResume, error) {
-	if len(body) > aeonInputMaxBody || !utf8.Valid(body) || !json.Valid(body) {
+	return aeonLookupContinuationForTier(owner, body, claimAccount, credential, "")
+}
+
+func aeonLookupContinuationForTier(owner int64, body []byte, claimAccount int64, credential, requestedTier string) (*aeonResume, error) {
+	if len(body) > security.MaxRequestBodySize || !utf8.Valid(body) || !json.Valid(body) {
 		return nil, errors.New("invalid or oversized ASB request")
 	}
-	root := gjson.ParseBytes(body)
+	root := jsonbody.View(body)
 	prev := root.Get("previous_response_id")
 	input := root.Get("input")
-	if input.IsArray() && input.Get("#").Int() > aeonInputMaxParts {
+	if input.IsArray() && input.Get("#").Int() > maxResponsesInputItems {
 		return nil, errors.New("too many ASB input items")
 	}
 	if prev.Type == gjson.String && strings.HasPrefix(prev.String(), aeonChatPrefix) {
@@ -418,24 +424,24 @@ func aeonLookupContinuation(owner int64, body []byte, claimAccount int64, creden
 	if aeonIsNewTranscript(body) {
 		return nil, nil
 	}
-	var items []gjson.Result
 	wanted := prev.Exists() && prev.Type != gjson.Null
-	if input.IsArray() {
+	if !wanted && input.IsArray() {
 		input.ForEach(func(_, it gjson.Result) bool {
-			if len(items) <= aeonMaxChainItems {
-				items = append(items, it)
-			}
 			switch it.Get("type").String() {
 			case "function_call", "custom_tool_call", "function_call_output", "custom_tool_call_output":
 				wanted = true
 			}
-			return !wanted || len(items) <= aeonMaxChainItems
+			return !wanted
 		})
 	}
 	if !wanted {
 		return nil, nil
 	}
-	if owner == 0 || len(items) == 0 || len(items) > aeonMaxChainItems || !aeonOutputKind(items[len(items)-1].Get("type").String()) {
+	var items []gjson.Result
+	if input.IsArray() {
+		items = input.Array()
+	}
+	if owner == 0 || len(items) == 0 || !aeonOutputKind(items[len(items)-1].Get("type").String()) {
 		return nil, errAeonContinuation
 	}
 	if prev.Exists() && prev.Type != gjson.Null && (prev.Type != gjson.String || prev.String() == "") {
@@ -478,16 +484,21 @@ func aeonLookupContinuation(owner int64, body []byte, claimAccount int64, creden
 	if i := root.Get("instructions"); i.Exists() && aeonDigestJSON(i.Raw, false) != p.instructions {
 		return nil, errors.New("ASB continuation cannot change instructions")
 	}
+	// RespondServerRequest resumes an already admitted turn and cannot change
+	// its tier. Reject conflicts before checkout so the tool reply can be fixed.
+	if requestedTier != "" && aeonWireServiceTier(requestedTier) != aeonWireServiceTier(p.requestedServiceTier) {
+		return nil, errors.New("ASB tool continuation cannot change the service tier of an already admitted turn")
+	}
 	cut := len(items) - len(p.calls)
 	if cut > 0 {
-		if cut != len(p.history) && cut != p.lastItems {
+		if cut != p.history.count && cut != p.lastOutput.count {
 			return nil, errAeonContinuation
 		}
-		prefix := make([]aeonDigest, cut)
-		for i, it := range items[:cut] {
-			prefix[i] = aeonDigestJSON(it.Raw, true)
+		var prefix aeonHistoryDigest
+		for _, it := range items[:cut] {
+			prefix.add(aeonDigestJSON(it.Raw, true))
 		}
-		if !slices.Equal(prefix, p.history) && !slices.Equal(prefix, p.history[len(p.history)-p.lastItems:]) {
+		if prefix != p.history && prefix != p.lastOutput {
 			return nil, errors.New("ASB continuation history does not match the parked turn")
 		}
 	}

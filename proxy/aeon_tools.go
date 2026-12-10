@@ -10,8 +10,9 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/codex2api/proxy/internal/jsonbody"
+	"github.com/codex2api/security"
 	"github.com/tidwall/gjson"
-	"github.com/tidwall/sjson"
 )
 
 // cloudBuiltinToolNames 是 Cloud aeon_child 线程自带、会抢占同名客户端工具的工具名。
@@ -350,10 +351,10 @@ func (p *aeonToolPlan) additional(t gjson.Result) error {
 }
 
 func aeonPlanTools(body []byte) (*aeonToolPlan, error) {
-	if len(body) > aeonInputMaxBody {
+	if len(body) > security.MaxRequestBodySize {
 		return nil, fmt.Errorf("oversized ASB request")
 	}
-	root := gjson.ParseBytes(body)
+	root := jsonbody.View(body)
 	if root.Get("additional_tools").Exists() {
 		return nil, fmt.Errorf("ASB additional_tools must be an input item")
 	}
@@ -369,7 +370,9 @@ func aeonPlanTools(body []byte) (*aeonToolPlan, error) {
 		return nil, fmt.Errorf("oversized ASB tools declaration")
 	}
 	if tools.Exists() {
-		if err := p.addList(tools, true); err != nil {
+		// The plan escapes this call; own only the bounded declaration, not
+		// the full request backing the read-only view.
+		if err := p.addList(gjson.Parse(strings.Clone(tools.Raw)), true); err != nil {
 			return nil, err
 		}
 	}
@@ -389,7 +392,7 @@ func aeonPlanTools(body []byte) (*aeonToolPlan, error) {
 					return false
 				}
 				p.hasAdditional = true
-				err = p.additional(it)
+				err = p.additional(gjson.Parse(strings.Clone(it.Raw)))
 			}
 			return err == nil
 		})
@@ -411,26 +414,27 @@ func (p *aeonToolPlan) inputBody(body []byte) ([]byte, error) {
 	if !p.hasAdditional {
 		return body, nil
 	}
-	items := make([]json.RawMessage, 0)
-	var err error
-	gjson.GetBytes(body, "input").ForEach(func(_, it gjson.Result) bool {
+	input := jsonbody.GetView(body, "input")
+	// Keep unrelated item bytes verbatim and build only the resulting body.
+	out := make([]byte, 0, len(body))
+	out = append(out, body[:input.Index]...)
+	out = append(out, '[')
+	first := true
+	err := aeonEachInput(input, "input item", func(it gjson.Result) error {
 		if it.Get("type").String() != "additional_tools" {
-			if len(items) >= aeonInputMaxParts {
-				err = fmt.Errorf("too many ASB input items")
-				return false
+			if !first {
+				out = append(out, ',')
 			}
-			items = append(items, json.RawMessage(it.Raw))
+			out = append(out, it.Raw...)
+			first = false
 		}
-		return true
+		return nil
 	})
 	if err != nil {
 		return nil, err
 	}
-	raw, err := json.Marshal(items)
-	if err != nil {
-		return nil, err
-	}
-	return sjson.SetRawBytes(body, "input", raw)
+	out = append(out, ']')
+	return append(out, body[input.Index+len(input.Raw):]...), nil
 }
 
 func aeonDynamicTools(body []byte) []any {
