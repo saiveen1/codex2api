@@ -192,6 +192,87 @@ func TestAeonParkedTurnRoundTrip(t *testing.T) {
 	}
 }
 
+func TestAeonToolRetryAfterUpstreamDisconnect(t *testing.T) {
+	const delta = `{"result":{"notification":{"itemAgentMessageDelta":{"params":{"turnId":"T","itemId":"m","delta":"answer"}}}}}`
+	const done = `{"result":{"notification":{"turnCompleted":{"params":{"turn":{"id":"T"}}}}}}`
+	for _, mode := range []string{"partial_stream", "truncated_attach", "lost_reply_ack"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
+			var replies, attaches atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				raw, _ := io.ReadAll(r.Body)
+				switch gjson.GetBytes(raw, "method").String() {
+				case aeonMethodRespond:
+					if replies.Add(1) != 1 {
+						t.Error("resent tool output")
+					}
+					if mode == "lost_reply_ack" {
+						w.Header().Set("Content-Length", "64")
+						return // request received, acknowledgment lost
+					}
+					io.WriteString(w, "{}")
+				case aeonMethodAttach:
+					n := attaches.Add(1)
+					if n == 1 || mode == "truncated_attach" && n == 2 {
+						w.Header().Set("Content-Length", "1024")
+						w.Header().Set("Content-Type", "application/x-ndjson")
+						w.(http.Flusher).Flush()
+						if mode == "partial_stream" {
+							fmt.Fprintln(w, `{"result":{"notification":{"threadTokenUsageUpdated":{"params":{"turnId":"T","tokenUsage":{"last":{"inputTokens":10,"outputTokens":7}}}}}}}`)
+							fmt.Fprintln(w, delta)
+						}
+						return
+					}
+					w.Header().Set("Content-Type", "application/x-ndjson")
+					fmt.Fprintln(w, delta)
+					fmt.Fprintln(w, done)
+				default:
+					t.Error("unexpected upstream method")
+				}
+			}))
+			defer srv.Close()
+			acc := newAeonTestAccount(srv.URL)
+			id := randomAeonID()
+			p := &aeonParked{owner: 27, account: acc.DBID, credential: aeonStandbyKey(acc.AeonConfig(), "", nil),
+				thread: "H", turn: "T", model: "gpt-6.2-astra", calls: []aeonPendingCall{{id: id, request: "R"}}}
+			if err := (*aeonParkSlot)(nil).park(id, p); err != nil {
+				t.Fatal(err)
+			}
+			post := func(output string, status int) string {
+				t.Helper()
+				body := fmt.Appendf(nil, `{"store":false,"stream":true,"input":[{"type":"function_call_output","call_id":%q,"output":%q}]}`, id, output)
+				res, err := ExecuteAeonResponsesRequest(withAeonOwner(t.Context(), 27), acc, body, "", nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer res.Body.Close()
+				raw, err := io.ReadAll(res.Body)
+				if err != nil || res.StatusCode != status {
+					t.Fatalf("status %d, want %d, err %v: %s", res.StatusCode, status, err, raw)
+				}
+				return string(raw)
+			}
+			if mode == "partial_stream" {
+				if raw := post("receipt", 200); !strings.Contains(raw, "event: response.failed") {
+					t.Fatal("expected a failure after streamed text")
+				}
+			} else {
+				post("receipt", 502)
+			}
+			post("changed", 400)
+			if raw := post("receipt", 200); !strings.Contains(raw, "event: response.completed") || !strings.Contains(raw, `"text":"answer"`) {
+				t.Fatalf("missing recovered answer: %s", raw)
+			} else if mode == "partial_stream" && !strings.Contains(raw, `"total_tokens":17`) {
+				t.Fatalf("missing usage from the interrupted stream: %s", raw)
+			}
+			post("receipt", 400)
+			if replies.Load() != 1 {
+				t.Fatal("expected exactly one tool reply")
+			}
+		})
+	}
+}
+
 func TestAeonParkClaimSingleUseAndExpiry(t *testing.T) {
 	id := randomAeonID()
 	p := &aeonParked{owner: 1, account: 2, credential: "cred", calls: []aeonPendingCall{{id: id, request: "7"}}}
@@ -475,9 +556,9 @@ func TestAeonParkSendFailureIsNotReplayed(t *testing.T) {
 	}
 	answer := fmt.Sprintf(`{"previous_response_id":%q,"input":[{"type":"function_call_output","call_id":%q,"output":"ok"}]}`, id, id)
 	post(answer, 502)
-	post(answer, 400)
-	if attaches.Load() != 1 || replies.Load() != 1 {
-		t.Fatal("failed reply was retried")
+	post(answer, 502) // The read-only retry also finds no terminal result.
+	if attaches.Load() != 2 || replies.Load() != 1 {
+		t.Fatal("expected two reads and one tool submission")
 	}
 }
 

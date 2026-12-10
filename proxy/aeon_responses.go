@@ -417,6 +417,7 @@ func executeAeonResponsesRequestForTier(ctx context.Context, account *auth.Accou
 		defer client.CloseIdleConnections()
 		result, err := executeAeonTurn(ctx, client, cfg, model, requestedTier, values, dynamicTools, kinds, resume, onText)
 		if err != nil {
+			resume.allowReadRetry()
 			return aeonErrorResponse(err)
 		}
 		result.evidence.Turn = diagnosticFingerprint(result.ThreadID + "\x00" + result.TurnID)

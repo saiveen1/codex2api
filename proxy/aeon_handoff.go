@@ -125,6 +125,9 @@ func SaveAeonHandoff(path string) error {
 		s.pruneLocked(time.Now())
 		state[i] = make(map[string]parkedSnapshot, len(s.entries))
 		for id, p := range s.entries {
+			if p.readRetry != nil {
+				continue // Never serialize a read-only retry as an unsent tool reply.
+			}
 			state[i][id] = snapshotPark(p)
 		}
 		count += len(state[i])

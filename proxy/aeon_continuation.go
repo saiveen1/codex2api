@@ -121,6 +121,8 @@ type aeonParked struct {
 	completedTurns              map[aeonDigest]bool
 	kinds                       map[string]aeonToolKind
 	history, lastOutput         aeonHistoryDigest
+	readRetry                   *aeonHistoryDigest // validated outputs of a failed delivery
+	unpublishedUsage            map[string]any
 	calls                       []aeonPendingCall
 	seenRequests                map[string]bool
 	late                        *aeonReceipt
@@ -137,6 +139,7 @@ type aeonAnswer struct {
 }
 type aeonResume struct {
 	interruptedUsage map[string]any // same HTTP request, after a read-only reattach
+	lastReplyStarted bool           // all preceding replies were acknowledged; the last may have arrived
 	park             *aeonParked
 	answers          []aeonAnswer
 	outputHashes     []aeonDigest
@@ -333,6 +336,28 @@ func (s *aeonParkSlot) beginReply() error {
 	}
 	s.restore = nil
 	return nil
+}
+
+func (r *aeonResume) outputsDigest() (d aeonHistoryDigest) {
+	for _, hash := range r.outputHashes {
+		d.add(hash)
+	}
+	return d
+}
+
+// The original pending record was consumed before transport. Restore only a
+// read capability, together with the usage that has no terminal response yet.
+func (r *aeonResume) allowReadRetry() {
+	if r == nil || r.slot == nil || (!r.lastReplyStarted && r.park.readRetry == nil) {
+		return
+	}
+	p := *r.park
+	digest := r.outputsDigest()
+	p.readRetry = &digest
+	p.unpublishedUsage = r.interruptedUsage
+	r.slot.store.Lock()
+	r.slot.restore = &p
+	r.slot.store.Unlock()
 }
 
 func (s *aeonParkSlot) release() {
@@ -644,8 +669,18 @@ func aeonLookupContinuationForTier(owner int64, body []byte, claimAccount int64,
 	if aeonParkStore.entries[key] != p || !time.Now().Before(p.expires) {
 		return nil, errAeonContinuation
 	}
+	if p.readRetry != nil {
+		if r.outputsDigest() != *p.readRetry {
+			return nil, errAeonContinuation
+		}
+		r.answers = nil // RespondServerRequest may already have committed.
+		r.interruptedUsage = p.unpublishedUsage
+	}
 	if claimAccount != 0 {
 		r.slot = aeonParkStore.checkoutLocked(key, p)
+		if p.readRetry != nil {
+			r.slot.restore = nil // consume this read attempt on successful completion
+		}
 	}
 	return r, nil
 }

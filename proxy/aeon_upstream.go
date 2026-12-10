@@ -751,7 +751,13 @@ func executeAeonTurnWithTimeouts(ctx context.Context, client *http.Client, cfg a
 				"result": map[string]any{"dynamicToolCallResponse": map[string]any{
 					"contentItems": map[string]any{"values": a.values}, "success": !a.failed,
 				}},
-			}, resume.slot.beginReply)
+			}, func() error {
+				if err := resume.slot.beginReply(); err != nil {
+					return err
+				}
+				resume.lastReplyStarted = i == len(resume.answers)-1
+				return nil
+			})
 			if err != nil {
 				return nil, err
 			}
@@ -849,8 +855,16 @@ func executeAeonTurnWithTimeouts(ctx context.Context, client *http.Client, cfg a
 	admitted, bound = true, turnID != ""
 	result := &AeonResponsesResult{Model: model, ThreadID: threadID, TurnID: turnID, StatusCode: http.StatusOK, ActualServiceTier: actualTier}
 	result.usageSeen = usageSeen
-	if resume != nil {
+	if resume != nil && !chat {
 		result.Usage = resume.interruptedUsage
+		defer func() {
+			if turnErr != nil {
+				park := *resume.park
+				park.usageSeen = result.usageSeen
+				resume.park = &park
+				resume.interruptedUsage = result.Usage
+			}
+		}()
 	}
 	result.previousTurns = previousTurns
 	result.seenRequests = make(map[string]bool)
@@ -1297,7 +1311,11 @@ scanLoop:
 			park.usageSeen = usageSeen
 			readOnly.park = &park
 			readOnly.interruptedUsage = result.Usage
-			return executeAeonTurnWithTimeouts(ctx, client, cfg, model, requestedTier, nil, nil, kinds, &readOnly, onText, firstTimeout, idleTimeout)
+			recovered, err := executeAeonTurnWithTimeouts(ctx, client, cfg, model, requestedTier, nil, nil, kinds, &readOnly, onText, firstTimeout, idleTimeout)
+			if err != nil {
+				result.Usage, result.usageSeen = readOnly.interruptedUsage, readOnly.park.usageSeen
+			}
+			return recovered, err
 		}
 	}
 	if err != nil {
