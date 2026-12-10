@@ -30,6 +30,7 @@ import (
 	"time"
 
 	"github.com/codex2api/auth"
+	"github.com/codex2api/security"
 	"github.com/google/uuid"
 	"github.com/tidwall/gjson"
 )
@@ -693,7 +694,9 @@ func executeAeonTurn(ctx context.Context, client *http.Client, cfg auth.AeonAcco
 		}
 	}()
 	stream := bufio.NewScanner(attachResp.Body)
-	stream.Buffer(make([]byte, 16<<10), aeonMaxTextBytes)
+	// Attach also carries echoed user messages; the assistant output limit is not a frame limit.
+	frameBudget := max(security.MaxRequestBodySize, maxSSELineBytes)
+	stream.Buffer(make([]byte, 16<<10), frameBudget)
 	for stream.Scan() {
 		notifRaw := bytes.TrimSpace(stream.Bytes())
 		if len(notifRaw) == 0 {
@@ -871,8 +874,12 @@ func executeAeonTurn(ctx context.Context, client *http.Client, cfg auth.AeonAcco
 		}
 		return result, nil
 	}
-	if stream.Err() != nil {
-		return nil, &AeonRPCError{Method: aeonMethodAttach, HTTPStatus: http.StatusBadGateway, Message: "ASB stream read failed or frame exceeded the gateway limit"}
+	if err := stream.Err(); err != nil {
+		message := "ASB Attach stream read failed"
+		if errors.Is(err, bufio.ErrTooLong) {
+			message = fmt.Sprintf("ASB Attach frame exceeded the gateway budget (%d bytes)", frameBudget)
+		}
+		return nil, &AeonRPCError{Method: aeonMethodAttach, HTTPStatus: http.StatusBadGateway, Message: message}
 	}
 	return nil, &AeonRPCError{Method: aeonMethodAttach, HTTPStatus: http.StatusBadGateway, Message: "stream ended before turnCompleted"}
 }

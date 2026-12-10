@@ -75,6 +75,9 @@ func TestAeonResponsesHandlerLongTextHistory(t *testing.T) {
 		case aeonMethodAttach:
 			w.Header().Set("Content-Type", "application/x-ndjson")
 			w.(http.Flusher).Flush()
+			// Attach can replay the user input as one NDJSON frame. Its size is
+			// independent of the model's assistant output budget.
+			fmt.Fprintf(w, `{"result":{"notification":{"itemCompleted":{"params":{"turnId":"long-turn","item":{"userMessage":{"text":%q}}}}}}}`+"\n", strings.Repeat("x", (1<<20)+1))
 			fmt.Fprintln(w, `{"result":{"notification":{"itemAgentMessageDelta":{"params":{"turnId":"long-turn","itemId":"text","delta":"history received"}}}}}`)
 			fmt.Fprintln(w, `{"result":{"notification":{"turnCompleted":{"params":{"turn":{"id":"long-turn"}}}}}}`)
 		case aeonMethodAddMessage:
