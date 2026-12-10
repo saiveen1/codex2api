@@ -1246,6 +1246,26 @@ scanLoop:
 		return result, nil
 	}
 	if err := stream.Err(); err != nil {
+		// A successful tool reply is irrevocable. Recover its response by
+		// attaching to the bound turn once, without reissuing any answers.
+		if resume != nil && !chat && len(resume.answers) > 0 && bound && lastSent < 0 &&
+			len(result.ToolCalls) == 0 && result.Usage == nil &&
+			len(result.seenRequests) == len(resume.park.seenRequests) && !errors.Is(err, bufio.ErrTooLong) {
+			onlyReplay := true
+			for _, item := range items {
+				if !item.hasPrior || item.highWater > 0 {
+					onlyReplay = false
+					break
+				}
+			}
+			if onlyReplay {
+				attachCancel()
+				_ = attachResp.Body.Close()
+				readOnly := *resume
+				readOnly.answers = nil
+				return executeAeonTurnWithTimeouts(ctx, client, cfg, model, requestedTier, nil, nil, kinds, &readOnly, onText, firstTimeout, idleTimeout)
+			}
+		}
 		message := "ASB Attach stream read failed"
 		if errors.Is(err, bufio.ErrTooLong) {
 			message = fmt.Sprintf("ASB Attach frame exceeded the gateway budget (%d bytes)", frameBudget)

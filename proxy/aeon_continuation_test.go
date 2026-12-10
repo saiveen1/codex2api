@@ -57,8 +57,16 @@ func TestAeonParkedTurnRoundTrip(t *testing.T) {
 				http.Error(w, "attach failed", http.StatusBadGateway)
 				return
 			}
+			if n == 3 {
+				// Truncated HTTP body after a successful Attach. The executor
+				// reads it only after both RespondServerRequest RPCs succeed.
+				w.Header().Set("Content-Length", "256")
+			}
 			w.Header().Set("Content-Type", "application/x-ndjson")
 			w.(http.Flusher).Flush()
+			if n == 3 {
+				return
+			}
 			if n == 1 {
 				fmt.Fprintln(w, strings.Join([]string{before, custom, custom, fn}, "\n"))
 				w.(http.Flusher).Flush()
@@ -67,7 +75,7 @@ func TestAeonParkedTurnRoundTrip(t *testing.T) {
 					fmt.Fprintln(w, receiptFrame)
 				case <-r.Context().Done():
 				}
-			} else if n == 3 {
+			} else if n == 4 {
 				fmt.Fprintln(w, strings.Join([]string{receiptFrame, before, snapshot, strings.Replace(fn, `"r2"`, `"r3"`, 1)}, "\n"))
 			} else {
 				fmt.Fprintln(w, strings.Join([]string{before, strings.Replace(snapshot, "before+suffix", "before+suffix+last", 1), custom, fn, strings.Replace(after, `"turnId":"T"`, `"turnId":"old"`, 1), after, done}, "\n"))
@@ -164,7 +172,7 @@ func TestAeonParkedTurnRoundTrip(t *testing.T) {
 		t.Fatalf("stale frames escaped: %s", completed)
 	}
 	post(body, 400)
-	if answers.Load() != 3 || adds.Load() != 1 || attaches.Load() != 4 {
+	if answers.Load() != 3 || adds.Load() != 1 || attaches.Load() != 5 {
 		t.Fatalf("replayed RPC: replies=%d, adds=%d, attaches=%d", answers.Load(), adds.Load(), attaches.Load())
 	}
 }
