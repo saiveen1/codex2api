@@ -450,6 +450,10 @@ func executeAeonResponsesRequestForTier(ctx context.Context, account *auth.Accou
 				}
 			} else {
 				p.seenText, p.seenRequests = result.seenText, result.seenRequests
+				p.late, p.usageSeen = result.late, result.usageSeen
+				if result.Usage != nil {
+					p.usageSeen[result.usageID] = true
+				}
 				if resume != nil && !resume.chat {
 					p.instructions = resume.park.instructions
 					p.history = resume.park.history
@@ -502,7 +506,7 @@ func executeAeonResponsesRequestForTier(ctx context.Context, account *auth.Accou
 			StatusCode:    http.StatusOK,
 			Status:        "200 OK",
 			Header:        header,
-			Body:          io.NopCloser(bytes.NewReader(body)),
+			Body:          &aeonReceiptBody{io.NopCloser(bytes.NewReader(body)), result.late},
 			ContentLength: int64(len(body)),
 		}, nil
 	}

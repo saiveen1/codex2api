@@ -212,6 +212,7 @@ func aeonSendUnary(ctx context.Context, client *http.Client, cfg auth.AeonAccoun
 		}
 		beforeSend() // From Do onward the server may have received the reply, even on error.
 	}
+	RecordUpstreamUserAgent(req.Context(), req.UserAgent())
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
@@ -527,6 +528,9 @@ type AeonResponsesResult struct {
 	StatusCode        int
 	ActualServiceTier string
 	chatStoreFull     bool
+	late              *aeonReceipt
+	usageSeen         map[aeonDigest]bool
+	usageID           aeonDigest
 	// ToolCalls 是本次调用要求客户端执行的工具；非空时本轮以工具调用结束。
 	ToolCalls     []aeonToolCallItem
 	previousTurns map[aeonDigest]bool
@@ -656,8 +660,15 @@ func executeAeonTurnWithTimeouts(ctx context.Context, client *http.Client, cfg a
 
 	method = aeonMethodAttach
 	// Bound Attach headers separately from the whole turn.
-	attachCtx, attachCancel := context.WithCancel(ctx)
-	defer attachCancel()
+	attachCtx, attachCancel := context.WithCancel(context.WithoutCancel(ctx))
+	stopParent := context.AfterFunc(ctx, attachCancel)
+	transferred := false
+	defer func() {
+		stopParent()
+		if !transferred {
+			attachCancel()
+		}
+	}()
 
 	type attachResult struct {
 		resp *http.Response
@@ -678,6 +689,7 @@ func executeAeonTurnWithTimeouts(ctx context.Context, client *http.Client, cfg a
 			return
 		}
 		req.Header = aeonHeaders(cfg, "application/x-ndjson")
+		RecordUpstreamUserAgent(req.Context(), req.UserAgent())
 		resp, doErr := client.Do(req)
 		select {
 		case attachCh <- attachResult{resp: resp, err: doErr}:
@@ -702,7 +714,11 @@ func executeAeonTurnWithTimeouts(ctx context.Context, client *http.Client, cfg a
 		attachCancel()
 		return nil, ctx.Err()
 	}
-	defer func() { _ = attachResp.Body.Close() }()
+	defer func() {
+		if !transferred {
+			_ = attachResp.Body.Close()
+		}
+	}()
 
 	if attachResp.StatusCode != http.StatusOK {
 		raw, _ := io.ReadAll(io.LimitReader(attachResp.Body, 4096))
@@ -718,7 +734,16 @@ func executeAeonTurnWithTimeouts(ctx context.Context, client *http.Client, cfg a
 		return nil, &AeonRPCError{Method: aeonMethodAttach, HTTPStatus: http.StatusBadGateway, Message: "unexpected Attach content type"}
 	}
 
+	usageSeen := make(map[aeonDigest]bool)
 	if resume != nil && !chat {
+		maps.Copy(usageSeen, resume.park.usageSeen)
+		if prior := resume.park.late; prior != nil {
+			prior.cancel()
+			<-prior.done
+			if prior.usage != nil {
+				usageSeen[prior.fingerprint] = true
+			}
+		}
 		method = aeonMethodRespond
 		for i, a := range resume.answers {
 			_, err := aeonSendUnary(ctx, client, cfg, method, map[string]any{
@@ -800,6 +825,7 @@ func executeAeonTurnWithTimeouts(ctx context.Context, client *http.Client, cfg a
 	method = aeonMethodAttach
 	admitted, bound = true, turnID != ""
 	result := &AeonResponsesResult{Model: model, ThreadID: threadID, TurnID: turnID, StatusCode: http.StatusOK, ActualServiceTier: actualTier}
+	result.usageSeen = usageSeen
 	result.previousTurns = previousTurns
 	result.seenRequests = make(map[string]bool)
 	result.seenText = make(map[aeonDigest]aeonTextPrefix)
@@ -964,14 +990,59 @@ func executeAeonTurnWithTimeouts(ctx context.Context, client *http.Client, cfg a
 	// Attach also carries echoed user messages; the assistant output limit is not a frame limit.
 	frameBudget := aeonEnvelopeBudget()
 	stream.Buffer(make([]byte, 16<<10), frameBudget)
-	for stream.Scan() {
+	var tailFrames <-chan []byte
+	var deadline <-chan time.Time
+	startTail := func(d time.Duration) *time.Timer {
+		if tailFrames == nil {
+			tailFrames = aeonTailFrames(attachCtx, stream)
+		}
+		timer := time.NewTimer(d)
+		deadline = timer.C
+		return timer
+	}
+	finishTail := func() (*AeonResponsesResult, error) {
+		if len(result.ToolCalls) > 0 {
+			if err := finishText(); err != nil {
+				return nil, err
+			}
+		}
+		if result.Usage == nil && stopParent() {
+			if tailFrames == nil {
+				tailFrames = aeonTailFrames(attachCtx, stream)
+			}
+			result.late = collectAeonReceipt(tailFrames, attachCancel, attachResp.Body, threadID, result.TurnID, usageSeen)
+			transferred = result.late != nil
+		}
+		return result, nil
+	}
+scanLoop:
+	for {
+		var raw []byte
+		if tailFrames == nil {
+			if !stream.Scan() {
+				break
+			}
+			raw = stream.Bytes()
+		} else {
+			select {
+			case frame, ok := <-tailFrames:
+				if !ok {
+					break scanLoop
+				}
+				raw = frame
+			case <-deadline:
+				return finishTail()
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
 		if err := ctx.Err(); err != nil {
 			if usageTail != nil {
 				return result, nil // Optional usage does not invalidate an already completed turn.
 			}
 			return nil, err
 		}
-		notifRaw := bytes.TrimSpace(stream.Bytes())
+		notifRaw := bytes.TrimSpace(raw)
 		if len(notifRaw) == 0 {
 			continue
 		}
@@ -1030,15 +1101,12 @@ func executeAeonTurnWithTimeouts(ctx context.Context, client *http.Client, cfg a
 			if ctx.Value(aeonSerialCallsKey{}) == true {
 				// Only acknowledge/park the call actually delivered. Further
 				// pending requests can be observed on the next Attach.
-				if err := finishText(); err != nil {
-					return nil, err
-				}
-				return result, nil
+				return finishTail()
 			}
 			// Park without waiting for turnCompleted. Allow a short window for sibling calls;
 			// later calls can also arrive on the next Attach.
 			if parkTimer == nil {
-				parkTimer = time.AfterFunc(250*time.Millisecond, attachCancel)
+				parkTimer = startTail(250 * time.Millisecond)
 			}
 			continue
 		}
@@ -1127,6 +1195,11 @@ func executeAeonTurnWithTimeouts(ctx context.Context, client *http.Client, cfg a
 			if usage == nil {
 				continue
 			}
+			digest := aeonUsageFingerprint(params, usage)
+			if usageSeen[digest] {
+				continue
+			}
+			result.usageID = digest
 			result.Usage = usage
 			if usageTail != nil {
 				return result, nil
@@ -1157,7 +1230,7 @@ func executeAeonTurnWithTimeouts(ctx context.Context, client *http.Client, cfg a
 				return result, nil
 			}
 			// A completed turn may still have a trailing usage update on Attach.
-			usageTail = time.AfterFunc(aeonUsageTailWindow, attachCancel)
+			usageTail = startTail(aeonUsageTailWindow)
 		}
 	}
 	if usageTail != nil {

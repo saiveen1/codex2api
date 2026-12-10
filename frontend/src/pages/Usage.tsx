@@ -434,7 +434,7 @@ function UsageCostCell({ log }: { log: UsageLog }) {
     return <span className="text-xs text-muted-foreground">{t('usage.asbUsageUnreported')}</span>
   }
   const hasCostContext = log.status_code < 400 && (
-    receipt === 'reported' ||
+    receipt === 'reported' || receipt === 'reconciled' ||
     accountBilled > 0 ||
     userBilled > 0 ||
     totalCost > 0 ||

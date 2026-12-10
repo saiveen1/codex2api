@@ -1835,6 +1835,27 @@ func (h *Handler) logUsageForRequest(c *gin.Context, input *database.UsageLogInp
 	applyCodexSelectionUsage(c, input)
 	attachPromptArchive(c, input)
 	appendPromptRequestTraceUsage(c, input)
+	if value, ok := c.Get("asb_late_receipt"); ok && input.Channel == database.UpstreamChannelAeon && h.db != nil {
+		if receipt, ok := value.(*aeonReceipt); ok && receipt != nil {
+			entry := *input
+			entry.CreatedAt = time.Now()
+			if h.db.RunBackgroundTask(func(ctx context.Context) {
+				select {
+				case <-receipt.done:
+				case <-ctx.Done():
+					receipt.cancel()
+					<-receipt.done
+				}
+				if receipt.usage != nil {
+					applyAeonResponseUsage(&entry, receipt.usage)
+					entry.DiagnosticContext, _ = sjson.Set(entry.DiagnosticContext, "asb_usage_state", "reconciled")
+				}
+				h.logUsage(&entry)
+			}) {
+				return
+			}
+		}
+	}
 	input = database.SnapshotUsageLogBilling(input)
 	if deferImageUsage(c, h, input) {
 		return

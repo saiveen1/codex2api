@@ -144,6 +144,8 @@ func TestAeonProtocolsFlushTextBeforeUpstreamCompletion(t *testing.T) {
 			t.Cleanup(func() { ApplyRuntimeSettings(previous) })
 			finish := make(chan struct{})
 			var adds, attaches atomic.Int32
+			late := make(chan struct{})
+			var wireUA atomic.Value
 			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				body, _ := io.ReadAll(r.Body)
 				switch gjson.GetBytes(body, "method").String() {
@@ -154,6 +156,7 @@ func TestAeonProtocolsFlushTextBeforeUpstreamCompletion(t *testing.T) {
 					fmt.Fprint(w, `{"turn":{"id":"incremental-turn"}}`)
 				case aeonMethodAttach:
 					attaches.Add(1)
+					wireUA.Store(r.UserAgent())
 					w.Header().Set("Content-Type", "application/x-ndjson")
 					w.(http.Flusher).Flush()
 					fmt.Fprintln(w, `{"result":{"notification":{"itemAgentMessageDelta":{"params":{"turnId":"incremental-turn","itemId":"text","delta":"first-visible"}}}}}`)
@@ -163,8 +166,16 @@ func TestAeonProtocolsFlushTextBeforeUpstreamCompletion(t *testing.T) {
 					case <-r.Context().Done():
 						return
 					}
-					fmt.Fprintln(w, `{"result":{"notification":{"threadTokenUsageUpdated":{"params":{"turnId":"incremental-turn","tokenUsage":{"last":{"inputTokens":11,"outputTokens":2,"totalTokens":13}}}}}}}`)
 					fmt.Fprintln(w, `{"result":{"notification":{"turnCompleted":{"params":{"turn":{"id":"incremental-turn","serviceTier":{"string":"fast"}}}}}}}`)
+					w.(http.Flusher).Flush()
+					select {
+					case <-late:
+					case <-r.Context().Done():
+						return
+					}
+					for i := 0; i < 2; i++ {
+						fmt.Fprintln(w, `{"result":{"notification":{"threadTokenUsageUpdated":{"params":{"turnId":"incremental-turn","tokenUsage":{"last":{"inputTokens":11,"outputTokens":2,"totalTokens":13}}}}}}}`)
+					}
 				default:
 					t.Errorf("unexpected ASB RPC: %s", body)
 				}
@@ -199,6 +210,9 @@ func TestAeonProtocolsFlushTextBeforeUpstreamCompletion(t *testing.T) {
 				}
 				if strings.Contains(frame, tc.terminal) {
 					terminal++
+					if terminal == 1 {
+						close(late)
+					}
 				}
 				return true
 			})
@@ -208,9 +222,10 @@ func TestAeonProtocolsFlushTextBeforeUpstreamCompletion(t *testing.T) {
 			if err != nil || resp.StatusCode != http.StatusOK || delta != 1 || terminal != 1 || adds.Load() != 1 || attaches.Load() != 1 {
 				t.Fatalf("status=%d read=%v deltas=%d terminals=%d adds=%d attaches=%d stream=%s", resp.StatusCode, err, delta, terminal, adds.Load(), attaches.Load(), stream.String())
 			}
+			db.DrainBackgroundTasks(2 * time.Second)
 			db.FlushUsageLogs()
 			logs, err := db.ListRecentUsageLogs(t.Context(), 10)
-			if err != nil || len(logs) != 1 || logs[0].TotalTokens != 13 || logs[0].ActualServiceTier != "fast" || gjson.Get(logs[0].DiagnosticContext, "asb_usage_state").String() != "reported" {
+			if err != nil || len(logs) != 1 || logs[0].TotalTokens != 13 || logs[0].ActualServiceTier != "fast" || gjson.Get(logs[0].DiagnosticContext, "asb_usage_state").String() != "reconciled" || logs[0].UpstreamUserAgent == "" || logs[0].UpstreamUserAgent != wireUA.Load() {
 				t.Fatalf("missing terminal usage/tier in log: %+v (%v)", logs, err)
 			}
 		})

@@ -105,6 +105,16 @@ func aeonUsageTiers(resp *http.Response) usageServiceTiers {
 func recordAeonUsageTiers(c *gin.Context, entry *database.UsageLogInput, resp *http.Response) {
 	if resp.StatusCode == http.StatusOK {
 		state := resp.Header.Get("X-Aeon-Usage-State")
+		var receipt *aeonReceipt
+		switch b := resp.Body.(type) {
+		case *aeonReceiptBody:
+			receipt = b.receipt
+		case *aeonStreamBody:
+			receipt = b.late.Load()
+		}
+		if receipt != nil {
+			c.Set("asb_late_receipt", receipt)
+		}
 		if stream, ok := resp.Body.(*aeonStreamBody); ok {
 			state, _ = stream.usageState.Load().(string)
 		}

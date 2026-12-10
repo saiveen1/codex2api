@@ -122,6 +122,8 @@ type aeonParked struct {
 	history, lastOutput         aeonHistoryDigest
 	calls                       []aeonPendingCall
 	seenRequests                map[string]bool
+	late                        *aeonReceipt
+	usageSeen                   map[aeonDigest]bool
 	seenText                    map[aeonDigest]aeonTextPrefix
 	expires                     time.Time
 }

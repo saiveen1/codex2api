@@ -22,6 +22,8 @@ func TestAeonParkedTurnRoundTrip(t *testing.T) {
 	const declaration = `{"type":"additional_tools","name":"functions","tools":[{"type":"custom","name":"apply_patch"}]}`
 	// Long client replays must remain verifiable without retaining one digest per item.
 	const repeated = 600
+	lateGate := make(chan struct{})
+	const receiptFrame = `{"result":{"notification":{"threadTokenUsageUpdated":{"params":{"turnId":"T","tokenUsage":{"last":{"inputTokens":110,"outputTokens":7}}}}}}}`
 	initialItems := strings.Repeat(`"prior",`, repeated) + `"hello",` + declaration + `,"world"`
 	pngURL := "data:image/png;base64," + base64.StdEncoding.EncodeToString(aeonInputTestPNG(t, 255))
 	const custom = `{"result":{"serverRequest":{"itemToolCall":{"id":{"integer":9007199254740993},"params":{"turnId":"T","callId":"same","namespace":"client_functions_2","tool":"apply_patch","arguments":{"input":"raw\ninput"}}}}}}`
@@ -60,9 +62,13 @@ func TestAeonParkedTurnRoundTrip(t *testing.T) {
 			if n == 1 {
 				fmt.Fprintln(w, strings.Join([]string{before, custom, custom, fn}, "\n"))
 				w.(http.Flusher).Flush()
-				<-r.Context().Done() // a real parked turn never sends turnCompleted
+				select {
+				case <-lateGate:
+					fmt.Fprintln(w, receiptFrame)
+				case <-r.Context().Done():
+				}
 			} else if n == 3 {
-				fmt.Fprintln(w, strings.Join([]string{before, snapshot, strings.Replace(fn, `"r2"`, `"r3"`, 1)}, "\n"))
+				fmt.Fprintln(w, strings.Join([]string{receiptFrame, before, snapshot, strings.Replace(fn, `"r2"`, `"r3"`, 1)}, "\n"))
 			} else {
 				fmt.Fprintln(w, strings.Join([]string{before, strings.Replace(snapshot, "before+suffix", "before+suffix+last", 1), custom, fn, strings.Replace(after, `"turnId":"T"`, `"turnId":"old"`, 1), after, done}, "\n"))
 			}
@@ -99,6 +105,15 @@ func TestAeonParkedTurnRoundTrip(t *testing.T) {
 		return raw
 	}
 	park := post([]byte(`{"model":"gpt-6.2-sol","input":[`+initialItems+`],"tools":[{"type":"function","name":"client_functions"},{"type":"function","name":"lookup"}]}`), 200)
+	close(lateGate)
+	firstPark := aeonParkStore.entries[gjson.GetBytes(park, "id").String()]
+	if firstPark == nil || firstPark.late == nil {
+		t.Fatal("no parked receipt reader")
+	}
+	<-firstPark.late.done
+	if u := firstPark.late.usage; u == nil || u.TotalTokens != 117 {
+		t.Fatal("missing late parked usage", u)
+	}
 	items := gjson.GetBytes(park, "output").Array()
 	if len(items) != 3 || items[0].Get("content.0.text").String() != "before" || items[1].Get("input").String() != "raw\ninput" || items[1].Get("type").String() != "custom_tool_call" || items[1].Get("name").String() != "apply_patch" || items[1].Get("namespace").String() != "functions" || items[2].Get("arguments").String() != `{"n":9007199254740993}` {
 		t.Fatalf("bad parked response %s", park)
@@ -137,6 +152,9 @@ func TestAeonParkedTurnRoundTrip(t *testing.T) {
 		t.Fatal("failed Attach sent a reply or retried automatically")
 	}
 	secondPark := post(body, 200)
+	if gjson.GetBytes(secondPark, "usage").IsObject() {
+		t.Fatal("already collected tool receipt billed again")
+	}
 	if gjson.GetBytes(secondPark, "output.0.content.0.text").String() != "+suffix" {
 		t.Fatalf("lost suffix at second park: %s", secondPark)
 	}

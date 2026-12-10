@@ -21,6 +21,7 @@ type aeonStreamBody struct {
 	cancel     context.CancelFunc
 	actual     atomic.Value // confirmed tier may change after headers
 	usageState atomic.Value
+	late       atomic.Pointer[aeonReceipt]
 }
 
 func (b *aeonStreamBody) Close() error { b.cancel(); return b.PipeReader.Close() }
@@ -94,6 +95,7 @@ func (s *aeonLiveStream) prepareTerminal(result *AeonResponsesResult) (func() er
 		s.seq = next.seq
 		s.body.actual.Store(result.ActualServiceTier)
 		s.body.usageState.Store(result.usageState())
+		s.body.late.Store(result.late)
 		_, err := tail.WriteTo(s.w)
 		return err
 	}, nil
