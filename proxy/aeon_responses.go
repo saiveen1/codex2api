@@ -490,6 +490,7 @@ func executeAeonResponsesRequestForTier(ctx context.Context, account *auth.Accou
 		header := make(http.Header, 3)
 		header.Set("Content-Type", "application/json")
 		header.Set("X-Aeon-Thread-Id", result.ThreadID)
+		header.Set("X-Aeon-Usage-State", result.usageState())
 		if result.ActualServiceTier != "" {
 			header.Set(aeonActualTierHeader, result.ActualServiceTier)
 		}

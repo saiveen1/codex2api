@@ -210,7 +210,7 @@ func TestAeonProtocolsFlushTextBeforeUpstreamCompletion(t *testing.T) {
 			}
 			db.FlushUsageLogs()
 			logs, err := db.ListRecentUsageLogs(t.Context(), 10)
-			if err != nil || len(logs) != 1 || logs[0].TotalTokens != 13 || logs[0].ActualServiceTier != "fast" {
+			if err != nil || len(logs) != 1 || logs[0].TotalTokens != 13 || logs[0].ActualServiceTier != "fast" || gjson.Get(logs[0].DiagnosticContext, "asb_usage_state").String() != "reported" {
 				t.Fatalf("missing terminal usage/tier in log: %+v (%v)", logs, err)
 			}
 		})

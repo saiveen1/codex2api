@@ -3352,6 +3352,7 @@
     "imageModelUnreported": "不明（アップストリーム未報告）",
     "imageTooltipNoDetails": "詳細な画像情報が記録されていません",
     "unknownApiKey": "未記録",
+    "asbUsageUnreported": "使用量の報告なし",
     "costDetails": "コスト詳細",
     "wsAcquireTooltip": "このリクエストでアップストリームの WebSocket 接続を取得するまでにかかった時間（busy 待機 + ヘルスチェック + ハンドシェイク）で、初回トークン出力時間に含まれます。継続的に高い場合は、同一セッションのキュー待ちまたはアカウント接続容量の逼迫を示しています。",
     "inputCost": "入力コスト",

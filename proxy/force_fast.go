@@ -103,6 +103,15 @@ func aeonUsageTiers(resp *http.Response) usageServiceTiers {
 }
 
 func recordAeonUsageTiers(c *gin.Context, entry *database.UsageLogInput, resp *http.Response) {
+	if resp.StatusCode == http.StatusOK {
+		state := resp.Header.Get("X-Aeon-Usage-State")
+		if stream, ok := resp.Body.(*aeonStreamBody); ok {
+			state, _ = stream.usageState.Load().(string)
+		}
+		if state == "reported" || state == "unreported" {
+			c.Set("asb_usage_state", state)
+		}
+	}
 	tiers := aeonUsageTiers(resp)
 	entry.ServiceTier = tiers.ServiceTier
 	entry.RequestedServiceTier = tiers.RequestedServiceTier

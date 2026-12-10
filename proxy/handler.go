@@ -1827,6 +1827,11 @@ func (h *Handler) logUsageForRequest(c *gin.Context, input *database.UsageLogInp
 	populateUltraUsageMetaFromRequest(c, input)
 	markCyberPolicyUsageKind(input)
 	logUsageDiagnostic(c, input)
+	if state := c.GetString("asb_usage_state"); input.Channel == database.UpstreamChannelAeon && state != "" {
+		if raw, err := sjson.Set(input.DiagnosticContext, "asb_usage_state", state); err == nil {
+			input.DiagnosticContext = raw
+		}
+	}
 	applyCodexSelectionUsage(c, input)
 	attachPromptArchive(c, input)
 	appendPromptRequestTraceUsage(c, input)
@@ -5676,7 +5681,7 @@ func (h *Handler) Responses(c *gin.Context) {
 			}
 			if outcome.logStatusCode != http.StatusOK {
 				log.Printf("OpenAI Responses 流异常结束 (account %d, status %d): %s，已转发约 %d 字符", account.ID(), outcome.logStatusCode, outcome.failureMessage, deltaCharCount)
-				if deltaCharCount > 0 && (!useAeon || usage == nil) {
+				if deltaCharCount > 0 && !useAeon {
 					estOutputTokens := deltaCharCount / 3
 					if estOutputTokens < 1 {
 						estOutputTokens = 1

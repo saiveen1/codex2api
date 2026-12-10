@@ -426,7 +426,15 @@ function UsageCostCell({ log }: { log: UsageLog }) {
   // 不能回退到偏好请求意图的 legacy 列冒充“上游回传 Tier”。
   const actualTier = log.actual_service_tier || (requestedTier ? '' : log.service_tier || '')
   const billingTier = log.billing_service_tier || log.service_tier || ''
+  let receipt: unknown
+  if (log.channel === 'aeon' && log.diagnostic_context) {
+    try { receipt = JSON.parse(log.diagnostic_context)?.asb_usage_state } catch { /* Historical diagnostic is unavailable. */ }
+  }
+  if (receipt === 'unreported') {
+    return <span className="text-xs text-muted-foreground">{t('usage.asbUsageUnreported')}</span>
+  }
   const hasCostContext = log.status_code < 400 && (
+    receipt === 'reported' ||
     accountBilled > 0 ||
     userBilled > 0 ||
     totalCost > 0 ||

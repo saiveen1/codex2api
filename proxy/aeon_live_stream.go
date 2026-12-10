@@ -18,8 +18,9 @@ import (
 // as well as unblocking a write if a client leaves between events.
 type aeonStreamBody struct {
 	*io.PipeReader
-	cancel context.CancelFunc
-	actual atomic.Value // confirmed tier may change after headers
+	cancel     context.CancelFunc
+	actual     atomic.Value // confirmed tier may change after headers
+	usageState atomic.Value
 }
 
 func (b *aeonStreamBody) Close() error { b.cancel(); return b.PipeReader.Close() }
@@ -92,6 +93,7 @@ func (s *aeonLiveStream) prepareTerminal(result *AeonResponsesResult) (func() er
 		}
 		s.seq = next.seq
 		s.body.actual.Store(result.ActualServiceTier)
+		s.body.usageState.Store(result.usageState())
 		_, err := tail.WriteTo(s.w)
 		return err
 	}, nil

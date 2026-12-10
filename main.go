@@ -772,6 +772,9 @@ func main() {
 		IdleTimeout:       120 * time.Second,
 	}
 	go func() {
+		if err := proxy.LoadAeonHandoff("/data/.asb-handoff-v1"); err != nil {
+			log.Printf("加载 ASB 续调记录失败: %v", err)
+		}
 		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			log.Fatalf("HTTP 服务启动失败: %v", err)
 		}
@@ -788,6 +791,8 @@ func main() {
 	defer cancelShutdown()
 	if err := srv.Shutdown(shutdownCtx); err != nil {
 		log.Printf("HTTP 服务优雅关闭超时: %v", err)
+	} else if err := proxy.SaveAeonHandoff("/data/.asb-handoff-v1"); err != nil {
+		log.Printf("保存 ASB 续调记录失败: %v", err)
 	}
 	adminHandler.WaitAutoResetCredits()
 	adminHandler.WaitAutoActivate5hWindow()

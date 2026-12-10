@@ -276,6 +276,36 @@ func truncateAeon(s string, max int) string {
 	return s[:max]
 }
 
+// Protobuf JSON allows decimal strings for int64 counts. Preserve the
+// distinction between an explicit zero and a missing or malformed receipt.
+func aeonReportedUsage(last gjson.Result) map[string]any {
+	count := func(key string) (int64, bool) {
+		v := last.Get(key)
+		if v.Type != gjson.Number && v.Type != gjson.String {
+			return 0, false
+		}
+		n, err := strconv.ParseInt(v.String(), 10, 64)
+		return n, err == nil && n >= 0
+	}
+	input, okInput := count("inputTokens")
+	output, okOutput := count("outputTokens")
+	if !okInput || !okOutput || input > (1<<63-1)-output {
+		return nil
+	}
+	total, ok := count("totalTokens")
+	if !ok {
+		total = input + output
+	}
+	usage := map[string]any{"input_tokens": input, "output_tokens": output, "total_tokens": total}
+	if cached, ok := count("cachedInputTokens"); ok {
+		usage["input_tokens_details"] = map[string]any{"cached_tokens": cached}
+	}
+	if reasoning, ok := count("reasoningOutputTokens"); ok {
+		usage["output_tokens_details"] = map[string]any{"reasoning_tokens": reasoning}
+	}
+	return usage
+}
+
 // Confirmation must come from an ASB response, never from the request.
 func aeonConfirmedTier(value gjson.Result) string {
 	if value.IsObject() {
@@ -502,6 +532,13 @@ type AeonResponsesResult struct {
 	previousTurns map[aeonDigest]bool
 	seenRequests  map[string]bool
 	seenText      map[aeonDigest]aeonTextPrefix
+}
+
+func (r *AeonResponsesResult) usageState() string {
+	if r.Usage != nil {
+		return "reported"
+	}
+	return "unreported"
 }
 
 // executeAeonSingleTurn 完成 Ping 到结束的整条链路：
@@ -1083,21 +1120,14 @@ func executeAeonTurnWithTimeouts(ctx context.Context, client *http.Client, cfg a
 			}
 		case "threadTokenUsageUpdated":
 			last := params.Get("tokenUsage.last")
-			if !last.IsObject() || (usageTail != nil && id != result.TurnID) {
+			if usageTail != nil && id != result.TurnID {
 				continue
 			}
-			input, output := last.Get("inputTokens").Int(), last.Get("outputTokens").Int()
-			total := last.Get("totalTokens").Int()
-			if total == 0 {
-				total = input + output
+			usage := aeonReportedUsage(last)
+			if usage == nil {
+				continue
 			}
-			result.Usage = map[string]any{
-				"input_tokens":          input,
-				"output_tokens":         output,
-				"input_tokens_details":  map[string]any{"cached_tokens": last.Get("cachedInputTokens").Int()},
-				"output_tokens_details": map[string]any{"reasoning_tokens": last.Get("reasoningOutputTokens").Int()},
-				"total_tokens":          total,
-			}
+			result.Usage = usage
 			if usageTail != nil {
 				return result, nil
 			}

@@ -3626,6 +3626,7 @@
     "imageModelUnreported": "未知（上游未回報）",
     "imageTooltipNoDetails": "暫無詳細影像資訊",
     "unknownApiKey": "未記錄",
+    "asbUsageUnreported": "用量未回報",
     "costDetails": "成本明細",
     "wsAcquireTooltip": "本次請求取得上游 WebSocket 連線的耗時（busy 排隊 + 存活探測 + 交握），已包含在首字耗時內。持續偏高代表同工作階段並發排隊或帳號連線容量吃緊。",
     "inputCost": "輸入成本",
