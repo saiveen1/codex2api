@@ -25,7 +25,7 @@ import (
 const (
 	// Only messages containing images are subject to the ASB forwarding limit.
 	aeonInputMaxWire   = (4 << 20) - (256 << 10)
-	aeonInputMaxImages = 16
+	aeonInputMaxImages = 500 // Includes images in replayed messages and tool outputs; byte and pixel budgets apply across the request.
 	aeonInputMaxImage  = 2 << 20
 	aeonInputMaxPixels = 16_000_000 // across all images; each is limited to half this
 	aeonInputMaxFiles  = 8

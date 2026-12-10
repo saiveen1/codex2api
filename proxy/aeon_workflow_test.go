@@ -11,6 +11,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -22,6 +23,19 @@ import (
 )
 
 func TestAeonHTTPAttachmentToolWorkflow(t *testing.T) {
+	var history strings.Builder
+	var imageURLs []string
+	for i := 0; i < 22; i++ {
+		url := "data:image/png;base64," + base64.StdEncoding.EncodeToString(aeonInputTestPNG(t, uint8(i)))
+		imageURLs = append(imageURLs, url)
+		fmt.Fprintf(&history, `{"type":"function_call","name":"lookup","call_id":"past%d","arguments":"{}"},{"type":"function_call_output","call_id":"past%d","output":[{"type":"input_image","image_url":%q}]},`, i, i, url)
+	}
+	var img bytes.Buffer
+	if err := png.Encode(&img, image.NewRGBA(image.Rect(0, 0, 2, 2))); err != nil {
+		t.Fatal(err)
+	}
+	latestImage := "data:image/png;base64," + base64.StdEncoding.EncodeToString(img.Bytes())
+	imageURLs = append(imageURLs, latestImage)
 	var adds, answers, attaches atomic.Int32
 	ready, answered := make(chan struct{}), make(chan struct{})
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -57,8 +71,17 @@ func TestAeonHTTPAttachmentToolWorkflow(t *testing.T) {
 				return
 			}
 			v := parsed.Get("request.input.values")
-			if !strings.Contains(v.Raw, "unique-file-marker") || !strings.Contains(v.Raw, "data:image/png;base64,") {
-				t.Error("upstream did not receive image and file contents")
+			if !strings.Contains(v.Raw, "unique-file-marker") {
+				t.Error("upstream did not receive file contents")
+			}
+			var images []string
+			for _, value := range v.Array() {
+				if url := value.Get("image.image.url"); url.Exists() {
+					images = append(images, url.String())
+				}
+			}
+			if !slices.Equal(images, imageURLs) {
+				t.Errorf("upstream image sequence differs from the transcript, got %d images, want %d", len(images), len(imageURLs))
 			}
 			fmt.Fprint(w, `{"turn":{"id":"turn-x"}}`)
 			close(ready)
@@ -119,11 +142,7 @@ func TestAeonHTTPAttachmentToolWorkflow(t *testing.T) {
 	if up.Code/100 != 2 || fid == "" {
 		t.Fatalf("upload: %d %s", up.Code, up.Body)
 	}
-	var img bytes.Buffer
-	if err := png.Encode(&img, image.NewRGBA(image.Rect(0, 0, 2, 2))); err != nil {
-		t.Fatal(err)
-	}
-	first := fmt.Sprintf(`{"model":"gpt-6.2-sol","input":[{"role":"user","content":[{"type":"input_image","image_url":"data:image/png;base64,%s"},{"type":"input_file","file_id":%q}]}],"tools":[{"type":"function","name":"lookup"}],"stream":true}`, base64.StdEncoding.EncodeToString(img.Bytes()), fid)
+	first := fmt.Sprintf(`{"model":"gpt-6.2-sol","input":[%s{"role":"user","content":[{"type":"input_image","image_url":%q},{"type":"input_file","file_id":%q}]}],"tools":[{"type":"function","name":"lookup"}],"stream":true}`, history.String(), latestImage, fid)
 	post := func(key, body string) *httptest.ResponseRecorder {
 		return request(key, "POST", "/v1/responses", "application/json", []byte(body))
 	}
