@@ -63,7 +63,7 @@ func aeonDigestJSON(raw string, inputItem bool) aeonDigest {
 						dec.UseNumber()
 						var obj map[string]any
 						if dec.Decode(&obj) == nil {
-							canonical, _ := json.Marshal(obj)
+							canonical, _ := json.Marshal(aeonArgumentNumbers(obj))
 							m["arguments"] = string(canonical)
 						}
 					}

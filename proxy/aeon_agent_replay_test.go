@@ -9,6 +9,23 @@ import (
 
 // Replay shape from PI's convertResponsesMessages: assistant text without a
 // preserved item signature gets a local msg_pi_* ID; function args are re-encoded.
+func TestAeonFunctionArgumentNumericReplay(t *testing.T) {
+	digest := func(num string) aeonDigest {
+		item, _ := json.Marshal(map[string]string{"type": "function_call", "arguments": `{"nested":[{"n":` + num + `}]}`})
+		return aeonDigestJSON(string(item), true)
+	}
+	for _, pair := range [][2]string{{"1.0", "1"}, {"0.00120", "12e-4"}, {"1e1000000", "10e999999"}, {"-0.00", "0"}, {"123000", "1.23e5"}} {
+		if digest(pair[0]) != digest(pair[1]) {
+			t.Fatalf("numeric replay mismatch: %v", pair)
+		}
+	}
+	for _, pair := range [][2]string{{"9007199254740993", "9007199254740992"}, {"1.0000000000000001", "1"}, {"-1", "1"}, {"1e8", "1e9"}} {
+		if digest(pair[0]) == digest(pair[1]) {
+			t.Fatalf("changed number accepted: %v", pair)
+		}
+	}
+}
+
 func TestAeonAgentReencodedSevenToolReplay(t *testing.T) {
 	const owner = 790012
 	key := "resp_aeon_" + randomAeonID()
@@ -28,7 +45,7 @@ func TestAeonAgentReencodedSevenToolReplay(t *testing.T) {
 	for i := 0; i < 7; i++ {
 		id := fmt.Sprintf("call_aeon_%d", i)
 		p.calls = append(p.calls, aeonPendingCall{id: id, request: fmt.Sprint(i)})
-		call := map[string]string{"type": "function_call", "id": "fc_" + id, "call_id": id, "name": "read", "status": "completed", "arguments": fmt.Sprintf(`{ "n": %d }`, i)}
+		call := map[string]string{"type": "function_call", "id": "fc_" + id, "call_id": id, "name": "read", "status": "completed", "arguments": fmt.Sprintf(`{ "n": %d.0 }`, i)}
 		raw, _ := json.Marshal(call)
 		add(string(raw), true)
 		delete(call, "status")
