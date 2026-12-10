@@ -23,10 +23,20 @@ func aeonIsNewTranscript(body []byte) bool {
 }
 
 func aeonNewTranscriptTail(last gjson.Result) bool {
-	return last.Type == gjson.String || (last.Get("role").String() == "user" && (last.Get("type").String() == "message" || last.Get("type").String() == ""))
+	if last.Type == gjson.String {
+		return true
+	}
+	switch last.Get("type").String() {
+	case "", "message":
+		switch last.Get("role").Str {
+		case "user", "developer", "system":
+			return true
+		}
+	}
+	return false
 }
 
-// A new user turn with a complete client-supplied transcript is not a claim on
+// A new instruction with a complete client-supplied transcript is not a claim on
 // an old parked turn. Preserve the historical tool data without executing it.
 func aeonCompletedHistory(body []byte) ([]byte, error) {
 	input := jsonbody.GetView(body, "input")
