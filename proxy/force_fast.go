@@ -108,8 +108,12 @@ func recordAeonUsageTiers(c *gin.Context, entry *database.UsageLogInput, resp *h
 		var receipt *aeonReceipt
 		switch b := resp.Body.(type) {
 		case *aeonReceiptBody:
+			c.Set("asb_usage_evidence", b.evidence)
 			receipt = b.receipt
 		case *aeonStreamBody:
+			if evidence := b.evidence.Load(); evidence != nil {
+				c.Set("asb_usage_evidence", evidence)
+			}
 			receipt = b.late.Load()
 		}
 		if receipt != nil {

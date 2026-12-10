@@ -79,6 +79,7 @@ func (s *aeonContinuationStore) persistPending(id string, p *aeonParked) error {
 					return
 				}
 			}
+			receipt.cumulative = source.cumulative
 			receipt.usage, receipt.fingerprint = source.usage, source.fingerprint
 		}()
 	}

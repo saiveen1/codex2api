@@ -419,6 +419,8 @@ func executeAeonResponsesRequestForTier(ctx context.Context, account *auth.Accou
 		if err != nil {
 			return aeonErrorResponse(err)
 		}
+		result.evidence.Turn = diagnosticFingerprint(result.ThreadID + "\x00" + result.TurnID)
+		result.evidence.Tool = len(result.ToolCalls) > 0
 		// Validate all remaining wire frames before publishing a claimable ID.
 		var deliver func() error
 		if live != nil {
@@ -504,7 +506,7 @@ func executeAeonResponsesRequestForTier(ctx context.Context, account *auth.Accou
 			StatusCode:    http.StatusOK,
 			Status:        "200 OK",
 			Header:        header,
-			Body:          &aeonReceiptBody{io.NopCloser(bytes.NewReader(body)), result.late},
+			Body:          &aeonReceiptBody{io.NopCloser(bytes.NewReader(body)), result.late, result.evidence},
 			ContentLength: int64(len(body)),
 		}, nil
 	}

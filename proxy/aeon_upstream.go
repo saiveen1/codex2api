@@ -530,6 +530,7 @@ type AeonResponsesResult struct {
 	Usage             map[string]any
 	StatusCode        int
 	ActualServiceTier string
+	evidence          aeonUsageEvidence
 	chatStoreFull     bool
 	late              *aeonReceipt
 	usageSeen         map[aeonDigest]bool
@@ -743,18 +744,6 @@ func executeAeonTurnWithTimeouts(ctx context.Context, client *http.Client, cfg a
 	usageSeen := make(map[aeonDigest]bool)
 	if resume != nil && !chat {
 		maps.Copy(usageSeen, resume.park.usageSeen)
-		if prior := resume.park.late; prior != nil {
-			// Let the preceding request finish its bounded receipt window before
-			// submitting answers that may generate usage for the same turn ID.
-			select {
-			case <-prior.done:
-			case <-ctx.Done():
-				return nil, ctx.Err()
-			}
-			if prior.usage != nil {
-				usageSeen[prior.fingerprint] = true
-			}
-		}
 		method = aeonMethodRespond
 		for i, a := range resume.answers {
 			_, err := aeonSendUnary(ctx, client, cfg, method, map[string]any{
@@ -765,6 +754,24 @@ func executeAeonTurnWithTimeouts(ctx context.Context, client *http.Client, cfg a
 			}, resume.slot.beginReply)
 			if err != nil {
 				return nil, err
+			}
+		}
+		if prior := resume.park.late; prior != nil {
+			// Resolving the tool can release the preceding model's usage.
+			// The original Attach stops at the next generation boundary.
+			timer := time.NewTimer(2 * time.Second)
+			select {
+			case <-prior.done:
+			case <-timer.C:
+				prior.cancel()
+				<-prior.done
+			case <-ctx.Done():
+				timer.Stop()
+				return nil, ctx.Err()
+			}
+			timer.Stop()
+			if prior.usage != nil {
+				usageSeen[prior.fingerprint] = true
 			}
 		}
 	} else {
@@ -1029,7 +1036,7 @@ func executeAeonTurnWithTimeouts(ctx context.Context, client *http.Client, cfg a
 			if tailFrames == nil {
 				tailFrames = aeonTailFrames(attachCtx, stream)
 			}
-			result.late = collectAeonReceipt(tailFrames, attachCancel, attachResp.Body, threadID, result.TurnID, usageSeen)
+			result.late = collectAeonReceipt(tailFrames, attachCancel, attachResp.Body, threadID, result.TurnID, usageSeen, result.ToolCalls)
 			transferred = result.late != nil
 		}
 		return result, nil
@@ -1221,6 +1228,8 @@ scanLoop:
 			if len(usageSeen) >= aeonMaxChainItems || !result.addUsage(usage) {
 				return nil, textError("ASB usage exceeded the gateway accounting limit")
 			}
+			result.evidence.Receipts++
+			result.evidence.Cumulative = params.Get("tokenUsage.total.totalTokens").Int()
 			usageSeen[digest] = true
 			if usageTail != nil {
 				return result, nil

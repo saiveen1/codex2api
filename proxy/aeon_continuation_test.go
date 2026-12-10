@@ -72,9 +72,6 @@ func TestAeonParkedTurnRoundTrip(t *testing.T) {
 				return // premature EOF after a fresh receipt
 			}
 			if n == 3 {
-				// The client has already started the next request. Usage for the
-				// previous tool call arrives on its original Attach shortly after.
-				time.AfterFunc(80*time.Millisecond, func() { close(lateGate) })
 				return
 			}
 			if n == 1 {
@@ -99,6 +96,10 @@ func TestAeonParkedTurnRoundTrip(t *testing.T) {
 			success := req.Get("result.dynamicToolCallResponse.success")
 			if req.Get("threadId").String() != "H" || !success.Exists() || success.Bool() != (i != 1) || i == 1 && (id != "9007199254740993" || value != "a") || i == 2 && (id != "r2" || value != "b") {
 				t.Errorf("unexpected reply: %s", req.Raw)
+			}
+			if i == 2 {
+				// ASB can publish model usage only after the tool returns.
+				close(lateGate)
 			}
 			if i == 2 && req.Get("result.dynamicToolCallResponse.contentItems.values.1.inputImage.imageUrl").String() != pngURL {
 				t.Error("missing validated image in tool response")

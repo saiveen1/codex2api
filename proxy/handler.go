@@ -1828,6 +1828,9 @@ func (h *Handler) logUsageForRequest(c *gin.Context, input *database.UsageLogInp
 	markCyberPolicyUsageKind(input)
 	logUsageDiagnostic(c, input)
 	if state := c.GetString("asb_usage_state"); input.Channel == database.UpstreamChannelAeon && state != "" {
+		if evidence, ok := c.Get("asb_usage_evidence"); ok {
+			input.DiagnosticContext, _ = sjson.Set(input.DiagnosticContext, "asb_usage", evidence)
+		}
 		if raw, err := sjson.Set(input.DiagnosticContext, "asb_usage_state", state); err == nil {
 			input.DiagnosticContext = raw
 		}
@@ -1848,6 +1851,10 @@ func (h *Handler) logUsageForRequest(c *gin.Context, input *database.UsageLogInp
 				}
 				if receipt.usage != nil {
 					applyAeonResponseUsage(&entry, receipt.usage)
+					entry.DiagnosticContext, _ = sjson.Set(entry.DiagnosticContext, "asb_usage.receipts", 1)
+					if receipt.cumulative > 0 {
+						entry.DiagnosticContext, _ = sjson.Set(entry.DiagnosticContext, "asb_usage.upstream_total", receipt.cumulative)
+					}
 					entry.DiagnosticContext, _ = sjson.Set(entry.DiagnosticContext, "asb_usage_state", "reconciled")
 				}
 				h.logUsage(&entry)
