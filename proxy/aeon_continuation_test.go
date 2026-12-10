@@ -139,6 +139,9 @@ func TestAeonParkedTurnRoundTrip(t *testing.T) {
 		t.Fatal("upstream reused ID escaped to client")
 	}
 	outputs := fmt.Sprintf(`{"type":"function_call_output","call_id":%q,"output":[{"type":"input_text","text":"b"},{"type":"input_image","image_url":%q}]},{"type":"custom_tool_call_output","call_id":%q,"status":"incomplete","output":"a"}`, id2, pngURL, id1)
+	// Non-message items can be interleaved with or follow a batch of replies.
+	outputs = strings.Replace(outputs, `},{"type":"custom_tool_call_output"`, `},{"type":"reasoning","summary":[]},{"type":"custom_tool_call_output"`, 1)
+	outputs += `,{"type":"additional_tools","tools":[]}`
 	bare := []byte(`{"input":[` + outputs + `]}`)
 	if id, err := aeonContinuationAccount(73, bare); err != nil || id != acc.DBID {
 		t.Fatalf("affinity = %d %v", id, err)

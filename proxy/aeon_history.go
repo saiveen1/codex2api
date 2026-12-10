@@ -9,44 +9,15 @@ import (
 	"github.com/tidwall/gjson"
 )
 
-func aeonIsNewTranscript(body []byte) bool {
-	if prev := jsonbody.GetView(body, "previous_response_id"); prev.Type != gjson.Null {
-		return false
-	}
-	input := jsonbody.GetView(body, "input")
-	if !input.IsArray() {
-		return input.Type == gjson.String
-	}
-	var last gjson.Result
-	input.ForEach(func(_, it gjson.Result) bool { last = it; return true })
-	return aeonNewTranscriptTail(last)
-}
-
-func aeonNewTranscriptTail(last gjson.Result) bool {
-	if last.Type == gjson.String {
-		return true
-	}
-	switch last.Get("type").String() {
-	case "", "message":
-		switch last.Get("role").Str {
-		case "user", "developer", "system":
-			return true
-		}
-	}
-	return false
-}
-
-// A new instruction with a complete client-supplied transcript is not a claim on
-// an old parked turn. Preserve the historical tool data without executing it.
+// Only called for a fresh turn. Pair every historical tool call with its
+// result and preserve both as context for AddUserMessage.
 func aeonCompletedHistory(body []byte) ([]byte, error) {
 	input := jsonbody.GetView(body, "input")
 	if !input.IsArray() || jsonbody.GetView(body, "previous_response_id").Type != gjson.Null {
 		return body, nil
 	}
-	var last gjson.Result
 	hasTools := false
 	err := aeonEachInput(input, "input item", func(it gjson.Result) error {
-		last = it
 		switch it.Get("type").String() {
 		case "function_call", "custom_tool_call", "function_call_output", "custom_tool_call_output":
 			hasTools = true
@@ -56,7 +27,7 @@ func aeonCompletedHistory(body []byte) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if !hasTools || !aeonNewTranscriptTail(last) {
+	if !hasTools {
 		return body, nil
 	}
 	bad := errors.New("ASB needs complete, matching tool calls and outputs in replayed history")

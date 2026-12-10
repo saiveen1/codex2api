@@ -142,15 +142,15 @@ type aeonAnswer struct {
 	values []any
 }
 type aeonResume struct {
-	interruptedUsage map[string]any // same HTTP request, after a read-only reattach
-	repliesStarted   int            // absolute prefix length in park.calls
-	replyConsumed    bool
-	park             *aeonParked
-	answers          []aeonAnswer
-	outputHashes     []aeonDigest
-	chat             bool
-	slot             *aeonParkSlot
-	values           []any // validated new message, never stored in the cache
+	interruptedUsage                    map[string]any // same HTTP request, after a read-only reattach
+	repliesStarted                      int            // absolute prefix length in park.calls
+	replyConsumed                       bool
+	park                                *aeonParked
+	answers                             []aeonAnswer
+	replyDigest, history, policyHistory aeonHistoryDigest
+	chat                                bool
+	slot                                *aeonParkSlot
+	values                              []any // validated new message, never stored in the cache
 }
 
 // Kept separate so ordinary chats cannot exhaust pending tool capacity.
@@ -343,13 +343,6 @@ func (s *aeonParkSlot) beginReply() error {
 	return nil
 }
 
-func (r *aeonResume) outputsDigest() (d aeonHistoryDigest) {
-	for _, hash := range r.outputHashes {
-		d.add(hash)
-	}
-	return d
-}
-
 // Restore the unsent suffix and any usage awaiting a terminal response.
 func (r *aeonResume) allowReadRetry() error {
 	return r.finishReply(false)
@@ -371,7 +364,7 @@ func (r *aeonResume) finishReply(completed bool) error {
 	}
 	slot.restore = nil
 	p := *r.park
-	digest := r.outputsDigest()
+	digest := r.replyDigest
 	p.readRetry = &digest
 	p.repliesStarted = r.repliesStarted
 	p.unpublishedUsage = r.interruptedUsage
@@ -561,6 +554,33 @@ func aeonLookupContinuation(owner int64, body []byte, claimAccount int64, creden
 	return aeonLookupContinuationForTier(owner, body, claimAccount, credential, "")
 }
 
+type aeonReceiptBatch struct {
+	start, firstResult, count int
+	last                      gjson.Result
+}
+
+// Only a suffix of tool results can answer an outstanding server request.
+// Declarations and reasoning carry no new message. Keep them in the replay
+// history while counting and submitting only the actual results.
+func aeonTrailingReceipts(items []gjson.Result) (batch aeonReceiptBatch) {
+	for i := len(items) - 1; i >= 0; i-- {
+		typ := items[i].Get("type").Str
+		switch {
+		case typ == "reasoning" || typ == "additional_tools":
+			batch.start = i
+		case aeonOutputKind(typ):
+			if batch.count == 0 {
+				batch.last = items[i]
+			}
+			batch.start, batch.firstResult = i, i
+			batch.count++
+		default:
+			return batch
+		}
+	}
+	return batch
+}
+
 func aeonLookupContinuationForTier(owner int64, body []byte, claimAccount int64, credential, requestedTier string) (*aeonResume, error) {
 	if len(body) > security.MaxRequestBodySize || !utf8.Valid(body) || !json.Valid(body) {
 		return nil, errors.New("invalid or oversized ASB request")
@@ -572,44 +592,25 @@ func aeonLookupContinuationForTier(owner int64, body []byte, claimAccount int64,
 		return nil, errors.New("too many ASB input items")
 	}
 	var items []gjson.Result
-	if prev.Type == gjson.String && strings.HasPrefix(prev.String(), aeonChatPrefix) {
-		// A streamed response can announce its ID before it knows whether it
-		// ends in text or tool calls. The tail selects the store, not the ID alone.
-		if input.IsArray() {
-			items = input.Array()
-		}
-		if len(items) == 0 || !aeonOutputKind(items[len(items)-1].Get("type").String()) {
-			return aeonLookupChat(owner, root, body, claimAccount, credential)
-		}
-	}
-	if prev.Type == gjson.Null && aeonIsNewTranscript(body) {
-		return nil, nil
-	}
-	wanted := prev.Exists() && prev.Type != gjson.Null
-	if !wanted && input.IsArray() {
-		input.ForEach(func(_, it gjson.Result) bool {
-			switch it.Get("type").String() {
-			case "function_call", "custom_tool_call", "function_call_output", "custom_tool_call_output":
-				wanted = true
-			}
-			return !wanted
-		})
-	}
-	if !wanted {
-		return nil, nil
-	}
-	if items == nil && input.IsArray() {
+	if input.IsArray() {
 		items = input.Array()
 	}
-	if owner == 0 || len(items) == 0 || !aeonOutputKind(items[len(items)-1].Get("type").String()) {
+	batch := aeonTrailingReceipts(items)
+	if batch.count == 0 {
+		switch {
+		case prev.Type == gjson.Null:
+			return nil, nil // Fresh input is validated and rendered by aeonCompletedHistory.
+		case prev.Type == gjson.String && strings.HasPrefix(prev.Str, aeonChatPrefix):
+			return aeonLookupChat(owner, root, body, claimAccount, credential)
+		default:
+			return nil, errAeonContinuation
+		}
+	}
+	if prev.Type != gjson.Null && (prev.Type != gjson.String || prev.Str == "") {
 		return nil, errAeonContinuation
 	}
-	if prev.Exists() && prev.Type != gjson.Null && (prev.Type != gjson.String || prev.String() == "") {
-		return nil, errAeonContinuation
-	}
-	// Resolve using the last call ID even for a full replay containing older outputs.
-	last := items[len(items)-1].Get("call_id")
-	if last.Type != gjson.String || last.String() == "" {
+	last := batch.last.Get("call_id")
+	if owner == 0 || last.Type != gjson.String || last.Str == "" {
 		return nil, errAeonContinuation
 	}
 	aeonParkStore.Lock()
@@ -632,7 +633,7 @@ func aeonLookupContinuationForTier(owner int64, body []byte, claimAccount int64,
 		}
 	}
 	aeonParkStore.Unlock()
-	if p == nil || p.owner != owner || claimAccount != 0 && (p.account != claimAccount || p.credential != credential) || len(items) < len(p.calls) {
+	if p == nil || p.owner != owner || claimAccount != 0 && (p.account != claimAccount || p.credential != credential) || batch.count != len(p.calls) {
 		return nil, errAeonContinuation
 	}
 	if m := strings.TrimPrefix(root.Get("model").String(), "aeon/"); m != "" && m != p.model {
@@ -654,22 +655,36 @@ func aeonLookupContinuationForTier(owner int64, body []byte, claimAccount int64,
 	if n := root.Get(aeonAssistantItemsField).Int(); n > 0 && n != int64(p.lastOutput.count) {
 		return nil, errAeonContinuation
 	}
-	cut := len(items) - len(p.calls)
-	if cut > 0 && !aeonMatchesReplayPrefix(items[:cut], p) {
-		return nil, errors.New("ASB continuation history does not match the parked turn")
+	// Adjacent metadata can be part of the echoed history or newly supplied
+	// with the receipts. Preserve the old boundary when it matches.
+	start := batch.firstResult
+	if start > 0 && !aeonMatchesReplayPrefix(items[:start], p) {
+		if start == batch.start || batch.start > 0 && !aeonMatchesReplayPrefix(items[:batch.start], p) {
+			return nil, errors.New("ASB continuation history does not match the parked turn")
+		}
+		start = batch.start
 	}
 	plan, err := aeonPlanTools(body)
 	if err != nil {
 		return nil, err
 	}
-	r := &aeonResume{park: p.withToolInventory(plan, root.Get("tools").Exists())}
+	r := &aeonResume{park: p.withToolInventory(plan, root.Get("tools").Exists()), history: p.history, policyHistory: p.policyHistory}
 	byID := make(map[string]aeonAnswer, len(p.calls))
 	var images aeonInputBuilder
-	for _, it := range items[cut:] {
+	for _, it := range items[start:] {
+		digest := aeonDigestJSON(it.Raw, true)
+		r.history.add(digest)
+		if aeonPolicyMessage(it) {
+			r.policyHistory.add(aeonPolicyDigest(it))
+		}
 		typ := it.Get("type").String()
+		if !aeonOutputKind(typ) {
+			continue // metadata within the receipt batch
+		}
+		r.replyDigest.add(digest)
 		callID := it.Get("call_id")
 		id := callID.String()
-		if !aeonOutputKind(typ) || callID.Type != gjson.String || id == "" || byID[id].id != "" {
+		if callID.Type != gjson.String || id == "" || byID[id].id != "" {
 			return nil, errAeonContinuation
 		}
 		status := it.Get("status")
@@ -682,7 +697,6 @@ func aeonLookupContinuationForTier(owner int64, body []byte, claimAccount int64,
 			return nil, err
 		}
 		byID[id] = aeonAnswer{id: id, custom: typ == "custom_tool_call_output", failed: failed, values: values}
-		r.outputHashes = append(r.outputHashes, aeonDigestJSON(it.Raw, true))
 	}
 	for _, c := range p.calls {
 		a, ok := byID[c.id]
@@ -697,7 +711,7 @@ func aeonLookupContinuationForTier(owner int64, body []byte, claimAccount int64,
 		return nil, errAeonContinuation
 	}
 	if p.readRetry != nil {
-		if r.outputsDigest() != *p.readRetry || p.repliesStarted <= 0 || p.repliesStarted > len(r.answers) {
+		if r.replyDigest != *p.readRetry || p.repliesStarted <= 0 || p.repliesStarted > len(r.answers) {
 			return nil, errAeonContinuation
 		}
 		r.repliesStarted = p.repliesStarted

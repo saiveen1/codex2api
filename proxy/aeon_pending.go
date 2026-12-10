@@ -127,7 +127,7 @@ func (r *aeonResume) checkpointReply() error {
 	}
 	if store.journalDir != "" {
 		park := *r.park
-		digest := r.outputsDigest()
+		digest := r.replyDigest
 		park.readRetry = &digest
 		park.repliesStarted = r.repliesStarted + 1
 		park.unpublishedUsage = r.interruptedUsage

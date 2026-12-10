@@ -478,11 +478,8 @@ func executeAeonResponsesRequestForTier(ctx context.Context, account *auth.Accou
 				p.late, p.usageSeen = result.late, result.usageSeen
 				if resume != nil && !resume.chat {
 					p.instructions = resume.park.instructions
-					p.history = resume.park.history
-					p.policyHistory = resume.park.policyHistory
-					for _, digest := range resume.outputHashes {
-						p.history.add(digest)
-					}
+					p.history = resume.history
+					p.policyHistory = resume.policyHistory
 				} else {
 					p.instructions = aeonDigestJSON(root.Get("instructions").Raw, false)
 					input := root.Get("input")
