@@ -55,8 +55,31 @@ func aeonDigestJSON(raw string, inputItem bool) aeonDigest {
 				delete(m, "type")
 			case "function_call", "custom_tool_call":
 				// SDKs may omit these generated fields when echoing a call.
+				if m["type"] == "function_call" {
+					// PI parses then re-serializes function arguments. Never
+					// normalize custom input, invalid JSON or round integers.
+					if args, ok := m["arguments"].(string); ok && gjson.Valid(args) && gjson.Parse(args).IsObject() {
+						dec := json.NewDecoder(strings.NewReader(args))
+						dec.UseNumber()
+						var obj map[string]any
+						if dec.Decode(&obj) == nil {
+							canonical, _ := json.Marshal(obj)
+							m["arguments"] = string(canonical)
+						}
+					}
+				}
 				id, _ := m["call_id"].(string)
 				if m["id"] == "fc_"+id || m["id"] == "ctc_"+id {
+					delete(m, "id")
+				}
+				if m["status"] == "completed" {
+					delete(m, "status")
+				}
+			}
+			if _, typed := m["type"]; !typed && m["role"] == "assistant" {
+				// Message display IDs aren't call IDs. PI synthesizes them
+				// when the original assistant signature wasn't preserved.
+				if id, ok := m["id"].(string); ok && strings.HasPrefix(id, "msg_") {
 					delete(m, "id")
 				}
 				if m["status"] == "completed" {
