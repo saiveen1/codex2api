@@ -22,13 +22,13 @@ func withAeonOwner(ctx context.Context, owner int64) context.Context {
 }
 
 const (
-	aeonChatPrefix    = "resp_aeon_chat_"
-	aeonMaxChatTurns  = 256
-	aeonParkTTL       = 10 * time.Minute
-	aeonParkCapacity  = 256
-	aeonParkPerOwner  = 16
-	aeonMaxChainItems = 512
-	aeonMaxChainCalls = 128
+	aeonChatPrefix        = "resp_aeon_chat_"
+	aeonMaxChatTurns      = 256
+	aeonParkTTL           = 10 * time.Minute
+	aeonParkCapacity      = 256
+	aeonChatCachePerOwner = 16 // eviction policy for completed chat IDs, not request admission
+	aeonMaxChainItems     = 512
+	aeonMaxChainCalls     = 128
 )
 
 var errAeonContinuation = errors.New("unknown, expired, consumed or mismatched ASB continuation")
@@ -154,7 +154,7 @@ func aeonSaveChat(id string, p *aeonParked) error {
 			oldest = key
 		}
 	}
-	if owned >= aeonParkPerOwner {
+	if owned >= aeonChatCachePerOwner {
 		delete(aeonChatStore.entries, oldestOwned)
 	} else if len(aeonChatStore.entries) >= aeonParkCapacity {
 		delete(aeonChatStore.entries, oldest)
@@ -239,12 +239,6 @@ func aeonLookupChat(owner int64, root gjson.Result, body []byte, account int64, 
 	if aeonChatStore.entries[key] != p || !time.Now().Before(p.expires) {
 		return nil, errAeonContinuation
 	}
-	if len(p.kinds) != 0 {
-		r.slot, err = aeonReservePark(p.owner)
-		if err != nil {
-			return nil, err // Keep the chat ID usable when admission was refused.
-		}
-	}
 	delete(aeonChatStore.entries, key)
 	return r, nil
 }
@@ -262,29 +256,6 @@ var aeonParkStore = struct {
 	entries map[string]*aeonParked
 	slots   map[*aeonParkSlot]bool
 }{entries: make(map[string]*aeonParked), slots: make(map[*aeonParkSlot]bool)}
-
-func aeonReservePark(owner int64) (*aeonParkSlot, error) {
-	aeonParkStore.Lock()
-	defer aeonParkStore.Unlock()
-	aeonPruneLocked(time.Now())
-	count := 0
-	for _, p := range aeonParkStore.entries {
-		if p.owner == owner {
-			count++
-		}
-	}
-	for slot := range aeonParkStore.slots {
-		if slot.owner == owner {
-			count++
-		}
-	}
-	if owner == 0 || count >= aeonParkPerOwner || len(aeonParkStore.entries)+len(aeonParkStore.slots) >= aeonParkCapacity {
-		return nil, &AeonRPCError{Method: "/ToolCapacity", HTTPStatus: 429, Message: "ASB tool continuation capacity reached"}
-	}
-	slot := &aeonParkSlot{owner: owner}
-	aeonParkStore.slots[slot] = true
-	return slot, nil
-}
 
 func (s *aeonParkSlot) beginReply() { s.restore = nil }
 
@@ -322,8 +293,11 @@ func (s *aeonParkSlot) park(id string, p *aeonParked) error {
 	defer aeonParkStore.Unlock()
 	now := time.Now()
 	aeonPruneLocked(now)
-	if s == nil || s.owner != p.owner || !aeonParkStore.slots[s] || aeonParkStore.entries[id] != nil {
+	if aeonParkStore.entries[id] != nil || (s != nil && (s.owner != p.owner || !aeonParkStore.slots[s])) {
 		return errors.New("invalid ASB tool continuation reservation")
+	}
+	if s == nil && len(aeonParkStore.entries)+len(aeonParkStore.slots) >= aeonParkCapacity {
+		return &AeonRPCError{Method: "/ToolCapacity", HTTPStatus: 429, Message: "ASB pending tool continuation storage is full"}
 	}
 	delete(aeonParkStore.slots, s)
 	p.expires = now.Add(aeonParkTTL)

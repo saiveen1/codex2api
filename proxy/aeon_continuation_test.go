@@ -147,12 +147,7 @@ func TestAeonParkedTurnRoundTrip(t *testing.T) {
 func TestAeonParkClaimSingleUseAndExpiry(t *testing.T) {
 	id := randomAeonID()
 	p := &aeonParked{owner: 1, account: 2, credential: "cred", calls: []aeonPendingCall{{id: id, request: "7"}}}
-	slot, err := aeonReservePark(p.owner)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer slot.release()
-	if err := slot.park(id, p); err != nil {
+	if err := (*aeonParkSlot)(nil).park(id, p); err != nil {
 		t.Fatal(err)
 	}
 	body := []byte(fmt.Sprintf(`{"input":[{"type":"function_call_output","call_id":%q,"output":""}]}`, id))
@@ -368,7 +363,7 @@ func TestAeonCompletedChatCheckout(t *testing.T) {
 	}
 }
 
-func TestAeonParkReservationFairnessAndSendFailure(t *testing.T) {
+func TestAeonParkSendFailureIsNotReplayed(t *testing.T) {
 	const owner int64 = 709811
 	var attaches, replies atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
@@ -389,27 +384,7 @@ func TestAeonParkReservationFairnessAndSendFailure(t *testing.T) {
 	acc := newAeonTestAccount(srv.URL)
 	id := randomAeonID()
 	p := &aeonParked{owner: owner, account: acc.DBID, credential: aeonStandbyKey(acc.AeonConfig(), "", nil), thread: "H", turn: "T", model: "m", kinds: map[string]aeonToolKind{"foo": {name: "foo"}}, calls: []aeonPendingCall{{id: id, request: "r"}}}
-	for i := 0; i < aeonParkPerOwner; i++ {
-		slot, err := aeonReservePark(owner)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer slot.release()
-		if i == 0 {
-			if err := slot.park(id, p); err != nil {
-				t.Fatal(err)
-			}
-		}
-	}
-	other, err := aeonReservePark(owner + 1)
-	if err != nil {
-		t.Fatalf("owner exhausted another owner's capacity: %v", err)
-	}
-	other.release()
-	chatID := aeonChatPrefix + randomAeonID()
-	chat := *p
-	chat.calls = nil
-	if err := aeonSaveChat(chatID, &chat); err != nil {
+	if err := (*aeonParkSlot)(nil).park(id, p); err != nil {
 		t.Fatal(err)
 	}
 	post := func(body string, want int) {
@@ -424,27 +399,12 @@ func TestAeonParkReservationFairnessAndSendFailure(t *testing.T) {
 			t.Fatalf("got %d, want %d: %s", resp.StatusCode, want, raw)
 		}
 	}
-	post(`{"tools":[{"type":"function","name":"foo"}],"input":"new"}`, 429)
-	chatBody := fmt.Sprintf(`{"previous_response_id":%q,"input":"new"}`, chatID)
-	post(chatBody, 429)
-	if a, err := aeonContinuationAccount(owner, []byte(chatBody)); err != nil || a != acc.DBID {
-		t.Fatal("capacity rejection consumed chat ID")
-	}
-	if attaches.Load() != 0 {
-		t.Fatal("admission ran after Attach")
-	}
-	// The old tool call owns one of the slots already. It can run even at the cap.
 	answer := fmt.Sprintf(`{"previous_response_id":%q,"input":[{"type":"function_call_output","call_id":%q,"output":"ok"}]}`, id, id)
 	post(answer, 502)
 	post(answer, 400)
 	if attaches.Load() != 1 || replies.Load() != 1 {
 		t.Fatal("failed reply was retried")
 	}
-	slot, err := aeonReservePark(owner)
-	if err != nil {
-		t.Fatal("failed reply leaked its reservation")
-	}
-	slot.release()
 }
 
 func TestAeonParkPreSendFailuresKeepOriginalID(t *testing.T) {
@@ -461,11 +421,7 @@ func TestAeonParkPreSendFailuresKeepOriginalID(t *testing.T) {
 		}
 		id := randomAeonID()
 		p := &aeonParked{owner: 709815, account: acc.DBID, credential: aeonStandbyKey(cfg, "", nil), thread: "H", turn: "T", calls: []aeonPendingCall{{id: "c", request: "r"}}}
-		s, err := aeonReservePark(p.owner)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := s.park(id, p); err != nil {
+		if err := (*aeonParkSlot)(nil).park(id, p); err != nil {
 			t.Fatal(err)
 		}
 		expiry := p.expires
@@ -502,19 +458,118 @@ func TestAeonTextPrefixRequiresProof(t *testing.T) {
 }
 
 func TestAeonParkGlobalReservationBound(t *testing.T) {
-	var allocated int
+	const owner = 800000
+	var ids []string
+	defer func() {
+		aeonParkStore.Lock()
+		defer aeonParkStore.Unlock()
+		for _, id := range ids {
+			delete(aeonParkStore.entries, id)
+		}
+	}()
 	for i := 0; i <= aeonParkCapacity; i++ {
-		slot, err := aeonReservePark(int64(800000 + i))
+		id := randomAeonID()
+		err := (*aeonParkSlot)(nil).park(id, &aeonParked{owner: owner, account: 1})
 		if err != nil {
+			if e, ok := err.(*AeonRPCError); !ok || e.HTTPStatus != 429 {
+				t.Fatalf("unexpected park error: %v", err)
+			}
 			break
 		}
-		defer slot.release()
-		allocated++
+		ids = append(ids, id)
 	}
 	aeonParkStore.Lock()
 	total := len(aeonParkStore.entries) + len(aeonParkStore.slots)
 	aeonParkStore.Unlock()
-	if allocated == 0 || total != aeonParkCapacity {
-		t.Fatalf("global admission accounting: allocated=%d total=%d", allocated, total)
+	if len(ids) < 50 || total != aeonParkCapacity {
+		t.Fatalf("global park accounting: allocated=%d total=%d", len(ids), total)
+	}
+	srv, _ := fakeASBServer(t, "")
+	acc := newAeonTestAccount(srv.URL)
+	resp, err := ExecuteAeonResponsesRequest(withAeonOwner(t.Context(), owner), acc, []byte(`{"input":"ping","tools":[{"type":"function","name":"foo"}],"store":false}`), "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("full park storage blocked non-parking call: %d", resp.StatusCode)
+	}
+}
+
+func TestAeonFiftyConcurrentToolRequestsOneKey(t *testing.T) {
+	const n = 50
+	const owner = 709819
+	var started atomic.Int32
+	all := make(chan struct{})
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		switch gjson.GetBytes(raw, "method").String() {
+		case aeonMethodPrewarm:
+			fmt.Fprintf(w, `{"thread":{"id":%q}}`, randomAeonID())
+		case aeonMethodAddMessage:
+			if started.Add(1) == n {
+				close(all)
+			}
+			select {
+			case <-all:
+				fmt.Fprint(w, `{"turn":{"id":"T"}}`)
+			case <-r.Context().Done():
+			}
+		case aeonMethodAttach:
+			w.Header().Set("Content-Type", "application/x-ndjson")
+			w.(http.Flusher).Flush()
+			select {
+			case <-all:
+				fmt.Fprintln(w, `{"result":{"serverRequest":{"itemToolCall":{"id":{"string":"r"},"params":{"turnId":"T","tool":"foo","arguments":{}}}}}}`)
+			case <-r.Context().Done():
+			}
+		}
+	}))
+	defer srv.Close()
+	acc := newAeonTestAccount(srv.URL)
+	creds := aeonStandbyKey(acc.AeonConfig(), "", nil)
+	type result struct {
+		id, call string
+		err      error
+	}
+	results := make(chan result, n)
+	for range n {
+		go func() {
+			resp, err := ExecuteAeonResponsesRequest(withAeonOwner(ctx, owner), acc, []byte(`{"tools":[{"type":"function","name":"foo"}],"input":"hello"}`), "", nil)
+			if err != nil {
+				results <- result{err: err}
+				return
+			}
+			defer resp.Body.Close()
+			raw, _ := io.ReadAll(resp.Body)
+			if resp.StatusCode != 200 {
+				results <- result{err: fmt.Errorf("HTTP %d: %s", resp.StatusCode, raw)}
+				return
+			}
+			results <- result{id: gjson.GetBytes(raw, "id").String(), call: gjson.GetBytes(raw, "output.0.call_id").String()}
+		}()
+	}
+	var saved []result
+	for range n {
+		r := <-results
+		if r.err != nil || r.call == "" {
+			t.Errorf("missing parked tool: %v", r.err)
+		} else {
+			saved = append(saved, r)
+		}
+	}
+	if started.Load() != n {
+		t.Errorf("only %d reached upstream", started.Load())
+	}
+	for _, r := range saved {
+		body := []byte(fmt.Sprintf(`{"previous_response_id":%q,"input":[{"type":"function_call_output","call_id":%q,"output":"ok"}]}`, r.id, r.call))
+		resume, err := aeonLookupContinuation(owner, body, acc.DBID, creds)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resume.slot.beginReply()
+		resume.slot.release()
 	}
 }

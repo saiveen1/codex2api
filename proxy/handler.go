@@ -4244,9 +4244,9 @@ func (h *Handler) Responses(c *gin.Context) {
 			writeOpenAICodedError(c, http.StatusBadRequest, "invalid_file_reference", err.Error())
 			return
 		}
-		aeonAccountID, err = aeonContinuationAccount(owner, rawBody)
-		if err != nil {
-			writeOpenAICodedError(c, http.StatusBadRequest, "invalid_tool_continuation", err.Error())
+		var rejected bool
+		aeonAccountID, rejected = aeonHTTPContinuationAccount(c, owner, rawBody)
+		if rejected {
 			return
 		}
 	}
@@ -7653,7 +7653,7 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 			writeOpenAICodedError(c, http.StatusBadRequest, "invalid_request", "Invalid ASB model")
 			return
 		}
-		for _, field := range []string{"model", "stream", "store", "tools", "tool_choice", "parallel_tool_calls", "response_format", "stream_options"} {
+		for _, field := range []string{"model", "stream", "store", "tools", "tool_choice", "parallel_tool_calls", "response_format", "stream_options", "include"} {
 			if rejectDuplicateJSONField(c, rawBody, field) {
 				return
 			}
@@ -7663,6 +7663,15 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 			switch key.String() {
 			case "model", "messages", "stream", "tools", "tool_choice", "parallel_tool_calls", "n":
 				return true
+			case "include":
+				// Only forward the hosted search extension; do not expose other Responses includes in Chat.
+				if value.Type != gjson.Null {
+					entries := value.Array()
+					unsupported = !value.IsArray() || len(entries) == 0
+					for _, entry := range entries {
+						unsupported = unsupported || entry.Type != gjson.String || entry.Str != aeonSearchSourcesInclude
+					}
+				}
 			case "response_format":
 				unsupported = value.Type != gjson.Null && (!aeonOnlyFields(value, "type") || value.Get("type").String() != "text")
 			case "store":
@@ -7769,7 +7778,7 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 		messages = gjson.GetBytes(attachmentBody, "input").Array()
 		isStream := root.Get("stream").Bool()
 		asb := map[string]any{"model": model, "stream": isStream, "store": false}
-		for _, field := range []string{"tool_choice", "parallel_tool_calls"} {
+		for _, field := range []string{"tool_choice", "parallel_tool_calls", "include"} {
 			if v := root.Get(field); v.Type != gjson.Null {
 				asb[field] = json.RawMessage(v.Raw)
 			}
@@ -7881,9 +7890,8 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 		if rejectUnsupportedAeonInput(c, upstreamBody) {
 			return
 		}
-		aeonAccountID, err := aeonContinuationAccount(owner, upstreamBody)
-		if err != nil {
-			writeOpenAICodedError(c, http.StatusBadRequest, "invalid_tool_continuation", err.Error())
+		aeonAccountID, rejected := aeonHTTPContinuationAccount(c, owner, upstreamBody)
+		if rejected {
 			return
 		}
 		// Inspect the resolved Chat transcript with the Chat adapter, retaining

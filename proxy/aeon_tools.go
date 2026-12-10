@@ -37,11 +37,12 @@ type aeonToolKind struct {
 // Registration and decoding share this table; never resolve a missing scoped
 // tool by falling back to an unrelated top-level tool with the same name.
 type aeonToolPlan struct {
-	values         []any
-	kinds          map[string]aeonToolKind
-	topWire, names map[string]bool
-	count          int
-	hasAdditional  bool
+	values          []any
+	kinds           map[string]aeonToolKind
+	topWire, names  map[string]bool
+	count           int
+	hasAdditional   bool
+	hasHostedSearch bool
 }
 
 func aeonToolKey(ns, name string) string {
@@ -234,11 +235,79 @@ func (p *aeonToolPlan) add(t gjson.Result) error {
 	return nil
 }
 
-func (p *aeonToolPlan) addList(list gjson.Result) error {
+func aeonHostedSearchType(typ string) bool {
+	return typ == "web_search" || typ == "web_search_preview"
+}
+
+func aeonSearchStrings(v gjson.Result) bool {
+	if !v.IsArray() {
+		return false
+	}
+	for _, item := range v.Array() {
+		if item.Type != gjson.String {
+			return false
+		}
+	}
+	return true
+}
+
+// Recognize only pure hosted declarations. Their configuration is never sent
+// to Cloud (including location and domain filters), nor registered as a tool.
+func aeonHostedSearchDeclaration(tool gjson.Result) bool {
+	seen := make(map[string]bool, 7)
+	valid := true
+	tool.ForEach(func(k, v gjson.Result) bool {
+		key := k.String()
+		if seen[key] {
+			valid = false
+			return false
+		}
+		seen[key] = true
+		switch key {
+		case "type":
+			valid = v.Type == gjson.String && aeonHostedSearchType(v.String())
+		case "external_web_access", "indexed_web_access":
+			valid = v.Type == gjson.Null || v.Type == gjson.True || v.Type == gjson.False
+		case "search_context_size":
+			valid = v.Type == gjson.Null || v.Type == gjson.String && (v.Str == "low" || v.Str == "medium" || v.Str == "high")
+		case "search_content_types":
+			valid = v.Type == gjson.Null || aeonSearchStrings(v)
+		case "filters":
+			valid = v.Type == gjson.Null || aeonOnlyFields(v, "allowed_domains", "blocked_domains")
+			if valid && v.IsObject() {
+				v.ForEach(func(_, field gjson.Result) bool {
+					valid = field.Type == gjson.Null || aeonSearchStrings(field)
+					return valid
+				})
+			}
+		case "user_location":
+			valid = v.Type == gjson.Null || aeonOnlyFields(v, "type", "country", "region", "city", "timezone")
+			if valid && v.IsObject() {
+				v.ForEach(func(_, field gjson.Result) bool {
+					valid = field.Type == gjson.Null || field.Type == gjson.String
+					return valid
+				})
+			}
+		default:
+			valid = false
+		}
+		return valid
+	})
+	return valid && seen["type"]
+}
+
+func (p *aeonToolPlan) addList(list gjson.Result, topLevel bool) error {
 	if !list.IsArray() || list.Get("#").Int() > 128 {
 		return fmt.Errorf("invalid or oversized ASB tool list")
 	}
 	for _, item := range list.Array() {
+		if topLevel && aeonHostedSearchType(item.Get("type").String()) {
+			if !aeonHostedSearchDeclaration(item) {
+				return fmt.Errorf("unsupported ASB hosted web search declaration")
+			}
+			p.hasHostedSearch = true
+			continue
+		}
 		if err := p.add(item); err != nil {
 			return err
 		}
@@ -254,7 +323,7 @@ func (p *aeonToolPlan) additional(t gjson.Result) error {
 			return fmt.Errorf("mixed additional_tools declaration")
 		}
 		if !t.Get("name").Exists() && !t.Get("description").Exists() {
-			return p.addList(t.Get("tools"))
+			return p.addList(t.Get("tools"), false)
 		}
 		return p.add(t)
 	}
@@ -267,10 +336,10 @@ func (p *aeonToolPlan) additional(t gjson.Result) error {
 			return fmt.Errorf("mixed additional_tools declaration")
 		}
 		if key == "value" && v.IsArray() {
-			return p.addList(v)
+			return p.addList(v, false)
 		}
 		if key == "value" && aeonOnlyFields(v, "tools") && v.Get("tools").IsArray() {
-			return p.addList(v.Get("tools"))
+			return p.addList(v.Get("tools"), false)
 		}
 		if !v.IsObject() || key == "namespace" && (!v.Get("tools").IsArray() || !aeonToolName(v.Get("name"))) {
 			return fmt.Errorf("invalid additional_tools declaration")
@@ -288,11 +357,10 @@ func aeonPlanTools(body []byte) (*aeonToolPlan, error) {
 	if root.Get("additional_tools").Exists() {
 		return nil, fmt.Errorf("ASB additional_tools must be an input item")
 	}
-	if choice := root.Get("tool_choice"); choice.Exists() && (choice.Type != gjson.String || choice.String() != "auto") {
-		return nil, fmt.Errorf("ASB supports only auto tool_choice")
-	}
-	if v := root.Get("parallel_tool_calls"); v.Exists() && v.Type != gjson.True {
-		return nil, fmt.Errorf("ASB cannot disable parallel tool calls")
+	for _, field := range []string{"tools", "tool_choice", "parallel_tool_calls"} {
+		if _, err := aeonUniqueFileField(root, field); err != nil {
+			return nil, fmt.Errorf("duplicate ASB tool parameter: %s", field)
+		}
 	}
 	p := &aeonToolPlan{kinds: map[string]aeonToolKind{}, names: map[string]bool{}, topWire: map[string]bool{}}
 	tools := root.Get("tools")
@@ -301,9 +369,15 @@ func aeonPlanTools(body []byte) (*aeonToolPlan, error) {
 		return nil, fmt.Errorf("oversized ASB tools declaration")
 	}
 	if tools.Exists() {
-		if err := p.addList(tools); err != nil {
+		if err := p.addList(tools, true); err != nil {
 			return nil, err
 		}
+	}
+	if choice := root.Get("tool_choice"); choice.Exists() && (choice.Type != gjson.String || choice.String() != "auto") {
+		if p.hasHostedSearch || aeonHostedSearchType(choice.String()) || aeonHostedSearchType(choice.Get("type").String()) {
+			return nil, fmt.Errorf("ASB does not provide hosted web search and supports only auto tool_choice")
+		}
+		return nil, fmt.Errorf("ASB supports only auto tool_choice")
 	}
 	var err error
 	if input := root.Get("input"); input.IsArray() {
@@ -322,6 +396,9 @@ func aeonPlanTools(body []byte) (*aeonToolPlan, error) {
 	}
 	if err != nil {
 		return nil, err
+	}
+	if v := root.Get("parallel_tool_calls"); v.Exists() && v.Type != gjson.True && !(v.Type == gjson.False && p.hasHostedSearch && p.count == 0) {
+		return nil, fmt.Errorf("ASB cannot disable parallel tool calls")
 	}
 	return p, nil
 }

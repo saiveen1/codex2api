@@ -360,12 +360,6 @@ func executeAeonResponsesRequest(ctx context.Context, account *auth.Account, req
 		if len(kinds) > 0 && (owner == 0 || account.DBID <= 0) {
 			return aeonBadRequest(fmt.Errorf("ASB client tools require a key owner and stable account"))
 		}
-		if len(kinds) > 0 {
-			slot, err = aeonReservePark(owner)
-			if err != nil {
-				return aeonErrorResponse(err)
-			}
-		}
 		dynamicTools = plan.values
 	}
 	defer slot.release()

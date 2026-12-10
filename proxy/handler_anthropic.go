@@ -2175,8 +2175,12 @@ func prepareAeonMessages(rawBody []byte, model string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := validateAeonToolRequest(body); err != nil {
+	plan, err := aeonPlanTools(body)
+	if err != nil {
 		return nil, err
+	}
+	if plan.hasHostedSearch {
+		return nil, errors.New("ASB Messages supports only client tools")
 	}
 	if len(results) == 0 {
 		return body, nil

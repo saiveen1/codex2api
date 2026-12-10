@@ -453,9 +453,9 @@ Claude / Grok / Antigravity 等中继型账号不经 Resin，始终按第 2、3 
 Codex / Responses 客户端使用 `POST /v1/responses`；Chat Completions 和 Anthropic Messages 客户端分别使用 `POST /v1/chat/completions` 和 `POST /v1/messages`。均使用同一 ASB 账号池，支持 JSON 或 SSE，Chat 入口仍受 Key 的 Chat Completions 策略限制。模型目录为 `GET /v1/models`。支持文本、图文混排、客户端工具往返，以及 UTF-8 文本/代码附件。用量页和仪表盘可筛选 **Codex ASB**。失败不会静默重发到普通 Codex。
 
 - **读图和文件**：`input_image.image_url` 可传 PNG/JPEG/WebP 的 base64 data URL；`input_file.file_data` 可传 base64 编码的 UTF-8 附件。也可 `POST /v1/files` 用 multipart 上传 `file` 和 `purpose=user_data`，再在同一把 Key 的 `input_file`（文本）或 `input_image`（图片）中引用 `file_id`。用完可 `DELETE /v1/files/:id`。上传文本单个限 256 KiB，上传图片单个限 1 MiB。临时上传只在当前网关实例内有效，30 分钟到期，重启不保留。不会抓取远程 URL、读取服务器路径或解析 PDF/Office 文档。
-- **工具**：客户端声明 `function` 或 `custom` 工具；收到 `function_call` / `custom_tool_call` 后在客户端执行，再用同一 Key 提交匹配的 `call_id` 和 `function_call_output` / `custom_tool_call_output`。网关自动找回原账号和暂停的轮次，不执行客户端命令。工具暂停状态单次消费，最长 10 分钟，实例重启后失效。多实例请使用粘性路由。不要把未确认是否提交过的工具结果再发一次。
+- **工具**：客户端声明 `function` 或 `custom` 工具；收到 `function_call` / `custom_tool_call` 后在客户端执行，再用同一 Key 提交匹配的 `call_id` 和 `function_call_output` / `custom_tool_call_output`。网关自动找回原账号和暂停的轮次，不执行客户端命令。声明工具不预占续调名额，执行并发遵循账号和 API Key 设置。只有实际发出工具调用才计入待回传存储（每实例最多 256 条，最长 10 分钟）；实例重启后失效。多实例请使用粘性路由。不要把未确认是否提交过的工具结果再发一次。
 - **普通多轮**：Responses 可携带上一轮 `previous_response_id` 续聊。使用同一 Key、账号和模型；普通回复 `store:false` 不保存新轮次句柄。也可由客户端发送完整历史。Chat 和 Messages 使用各自的历史及工具回复格式。
-- **协议边界**：支持客户端工具（包括 Responses namespace 和 `additional_tools`）；不在网关执行 shell。使用 HTTP/SSE，非 WebSocket。模型侧托管工具、图像生成、语法约束 custom 工具及任意强制输出格式不属于上述支持范围。
+- **协议边界**：支持客户端工具（包括 Responses namespace 和 `additional_tools`）；不在网关执行 shell。使用 HTTP/SSE，非 WebSocket。客户端可附带可选的 `web_search` / `web_search_preview` 声明；网关允许普通对话继续，用 HTTP `Warning` 提示不会执行托管搜索，不产生搜索来源。强制要求搜索仍返回 `400 unsupported_parameter`。模型侧托管工具、图像生成、语法约束 custom 工具及任意强制输出格式不属于上述支持范围。
 
 验收一条：
 

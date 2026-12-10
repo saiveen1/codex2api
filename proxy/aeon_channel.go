@@ -40,11 +40,14 @@ func rejectAeonEndpoint(c *gin.Context) bool {
 	return true
 }
 
+const aeonSearchSourcesInclude = "web_search_call.action.sources"
+
 func rejectUnsupportedAeonInput(c *gin.Context, body []byte) bool {
 	if !isAeonRequest(c) {
 		return false
 	}
-	if err := validateAeonToolRequest(body); err != nil {
+	plan, err := aeonPlanTools(body)
+	if err != nil {
 		writeOpenAICodedError(c, http.StatusBadRequest, "unsupported_parameter", err.Error())
 		return true
 	}
@@ -60,13 +63,39 @@ func rejectUnsupportedAeonInput(c *gin.Context, body []byte) bool {
 		writeOpenAICodedError(c, http.StatusBadRequest, "unsupported_parameter", "ASB supports only the text output format")
 		return true
 	}
-	for _, include := range root.Get("include").Array() {
-		if include.String() != codexReasoningEncryptedContentInclude {
+	includes, err := aeonUniqueFileField(root, "include")
+	if err != nil || includes.Type != gjson.Null && !includes.IsArray() {
+		writeOpenAICodedError(c, http.StatusBadRequest, "unsupported_parameter", "Invalid ASB include field")
+		return true
+	}
+	for _, include := range includes.Array() {
+		if include.Type != gjson.String || include.Str != codexReasoningEncryptedContentInclude && !(plan.hasHostedSearch && include.Str == aeonSearchSourcesInclude) {
 			writeOpenAICodedError(c, http.StatusBadRequest, "unsupported_parameter", "Unsupported ASB include field")
 			return true
 		}
 	}
+	if plan.hasHostedSearch {
+		c.Writer.Header().Add("Warning", `299 codex2api "ASB ignores optional hosted web search declarations; hosted web search is unavailable"`)
+	}
 	return false
+}
+
+// The resumed thread can inherit dynamic tools not present in this request.
+// Check its owned registration before accepting a request to disable parallel calls.
+func aeonHTTPContinuationAccount(c *gin.Context, owner int64, body []byte) (int64, bool) {
+	r, err := aeonLookupContinuation(owner, body, 0, "")
+	if err != nil {
+		writeOpenAICodedError(c, http.StatusBadRequest, "invalid_tool_continuation", err.Error())
+		return 0, true
+	}
+	if r == nil {
+		return 0, false
+	}
+	if gjson.GetBytes(body, "parallel_tool_calls").Type == gjson.False && len(r.park.kinds) != 0 {
+		writeOpenAICodedError(c, http.StatusBadRequest, "unsupported_parameter", "ASB cannot disable parallel tool calls on a thread with client tools")
+		return 0, true
+	}
+	return r.park.account, false
 }
 
 // AeonVisibleModelIDs 是 Aeon 通道默认对外暴露的模型集合。
