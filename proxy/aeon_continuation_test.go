@@ -72,6 +72,9 @@ func TestAeonParkedTurnRoundTrip(t *testing.T) {
 				return // premature EOF after a fresh receipt
 			}
 			if n == 3 {
+				// The client has already started the next request. Usage for the
+				// previous tool call arrives on its original Attach shortly after.
+				time.AfterFunc(80*time.Millisecond, func() { close(lateGate) })
 				return
 			}
 			if n == 1 {
@@ -122,14 +125,9 @@ func TestAeonParkedTurnRoundTrip(t *testing.T) {
 		return raw
 	}
 	park := post([]byte(`{"model":"gpt-6.1-terra","input":[`+initialItems+`],"tools":[{"type":"function","name":"client_functions"},{"type":"function","name":"lookup"}]}`), 200)
-	close(lateGate)
 	firstPark := aeonParkStore.entries[gjson.GetBytes(park, "id").String()]
 	if firstPark == nil || firstPark.late == nil {
 		t.Fatal("no parked receipt reader")
-	}
-	<-firstPark.late.done
-	if u := firstPark.late.usage; u == nil || u.TotalTokens != 117 {
-		t.Fatal("missing late parked usage", u)
 	}
 	items := gjson.GetBytes(park, "output").Array()
 	if len(items) != 3 || items[0].Get("content.0.text").String() != "before" || items[1].Get("input").String() != "raw\ninput" || items[1].Get("type").String() != "custom_tool_call" || items[1].Get("name").String() != "apply_patch" || items[1].Get("namespace").String() != "functions" || items[2].Get("arguments").String() != `{"n":9007199254740993}` {
@@ -169,6 +167,10 @@ func TestAeonParkedTurnRoundTrip(t *testing.T) {
 		t.Fatal("failed Attach sent a reply or retried automatically")
 	}
 	secondPark := post(body, 200)
+	<-firstPark.late.done
+	if u := firstPark.late.usage; u == nil || u.TotalTokens != 117 {
+		t.Fatal("missing late parked usage after a fast continuation", u)
+	}
 	if gjson.GetBytes(secondPark, "usage").IsObject() {
 		t.Fatal("already collected tool receipt billed again")
 	}

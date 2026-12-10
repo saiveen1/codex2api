@@ -744,8 +744,13 @@ func executeAeonTurnWithTimeouts(ctx context.Context, client *http.Client, cfg a
 	if resume != nil && !chat {
 		maps.Copy(usageSeen, resume.park.usageSeen)
 		if prior := resume.park.late; prior != nil {
-			prior.cancel()
-			<-prior.done
+			// Let the preceding request finish its bounded receipt window before
+			// submitting answers that may generate usage for the same turn ID.
+			select {
+			case <-prior.done:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
 			if prior.usage != nil {
 				usageSeen[prior.fingerprint] = true
 			}
