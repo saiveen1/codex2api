@@ -30,7 +30,20 @@ var cloudBuiltinToolNames = map[string]bool{
 
 const aeonClientToolPrefix = "client_"
 
+// Codex's native exec grammar accepts nonempty source, optionally preceded by
+// an @exec pragma. Match only this grammar; arbitrary Lark is not supported.
+const aeonExecSourceGrammar = `start: pragma_source | plain_source
+pragma_source: PRAGMA_LINE NEWLINE SOURCE
+plain_source: SOURCE
+
+PRAGMA_LINE: /[ \t]*\/\/ @exec:[^\r\n]*/
+NEWLINE: /\r?\n/
+SOURCE: /[\s\S]+/`
+
+type aeonSerialCallsKey struct{}
+
 type aeonToolKind struct {
+	nonemptySource               bool
 	name, namespace              string
 	custom, additional, disabled bool
 	schema                       aeonDigest
@@ -148,8 +161,10 @@ func (p *aeonToolPlan) leaf(t gjson.Result, ns, wireNS string) (any, error) {
 			return nil, err
 		}
 	}
-	if format := spec.Get("format"); format.Exists() && (!custom || !aeonOnlyFields(format, "type") || format.Get("type").String() != "text") {
-		return nil, fmt.Errorf("ASB custom tools support only text format")
+	format := spec.Get("format")
+	nonempty := custom && aeonOnlyFields(format, "type", "syntax", "definition") && format.Get("type").Str == "grammar" && format.Get("syntax").Str == "lark" && strings.TrimSpace(strings.ReplaceAll(format.Get("definition").Str, "\r\n", "\n")) == aeonExecSourceGrammar
+	if format.Exists() && !nonempty && (!custom || !aeonOnlyFields(format, "type") || format.Get("type").String() != "text") {
+		return nil, fmt.Errorf("unsupported ASB custom tool grammar or format")
 	}
 	description := desc.String()
 	if custom {
@@ -179,7 +194,7 @@ func (p *aeonToolPlan) leaf(t gjson.Result, ns, wireNS string) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	p.kinds[strings.Clone(aeonToolKey(wireNS, wire))] = aeonToolKind{name: strings.Clone(name), namespace: strings.Clone(ns), custom: custom, strict: strictSchema, schema: aeonDigestJSON(string(schemaJSON), false), additional: p.hasAdditional}
+	p.kinds[strings.Clone(aeonToolKey(wireNS, wire))] = aeonToolKind{name: strings.Clone(name), namespace: strings.Clone(ns), custom: custom, strict: strictSchema, nonemptySource: nonempty, schema: aeonDigestJSON(string(schemaJSON), false), additional: p.hasAdditional}
 	fn := map[string]any{"name": wire, "inputSchema": inputSchema}
 	if description != "" {
 		fn["description"] = description
@@ -337,11 +352,22 @@ func (p *aeonToolPlan) additional(t gjson.Result) error {
 	// Reject mixed declarations/data rather than silently dropping a message,
 	// media attachment or another declaration when stripping this item.
 	if t.Get("tools").Exists() {
+		if !t.Get("name").Exists() && !t.Get("description").Exists() && aeonOnlyFields(t, "type", "id", "role", "tools") {
+			for _, field := range []string{"id", "role", "tools", "type"} {
+				if _, err := aeonUniqueFileField(t, field); err != nil {
+					return err
+				}
+			}
+			if id := t.Get("id"); id.Exists() && (id.Type != gjson.String || id.Str == "" || len(id.Str) > 256) {
+				return fmt.Errorf("invalid additional_tools id")
+			}
+			if role := t.Get("role"); role.Exists() && (role.Type != gjson.String || role.Str != "developer") {
+				return fmt.Errorf("invalid additional_tools role")
+			}
+			return p.addList(t.Get("tools"), false)
+		}
 		if !aeonOnlyFields(t, "type", "tools", "name", "description") {
 			return fmt.Errorf("mixed additional_tools declaration")
-		}
-		if !t.Get("name").Exists() && !t.Get("description").Exists() {
-			return p.addList(t.Get("tools"), false)
 		}
 		return p.add(t)
 	}
@@ -421,8 +447,8 @@ func aeonPlanTools(body []byte) (*aeonToolPlan, error) {
 			return nil, fmt.Errorf("ASB supports only auto tool_choice with tools; none requires no client tools")
 		}
 	}
-	if v := root.Get("parallel_tool_calls"); v.Type != gjson.Null && v.Type != gjson.True && !(v.Type == gjson.False && p.count == 0) {
-		return nil, fmt.Errorf("ASB cannot disable parallel tool calls with client tools")
+	if v := root.Get("parallel_tool_calls"); v.Type != gjson.Null && v.Type != gjson.True && v.Type != gjson.False {
+		return nil, fmt.Errorf("ASB parallel_tool_calls must be boolean")
 	}
 	return p, nil
 }
@@ -515,6 +541,9 @@ func aeonParseToolCall(tc gjson.Result, kinds map[string]aeonToolKind) (aeonTool
 			return aeonToolCallItem{}, false
 		}
 		args = wrapped.Get("input").String()
+		if kind.nonemptySource && args == "" {
+			return aeonToolCallItem{}, false
+		}
 	}
 	return aeonToolCallItem{RequestID: strings.Clone(reqID), CallID: "call_aeon_" + randomAeonID(), Name: kind.name, Namespace: kind.namespace, Arguments: args, Custom: kind.custom}, true
 }

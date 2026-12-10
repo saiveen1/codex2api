@@ -990,6 +990,14 @@ func executeAeonTurnWithTimeouts(ctx context.Context, client *http.Client, cfg a
 			if err := markProgress(); err != nil {
 				return nil, err
 			}
+			if ctx.Value(aeonSerialCallsKey{}) == true {
+				// Only acknowledge/park the call actually delivered. Further
+				// pending requests can be observed on the next Attach.
+				if err := finishText(); err != nil {
+					return nil, err
+				}
+				return result, nil
+			}
 			// Park without waiting for turnCompleted. Allow a short window for sibling calls;
 			// later calls can also arrive on the next Attach.
 			if parkTimer == nil {

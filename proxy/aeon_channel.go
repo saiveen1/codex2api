@@ -191,9 +191,6 @@ func aeonValidateInheritedToolControls(body []byte, count int) error {
 	if gjson.GetBytes(body, "tool_choice").String() == "none" {
 		return errors.New("ASB cannot disable tools on a thread with client tools")
 	}
-	if gjson.GetBytes(body, "parallel_tool_calls").Type == gjson.False {
-		return errors.New("ASB cannot disable parallel tool calls on a thread with client tools")
-	}
 	return nil
 }
 

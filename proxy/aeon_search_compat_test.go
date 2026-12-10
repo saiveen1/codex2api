@@ -140,7 +140,7 @@ func TestAeonHostedSearchCompatibilityHTTP(t *testing.T) {
 			{"named hosted declaration", `"tools":[{"type":"web_search","name":"search"}]`, "hosted web search declaration"},
 			{"malformed web access flag", `"tools":[{"type":"web_search","external_web_access":"true"}]`, "hosted web search declaration"},
 			{"non-top-level hosted declaration", `"tools":[{"type":"namespace","name":"ns","tools":[{"type":"web_search"}]}]`, "unsupported ASB tool type"},
-			{"parallel disabled with client tool", `"tools":[{"type":"web_search"},{"type":"function","name":"lookup"}],"parallel_tool_calls":false`, "cannot disable parallel tool calls"},
+			{"invalid parallel control", `"tools":[{"type":"web_search"},{"type":"function","name":"lookup"}],"parallel_tool_calls":"false"`, "must be boolean"},
 			{"unknown include", hosted + `,"include":["file_search_call.results"]`, "include"},
 			{"sources without hosted search", includes, "include"},
 		} {

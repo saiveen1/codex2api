@@ -404,6 +404,9 @@ func executeAeonResponsesRequestForTier(ctx context.Context, account *auth.Accou
 			}
 		}
 	}
+	if root.Get("parallel_tool_calls").Type == gjson.False {
+		ctx = context.WithValue(ctx, aeonSerialCallsKey{}, true)
+	}
 	ctx = withAeonEffort(ctx, effort)
 	run := func(ctx context.Context, live *aeonLiveStream) (*http.Response, error) {
 		defer slot.release()

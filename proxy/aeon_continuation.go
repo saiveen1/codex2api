@@ -183,7 +183,7 @@ func (p *aeonParked) withToolInventory(plan *aeonToolPlan, topSupplied bool) *ae
 	for wire, old := range p.kinds {
 		now, present := byName[aeonToolKey(old.namespace, old.name)]
 		if present || topSupplied || (old.additional && plan.hasAdditional) {
-			old.disabled = !present || old.custom != now.custom || old.schema != now.schema || (old.strict == nil) != (now.strict == nil)
+			old.disabled = !present || old.custom != now.custom || old.nonemptySource != now.nonemptySource || old.schema != now.schema || (old.strict == nil) != (now.strict == nil)
 		}
 		view.kinds[wire] = old
 	}

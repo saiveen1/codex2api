@@ -458,7 +458,7 @@ Codex / Responses 客户端使用 `POST /v1/responses`；Chat Completions 和 An
 - **长文本与流式**：纯文本输入和工具结果沿用网关请求体预算。模型回复按增量转发，不设从开局计时的 75 秒总闸；仍受请求截止、首字和无进展超时保护。中途失败不会伪造完成帧。模型上下文、图片、输出与 SSE 单行预算仍适用，网关不会静默删改内容。
 - **普通多轮**：Responses 可携带上一轮 `previous_response_id` 续聊。使用同一 Key、账号和模型；普通回复 `store:false` 不保存新轮次句柄。普通会话与待回传工具分库存放，各自最多 256 条、10 分钟有效；容量满时不淘汰仍有效的旧会话。若已执行的工具轮返回最终答案时普通会话库已满，仍交付答案，并以 `store:false` 和 `metadata.asb_continuation=not_saved_capacity` 标明没有保存新 ID；后续可发完整历史。发送新消息之前遇到错误可再使用原 ID，已交给上游发送后不自动重放。也可由客户端发送完整历史。Chat 和 Messages 使用各自的历史及工具回复格式。
 - **严格函数工具**：`strict:true` 的函数调用会在交给客户端前检查参数。支持 `type`（含可空类型列表）、`properties`、`required`、布尔 `additionalProperties`、`items` 和字符串 `enum`。未实现的约束（如 `$ref`、`pattern`）在注册时拒绝；不合规的工具参数不会交给客户端执行。
-- **协议边界**：支持客户端工具（包括 Responses namespace 和 `additional_tools`）；不在网关执行 shell。使用 HTTP/SSE，非 WebSocket。客户端可附带可选的 `web_search` / `web_search_preview` 声明；网关允许普通对话继续，用 HTTP `Warning` 提示不会执行托管搜索，不产生搜索来源。强制要求搜索仍返回 `400 unsupported_parameter`。模型侧托管工具、图像生成、语法约束 custom 工具及任意强制输出格式不属于上述支持范围。
+- **协议边界**：支持客户端工具（包括 Responses namespace 和 `additional_tools`）；不在网关执行 shell。使用 HTTP/SSE，非 WebSocket。客户端可附带可选的 `web_search` / `web_search_preview` 声明；网关允许普通对话继续，用 HTTP `Warning` 提示不会执行托管搜索，不产生搜索来源。强制要求搜索仍返回 `400 unsupported_parameter`。模型侧托管工具、图像生成、任意强制输出格式不属于上述支持范围。原生 Codex 的 `additional_tools` 声明可携带 `id` 和 `role:"developer"`；其 `functions.exec` 非空源文本语法由网关校验、客户端执行。其余未实现的 custom 语法仍会明确拒绝。`parallel_tool_calls:false` 每次最多交付一个调用。
 
 验收一条：
 

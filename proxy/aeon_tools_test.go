@@ -119,7 +119,7 @@ func TestAeonToolControlsRespectRegisteredTools(t *testing.T) {
 		{`{"tools":[],"tool_choice":"none","parallel_tool_calls":false}`, true},
 		{`{"tools":[{"type":"web_search"}],"tool_choice":"none"}`, true},
 		{`{"tools":[{"type":"function","name":"x"}],"tool_choice":"none"}`, false},
-		{`{"input":[{"type":"additional_tools","tool":{"name":"x"}}],"parallel_tool_calls":false}`, false},
+		{`{"input":[{"type":"additional_tools","tool":{"name":"x"}}],"parallel_tool_calls":false}`, true},
 		{`{"tool_choice":"auto","parallel_tool_calls":"false"}`, false},
 		{`{"tools":[{"type":"function","name":"x","strict":false,"strict":true}]}`, false},
 		{`{"tools":[{"type":"custom","name":"x","strict":true}]}`, false},
