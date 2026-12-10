@@ -961,7 +961,20 @@ func executeAeonTurnWithTimeouts(ctx context.Context, client *http.Client, cfg a
 				mismatches++
 				continue
 			}
-			if id := aeonRequestID(tc.Get("id")); result.seenRequests[id] {
+			id := aeonRequestID(tc.Get("id"))
+			if result.seenRequests[id] {
+				continue
+			}
+			// The original thread still knows this tool, but the client withdrew
+			// it. Resolve that server request without dispatching a client call.
+			if k := kinds[aeonToolKey(params.Get("namespace").String(), params.Get("tool").String())]; k.disabled && id != "" && len(id) <= 256 && len(result.seenRequests) < aeonMaxChainCalls && params.Get("turnId").String() == result.TurnID {
+				result.seenRequests[id] = true
+				method = aeonMethodRespond
+				_, err := aeonCallUnary(ctx, client, cfg, method, map[string]any{"threadId": threadID, "requestId": id, "error": map[string]any{"code": -32601, "message": "Tool unavailable in the current client inventory"}})
+				if err != nil {
+					return nil, err
+				}
+				method = aeonMethodAttach
 				continue
 			}
 			call, ok := aeonParseToolCall(tc, kinds)

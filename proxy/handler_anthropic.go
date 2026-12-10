@@ -2340,7 +2340,7 @@ func (h *Handler) serveAeonMessages(c *gin.Context, rawBody []byte, model string
 	}
 	var continuationAccount int64
 	if resume != nil {
-		if err := aeonValidateInheritedToolControls(body, len(resume.park.kinds)); err != nil {
+		if err := aeonValidateInheritedToolControls(body, resume.park.activeTools()); err != nil {
 			sendAnthropicError(c, http.StatusBadRequest, ErrorTypeInvalidRequest, err.Error())
 			return
 		}

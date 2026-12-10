@@ -428,12 +428,6 @@ func executeAeonResponsesRequestForTier(ctx context.Context, account *auth.Accou
 		if len(result.ToolCalls) > 0 || storeChat {
 			p := &aeonParked{owner: owner, account: account.DBID, credential: credential, thread: strings.Clone(result.ThreadID), turn: strings.Clone(result.TurnID), model: strings.Clone(model), kinds: kinds, completedTurns: result.previousTurns,
 				effort: effort, requestedServiceTier: requestedTier, actualServiceTier: result.ActualServiceTier}
-			if resume != nil {
-				p.tools, p.additional = resume.park.tools, resume.park.additional
-			} else {
-				p.tools = aeonDigestJSON(root.Get("tools").Raw, false)
-				p.additional = aeonAdditionalDigest(root.Get("input"))
-			}
 			if storeChat {
 				if err := slot.saveChat(responseID, p); err != nil {
 					rpc, full := err.(*AeonRPCError)

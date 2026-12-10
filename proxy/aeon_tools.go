@@ -31,9 +31,10 @@ var cloudBuiltinToolNames = map[string]bool{
 const aeonClientToolPrefix = "client_"
 
 type aeonToolKind struct {
-	name, namespace string
-	custom          bool
-	strict          *aeonStrictSchema
+	name, namespace              string
+	custom, additional, disabled bool
+	schema                       aeonDigest
+	strict                       *aeonStrictSchema
 }
 
 // Registration and decoding share this table; never resolve a missing scoped
@@ -174,7 +175,11 @@ func (p *aeonToolPlan) leaf(t gjson.Result, ns, wireNS string) (any, error) {
 	if p.count > 128 {
 		return nil, fmt.Errorf("too many ASB tools")
 	}
-	p.kinds[strings.Clone(aeonToolKey(wireNS, wire))] = aeonToolKind{name: strings.Clone(name), namespace: strings.Clone(ns), custom: custom, strict: strictSchema}
+	schemaJSON, err := json.Marshal(inputSchema)
+	if err != nil {
+		return nil, err
+	}
+	p.kinds[strings.Clone(aeonToolKey(wireNS, wire))] = aeonToolKind{name: strings.Clone(name), namespace: strings.Clone(ns), custom: custom, strict: strictSchema, schema: aeonDigestJSON(string(schemaJSON), false), additional: p.hasAdditional}
 	fn := map[string]any{"name": wire, "inputSchema": inputSchema}
 	if description != "" {
 		fn["description"] = description
@@ -490,7 +495,7 @@ func aeonParseToolCall(tc gjson.Result, kinds map[string]aeonToolKind) (aeonTool
 		return aeonToolCallItem{}, false
 	}
 	kind, ok := kinds[aeonToolKey(ns.String(), name.String())]
-	if !ok || reqID == "" || len(reqID) > 256 {
+	if !ok || kind.disabled || reqID == "" || len(reqID) > 256 {
 		return aeonToolCallItem{}, false
 	}
 	args := "{}"

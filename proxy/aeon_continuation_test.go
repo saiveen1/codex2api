@@ -127,7 +127,9 @@ func TestAeonParkedTurnRoundTrip(t *testing.T) {
 	for _, it := range items {
 		prefix = append(prefix, it.Raw)
 	}
-	body := []byte(fmt.Sprintf(`{"previous_response_id":%q,"input":[%s,%s]}`, gjson.GetBytes(park, "id").String(), strings.Join(prefix, ","), outputs))
+	// A client refreshes its inventory between execution and delivery: drop
+	// one tool, keep lookup with a new description, and advertise a new tool.
+	body := []byte(fmt.Sprintf(`{"previous_response_id":%q,"tools":[{"type":"function","name":"lookup","description":"updated"},{"type":"function","name":"next_turn_only"}],"input":[%s,%s]}`, gjson.GetBytes(park, "id").String(), strings.Join(prefix, ","), outputs))
 	post([]byte(strings.Replace(string(body), `"prior"`, `"edited"`, 1)), 400)
 	post([]byte(strings.Replace(string(body), `"name":"functions"`, `"name":"other"`, 1)), 400)
 	post(body, http.StatusBadGateway)
@@ -326,7 +328,7 @@ func TestAeonCompletedChatResume(t *testing.T) {
 	if resumes.Load() != 0 {
 		t.Fatal("invalid claim reached ASB")
 	}
-	second := post(11, secondBody, 200)
+	second := post(11, strings.Replace(secondBody, `"input"`, `"tools":[],"input"`, 1), 200)
 	if second.Get("output.0.content.0.text").String() != "answer2" {
 		t.Fatalf("received stale answer: %s", second.Raw)
 	}

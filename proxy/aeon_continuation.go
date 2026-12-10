@@ -111,19 +111,19 @@ func (p aeonTextPrefix) suffix(id string, full []byte, snapshot bool) ([]byte, e
 }
 
 type aeonParked struct {
-	owner, account                  int64
-	thread, turn, model, effort     string
-	requestedServiceTier            string
-	actualServiceTier               string
-	credential                      string // one-way fingerprint, never the token
-	tools, instructions, additional aeonDigest
-	completedTurns                  map[aeonDigest]bool
-	kinds                           map[string]aeonToolKind
-	history, lastOutput             aeonHistoryDigest
-	calls                           []aeonPendingCall
-	seenRequests                    map[string]bool
-	seenText                        map[aeonDigest]aeonTextPrefix
-	expires                         time.Time
+	owner, account              int64
+	thread, turn, model, effort string
+	requestedServiceTier        string
+	actualServiceTier           string
+	credential                  string // one-way fingerprint, never the token
+	instructions                aeonDigest
+	completedTurns              map[aeonDigest]bool
+	kinds                       map[string]aeonToolKind
+	history, lastOutput         aeonHistoryDigest
+	calls                       []aeonPendingCall
+	seenRequests                map[string]bool
+	seenText                    map[aeonDigest]aeonTextPrefix
+	expires                     time.Time
 }
 
 type aeonAnswer struct {
@@ -167,20 +167,37 @@ func (s *aeonParkSlot) saveChat(id string, p *aeonParked) error {
 	return aeonChatStore.save(s, id, p, "/ChatCapacity", "ASB conversation storage is full")
 }
 
-func aeonAdditionalDigest(input gjson.Result) aeonDigest {
-	h := sha256.New()
-	if input.IsArray() {
-		input.ForEach(func(_, item gjson.Result) bool {
-			if item.Get("type").String() == "additional_tools" {
-				d := aeonDigestJSON(item.Raw, false)
-				h.Write(d[:])
-			}
-			return true
-		})
+// A tool receipt answers a specific server request, not a declaration list.
+// Keep original wire aliases: reordering collisions may allocate different ones
+// on the client. Only tools present with the original contract may be called.
+func (p *aeonParked) withToolInventory(plan *aeonToolPlan, topSupplied bool) *aeonParked {
+	if !topSupplied && !plan.hasAdditional {
+		return p
 	}
-	var sum aeonDigest
-	copy(sum[:], h.Sum(nil))
-	return sum
+	byName := make(map[string]aeonToolKind, len(plan.kinds))
+	for _, k := range plan.kinds {
+		byName[aeonToolKey(k.namespace, k.name)] = k
+	}
+	view := *p
+	view.kinds = make(map[string]aeonToolKind, len(p.kinds))
+	for wire, old := range p.kinds {
+		now, present := byName[aeonToolKey(old.namespace, old.name)]
+		if present || topSupplied || (old.additional && plan.hasAdditional) {
+			old.disabled = !present || old.custom != now.custom || old.schema != now.schema || (old.strict == nil) != (now.strict == nil)
+		}
+		view.kinds[wire] = old
+	}
+	return &view
+}
+
+func (p *aeonParked) activeTools() int {
+	n := 0
+	for _, k := range p.kinds {
+		if !k.disabled {
+			n++
+		}
+	}
+	return n
 }
 
 func aeonLookupChat(owner int64, root gjson.Result, body []byte, account int64, credential string) (*aeonResume, error) {
@@ -201,17 +218,11 @@ func aeonLookupChat(owner int64, root gjson.Result, body []byte, account int64, 
 	if model := strings.TrimPrefix(root.Get("model").String(), "aeon/"); model != "" && model != p.model {
 		return nil, errAeonContinuation
 	}
-	if t := root.Get("tools"); t.Exists() && aeonDigestJSON(t.Raw, false) != p.tools {
-		return nil, errors.New("ASB continuation cannot change tools")
-	}
 	plan, err := aeonPlanTools(body)
 	if err != nil {
 		return nil, err
 	}
 	input := root.Get("input")
-	if plan.hasAdditional && aeonAdditionalDigest(input) != p.additional {
-		return nil, errors.New("ASB continuation cannot change additional tools")
-	}
 	if input.IsArray() {
 		var bad bool
 		input.ForEach(func(_, it gjson.Result) bool {
@@ -225,7 +236,19 @@ func aeonLookupChat(owner int64, root gjson.Result, body []byte, account int64, 
 			return nil, errors.New("ASB completed response expects new message input, not tool history")
 		}
 	}
-	r := &aeonResume{park: p, chat: true}
+	view := p.withToolInventory(plan, root.Get("tools").Exists())
+	// Unlike a receipt, this is a *new* user message. Do not admit it on a
+	// resumed thread lacking a capability the caller is asking to use.
+	matched := 0
+	for _, k := range view.kinds {
+		if !k.disabled && plan.names[aeonToolKey(k.namespace, k.name)] {
+			matched++
+		}
+	}
+	if matched != len(plan.kinds) {
+		return nil, errors.New("new or redefined ASB tools require a fresh thread; send the full conversation instead of previous_response_id")
+	}
+	r := &aeonResume{park: view, chat: true}
 	if account == 0 {
 		return r, nil
 	}
@@ -526,9 +549,6 @@ func aeonLookupContinuationForTier(owner int64, body []byte, claimAccount int64,
 	if m := strings.TrimPrefix(root.Get("model").String(), "aeon/"); m != "" && m != p.model {
 		return nil, errAeonContinuation
 	}
-	if t := root.Get("tools"); t.Exists() && aeonDigestJSON(t.Raw, false) != p.tools {
-		return nil, errors.New("ASB continuation cannot change tools")
-	}
 	if i := root.Get("instructions"); i.Exists() && aeonDigestJSON(i.Raw, false) != p.instructions {
 		return nil, errors.New("ASB continuation cannot change instructions")
 	}
@@ -553,7 +573,11 @@ func aeonLookupContinuationForTier(owner int64, body []byte, claimAccount int64,
 			return nil, errors.New("ASB continuation history does not match the parked turn")
 		}
 	}
-	r := &aeonResume{park: p}
+	plan, err := aeonPlanTools(body)
+	if err != nil {
+		return nil, err
+	}
+	r := &aeonResume{park: p.withToolInventory(plan, root.Get("tools").Exists())}
 	byID := make(map[string]aeonAnswer, len(p.calls))
 	var images aeonAnswerImages
 	for _, it := range items[cut:] {

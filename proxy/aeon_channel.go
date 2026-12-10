@@ -206,7 +206,7 @@ func aeonHTTPContinuationAccount(c *gin.Context, owner int64, body []byte) (int6
 	if r == nil {
 		return 0, false
 	}
-	if err := aeonValidateInheritedToolControls(body, len(r.park.kinds)); err != nil {
+	if err := aeonValidateInheritedToolControls(body, r.park.activeTools()); err != nil {
 		writeOpenAICodedError(c, http.StatusBadRequest, "unsupported_parameter", err.Error())
 		return 0, true
 	}
