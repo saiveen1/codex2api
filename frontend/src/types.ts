@@ -534,6 +534,8 @@ export interface AccountRow {
   claude_refresh_next_retry_at?: string
   upstream_request_id_header?: string | null
   detail_loaded?: boolean
+  asb_enabled?: boolean
+  asb_configurable?: boolean
   id: number
   name: string
   email: string

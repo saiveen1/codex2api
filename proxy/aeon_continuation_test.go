@@ -1,0 +1,520 @@
+package proxy
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/tidwall/gjson"
+)
+
+func TestAeonParkedTurnRoundTrip(t *testing.T) {
+	const declaration = `{"type":"additional_tools","name":"functions","tools":[{"type":"custom","name":"apply_patch"}]}`
+	pngURL := "data:image/png;base64," + base64.StdEncoding.EncodeToString(aeonInputTestPNG(t, 255))
+	const custom = `{"result":{"serverRequest":{"itemToolCall":{"id":{"integer":9007199254740993},"params":{"turnId":"T","callId":"same","namespace":"client_functions_2","tool":"apply_patch","arguments":{"input":"raw\ninput"}}}}}}`
+	const fn = `{"result":{"serverRequest":{"itemToolCall":{"id":{"string":"r2"},"params":{"turnId":"T","callId":"same","tool":"lookup","arguments":{"n":9007199254740993}}}}}}`
+	const before = `{"result":{"notification":{"itemAgentMessageDelta":{"params":{"turnId":"T","itemId":"before","delta":"before"}}}}}`
+	const after = `{"result":{"notification":{"itemAgentMessageDelta":{"params":{"turnId":"T","itemId":"after","delta":"after"}}}}}`
+	const done = `{"result":{"notification":{"turnCompleted":{"params":{"turn":{"id":"T"}}}}}}`
+	var adds, attaches, answers atomic.Int32
+	const snapshot = `{"result":{"notification":{"itemCompleted":{"params":{"turnId":"T","item":{"agentMessage":{"id":"before","text":"before+suffix"}}}}}}}`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		req := gjson.GetBytes(b, "request")
+		switch gjson.GetBytes(b, "method").String() {
+		case aeonMethodPrewarm:
+			if req.Get("dynamicTools.values.2.namespace.name").String() != "client_functions_2" || req.Get("dynamicTools.values.2.namespace.tools.values.0.function.name").String() != "apply_patch" {
+				t.Errorf("bad namespaced registration: %s", req.Raw)
+			}
+			io.WriteString(w, `{"thread":{"id":"H"}}`)
+		case aeonMethodAddMessage:
+			if req.Get("input.values.0.text.text").String() != "hello\n\nworld" {
+				t.Errorf("lost message or leaked declaration: %s", req.Raw)
+			}
+			adds.Add(1)
+			io.WriteString(w, `{"turn":{"id":"T"}}`)
+		case aeonMethodAttach:
+			if req.Get("threadId").String() != "H" {
+				t.Error("wrong thread")
+			}
+			n := attaches.Add(1)
+			if n == 2 {
+				http.Error(w, "attach failed", http.StatusBadGateway)
+				return
+			}
+			w.Header().Set("Content-Type", "application/x-ndjson")
+			w.(http.Flusher).Flush()
+			if n == 1 {
+				fmt.Fprintln(w, strings.Join([]string{before, custom, custom, fn}, "\n"))
+				w.(http.Flusher).Flush()
+				<-r.Context().Done() // a real parked turn never sends turnCompleted
+			} else if n == 3 {
+				fmt.Fprintln(w, strings.Join([]string{before, snapshot, strings.Replace(fn, `"r2"`, `"r3"`, 1)}, "\n"))
+			} else {
+				fmt.Fprintln(w, strings.Join([]string{before, strings.Replace(snapshot, "before+suffix", "before+suffix+last", 1), custom, fn, strings.Replace(after, `"turnId":"T"`, `"turnId":"old"`, 1), after, done}, "\n"))
+			}
+		case aeonMethodRespond:
+			i := answers.Add(1)
+			id := req.Get("requestId").String()
+			value := req.Get("result.dynamicToolCallResponse.contentItems.values.0.inputText.text").String()
+			if req.Get("threadId").String() != "H" || !req.Get("result.dynamicToolCallResponse.success").Bool() || i == 1 && (id != "9007199254740993" || value != "a") || i == 2 && (id != "r2" || value != "b") {
+				t.Errorf("unexpected reply: %s", req.Raw)
+			}
+			if i == 2 && req.Get("result.dynamicToolCallResponse.contentItems.values.1.inputImage.imageUrl").String() != pngURL {
+				t.Error("missing validated image in tool response")
+			}
+			io.WriteString(w, `{}`)
+		default:
+			t.Errorf("unexpected RPC %s", gjson.GetBytes(b, "method").String())
+		}
+	}))
+	defer srv.Close()
+	acc := newAeonTestAccount(srv.URL)
+	ctx := withAeonOwner(t.Context(), 73)
+	post := func(body []byte, want int) []byte {
+		t.Helper()
+		resp, err := ExecuteAeonResponsesRequest(ctx, acc, body, "", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		raw, _ := io.ReadAll(resp.Body)
+		if resp.StatusCode != want {
+			t.Fatalf("got %d, want %d: %s", resp.StatusCode, want, raw)
+		}
+		return raw
+	}
+	park := post([]byte(`{"model":"gpt-6.2-sol","input":["hello",`+declaration+`,"world"],"tools":[{"type":"function","name":"client_functions"},{"type":"function","name":"lookup"}]}`), 200)
+	items := gjson.GetBytes(park, "output").Array()
+	if len(items) != 3 || items[0].Get("content.0.text").String() != "before" || items[1].Get("input").String() != "raw\ninput" || items[1].Get("type").String() != "custom_tool_call" || items[1].Get("name").String() != "apply_patch" || items[1].Get("namespace").String() != "functions" || items[2].Get("arguments").String() != `{"n":9007199254740993}` {
+		t.Fatalf("bad parked response %s", park)
+	}
+	id1, id2 := items[1].Get("call_id").String(), items[2].Get("call_id").String()
+	if id1 == id2 {
+		t.Fatal("upstream reused ID escaped to client")
+	}
+	outputs := fmt.Sprintf(`{"type":"function_call_output","call_id":%q,"output":[{"type":"input_text","text":"b"},{"type":"input_image","image_url":%q}]},{"type":"custom_tool_call_output","call_id":%q,"output":"a"}`, id2, pngURL, id1)
+	bare := []byte(`{"input":[` + outputs + `]}`)
+	if id, err := aeonContinuationAccount(73, bare); err != nil || id != acc.DBID {
+		t.Fatalf("affinity = %d %v", id, err)
+	}
+	for _, owner := range []int64{0, 74} {
+		if _, err := aeonContinuationAccount(owner, bare); err == nil {
+			t.Fatal("unauthorized continuation")
+		}
+	}
+	for _, bad := range []string{strings.Replace(string(bare), pngURL, "http://127.0.0.1/not-allowed", 1), strings.Replace(string(bare), id2, id1, 1), strings.Replace(string(bare), "custom_tool_call_output", "function_call_output", 1), strings.Replace(string(bare), "input_text", "input_image", 1), `{"previous_response_id":"wrong","input":[` + outputs + `]}`, `{"input":["unexpected",` + outputs + `]}`} {
+		post([]byte(bad), 400)
+	}
+	if answers.Load() != 0 {
+		t.Fatal("rejected output reached server")
+	}
+	prefix := []string{`{"role":"user","content":"hello"}`, declaration, `"world"`}
+	for _, it := range items {
+		prefix = append(prefix, it.Raw)
+	}
+	body := []byte(fmt.Sprintf(`{"previous_response_id":%q,"input":[%s,%s]}`, gjson.GetBytes(park, "id").String(), strings.Join(prefix, ","), outputs))
+	post([]byte(strings.Replace(string(body), `"name":"functions"`, `"name":"other"`, 1)), 400)
+	post(body, http.StatusBadGateway)
+	if answers.Load() != 0 || attaches.Load() != 2 {
+		t.Fatal("failed Attach sent a reply or retried automatically")
+	}
+	secondPark := post(body, 200)
+	if gjson.GetBytes(secondPark, "output.0.content.0.text").String() != "+suffix" {
+		t.Fatalf("lost suffix at second park: %s", secondPark)
+	}
+	lastBody := []byte(fmt.Sprintf(`{"previous_response_id":%q,"input":[{"type":"function_call_output","call_id":%q,"output":"ok"}]}`, gjson.GetBytes(secondPark, "id").String(), gjson.GetBytes(secondPark, "output.1.call_id").String()))
+	completed := post(lastBody, 200)
+	if gjson.GetBytes(completed, "output.0.content.0.text").String() != "+lastafter" || gjson.GetBytes(completed, "output.#").Int() != 1 {
+		t.Fatalf("stale frames escaped: %s", completed)
+	}
+	post(body, 400)
+	if answers.Load() != 3 || adds.Load() != 1 || attaches.Load() != 4 {
+		t.Fatalf("replayed RPC: replies=%d, adds=%d, attaches=%d", answers.Load(), adds.Load(), attaches.Load())
+	}
+}
+
+func TestAeonParkClaimSingleUseAndExpiry(t *testing.T) {
+	id := randomAeonID()
+	p := &aeonParked{owner: 1, account: 2, credential: "cred", calls: []aeonPendingCall{{id: id, request: "7"}}}
+	slot, err := aeonReservePark(p.owner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer slot.release()
+	if err := slot.park(id, p); err != nil {
+		t.Fatal(err)
+	}
+	body := []byte(fmt.Sprintf(`{"input":[{"type":"function_call_output","call_id":%q,"output":""}]}`, id))
+	if _, err := aeonLookupContinuation(1, body, 3, "cred"); err == nil {
+		t.Fatal("accepted wrong account")
+	}
+	if _, err := aeonLookupContinuation(1, body, 2, "other"); err == nil {
+		t.Fatal("accepted changed identity")
+	}
+	claimed := make(chan *aeonParkSlot, 16)
+	var wins atomic.Int32
+	var wg sync.WaitGroup
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if r, err := aeonLookupContinuation(1, body, 2, "cred"); err == nil {
+				wins.Add(1)
+				claimed <- r.slot
+			}
+		}()
+	}
+	wg.Wait()
+	if wins.Load() != 1 {
+		t.Fatalf("claims = %d", wins.Load())
+	}
+	(<-claimed).release()
+	aeonParkStore.Lock()
+	p.expires = time.Now().Add(-time.Second)
+	aeonParkStore.Unlock()
+	if _, err := aeonContinuationAccount(1, body); err == nil {
+		t.Fatal("expired turn accepted")
+	}
+}
+
+func TestAeonCustomSSE(t *testing.T) {
+	r := &AeonResponsesResult{ToolCalls: []aeonToolCallItem{{CallID: "C", Name: "apply_patch", Namespace: "functions", Custom: true, Arguments: ""}}}
+	raw := aeonResponsesSSE(r, "R", nil)
+	seq := 0
+	for _, line := range strings.Split(string(raw), "\n") {
+		if !strings.HasPrefix(line, "data: {") {
+			continue
+		}
+		payload := strings.TrimPrefix(line, "data: ")
+		if !json.Valid([]byte(payload)) || gjson.Get(payload, "sequence_number").Int() != int64(seq) {
+			t.Fatal(line)
+		}
+		seq++
+	}
+	for _, want := range []string{"response.custom_tool_call_input.delta", "response.custom_tool_call_input.done", `"type":"custom_tool_call"`, `"input":""`, `"item_id":"ctc_C"`, `"namespace":"functions"`} {
+		if !strings.Contains(string(raw), want) {
+			t.Fatalf("missing %q: %s", want, raw)
+		}
+	}
+	if strings.Contains(string(raw), "function_call") {
+		t.Fatal("custom call changed kind")
+	}
+}
+
+func TestAeonToolValidator(t *testing.T) {
+	for _, body := range []string{`{"additional_tools":[]}`, `{"tools":[{"type":"web_search","name":"search"}]}`, `{"tools":[{"type":"namespace","tools":[]}]}`, `{"tool_choice":"required"}`, `{"tools":[{"type":"function","name":"x"},{"type":"custom","name":"x"}]}`, `{"tools":[{"type":"custom","name":"x","format":{"type":"grammar"}}]}`} {
+		if validateAeonToolRequest([]byte(body)) == nil {
+			t.Fatal(body)
+		}
+	}
+}
+
+func TestAeonCompletedChatResume(t *testing.T) {
+	var resumes, attaches, adds atomic.Int32
+	pngURL := "data:image/png;base64," + base64.StdEncoding.EncodeToString(aeonInputTestPNG(t, 5))
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		req := gjson.GetBytes(b, "request")
+		switch gjson.GetBytes(b, "method").String() {
+		case aeonMethodPrewarm:
+			io.WriteString(w, `{"thread":{"id":"H"}}`)
+		case aeonMethodResume:
+			if req.Get("threadId").String() != "H" || !req.Get("wait").Bool() || req.Get("sharedAccess").Bool() {
+				t.Error("unexpected Resume options")
+			}
+			resumes.Add(1)
+			io.WriteString(w, `{"thread":{"id":"H"}}`)
+		case aeonMethodAttach:
+			n := attaches.Add(1)
+			if req.Get("threadId").String() != "H" || resumes.Load() != n-1 {
+				t.Error("Attach did not follow Resume on the same thread")
+			}
+			w.Header().Set("Content-Type", "application/x-ndjson")
+			w.(http.Flusher).Flush()
+			started := func(i int32) {
+				fmt.Fprintf(w, `{"result":{"notification":{"turnStarted":{"params":{"threadId":"H","turn":{"id":"T%d"}}}}}}`+"\n", i)
+			}
+			delta := func(i int32) {
+				fmt.Fprintf(w, `{"result":{"notification":{"itemAgentMessageDelta":{"params":{"turnId":"T%d","delta":"answer%d"}}}}}`+"\n", i, i)
+			}
+			done := func(i int32) {
+				fmt.Fprintf(w, `{"result":{"notification":{"turnCompleted":{"params":{"turn":{"id":"T%d"}}}}}}`+"\n", i)
+			}
+			for i := int32(1); i < n; i++ {
+				started(i)
+				delta(i)
+				done(i)
+			} // full replay
+			if n > 1 {
+				fmt.Fprintln(w, `{"result":{"notification":{"turnStarted":{"params":{"threadId":"other","turn":{"id":"foreign"}}}}}}`)
+				fmt.Fprintln(w, `{"result":{"notification":{"error":{"params":{"turnId":"old-unknown","willRetry":false}}}}}`)
+				fmt.Fprintln(w, `{"result":{"notification":{"itemAgentMessageDelta":{"params":{"delta":"unattributed"}}}}}`)
+			}
+			started(n)
+			delta(n)
+			done(n)
+		case aeonMethodAddMessage:
+			n := adds.Add(1)
+			if attaches.Load() != n || req.Get("threadId").String() != "H" || req.Get("input.values.0.text.text").String() != fmt.Sprintf("ask%d", n) {
+				t.Errorf("unexpected AddUserMessage: %s", req.Raw)
+			}
+			if n == 3 && req.Get("input.values.1.image.image.url").String() != pngURL {
+				t.Error("missing follow-up image")
+			}
+			if n == 1 {
+				io.WriteString(w, `{"turn":{"id":"T1"}}`)
+			} else {
+				io.WriteString(w, `{"admissionOutcome":"ADMISSION_OUTCOME_STARTED"}`)
+			}
+		default:
+			t.Error("unexpected RPC on completed chat")
+		}
+	}))
+	defer srv.Close()
+	acc := newAeonTestAccount(srv.URL)
+	post := func(owner int64, body string, want int) gjson.Result {
+		t.Helper()
+		resp, err := ExecuteAeonResponsesRequest(withAeonOwner(t.Context(), owner), acc, []byte(body), "", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		raw, _ := io.ReadAll(resp.Body)
+		if resp.StatusCode != want {
+			t.Fatalf("got %d, want %d: %s", resp.StatusCode, want, raw)
+		}
+		return gjson.ParseBytes(raw)
+	}
+	first := post(11, `{"input":"ask1","model":"m"}`, 200)
+	id := first.Get("id").String()
+	if !strings.HasPrefix(id, aeonChatPrefix) || first.Get("output.0.content.0.text").String() != "answer1" {
+		t.Fatal("first turn not stored")
+	}
+	secondBody := fmt.Sprintf(`{"input":"ask2","previous_response_id":%q}`, id)
+	if a, err := aeonContinuationAccount(11, []byte(secondBody)); err != nil || a != acc.DBID {
+		t.Fatalf("wrong affinity: %d %v", a, err)
+	}
+	post(0, secondBody, 400)
+	post(12, secondBody, 400)
+	post(11, strings.Replace(secondBody, `"input"`, `"model":"other","input"`, 1), 400)
+	post(11, strings.Replace(secondBody, `"input"`, `"tools":[{"type":"function","name":"new"}],"input"`, 1), 400)
+	if resumes.Load() != 0 {
+		t.Fatal("invalid claim reached ASB")
+	}
+	second := post(11, secondBody, 200)
+	if second.Get("output.0.content.0.text").String() != "answer2" {
+		t.Fatalf("received stale answer: %s", second.Raw)
+	}
+	post(11, secondBody, 400)
+	third := post(11, fmt.Sprintf(`{"store":false,"previous_response_id":%q,"input":["ask3",{"type":"input_image","image_url":%q}]}`, second.Get("id").String(), pngURL), 200)
+	if third.Get("output.0.content.0.text").String() != "answer3" || strings.HasPrefix(third.Get("id").String(), aeonChatPrefix) {
+		t.Fatalf("store:false or stale turn: %s", third.Raw)
+	}
+	post(11, fmt.Sprintf(`{"input":"ask4","previous_response_id":%q}`, third.Get("id").String()), 400)
+	if adds.Load() != 3 || attaches.Load() != 3 || resumes.Load() != 2 {
+		t.Fatalf("RPCs replayed: add=%d attach=%d resume=%d", adds.Load(), attaches.Load(), resumes.Load())
+	}
+}
+
+func TestAeonCompletedChatCheckout(t *testing.T) {
+	key := aeonChatPrefix + randomAeonID()
+	p := &aeonParked{owner: 7, account: 8, credential: "test", model: "m", thread: "H", turn: "T"}
+	if err := aeonSaveChat(key, p); err != nil {
+		t.Fatal(err)
+	}
+	body := []byte(fmt.Sprintf(`{"previous_response_id":%q,"input":"next"}`, key))
+	for _, claim := range []struct {
+		account  int64
+		identity string
+	}{{9, "test"}, {8, "changed"}} {
+		if _, err := aeonLookupContinuation(7, body, claim.account, claim.identity); err == nil {
+			t.Fatal("accepted mismatched account identity")
+		}
+	}
+	var wins atomic.Int32
+	var wg sync.WaitGroup
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, err := aeonLookupContinuation(7, body, 8, "test"); err == nil {
+				wins.Add(1)
+			}
+		}()
+	}
+	wg.Wait()
+	if wins.Load() != 1 {
+		t.Fatalf("successful chat checkouts = %d", wins.Load())
+	}
+	if err := aeonSaveChat(key, p); err != nil {
+		t.Fatal(err)
+	}
+	aeonChatStore.Lock()
+	p.expires = time.Now().Add(-time.Second)
+	aeonChatStore.Unlock()
+	if _, err := aeonContinuationAccount(7, body); err == nil {
+		t.Fatal("accepted expired chat")
+	}
+}
+
+func TestAeonParkReservationFairnessAndSendFailure(t *testing.T) {
+	const owner int64 = 709811
+	var attaches, replies atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		b, _ := io.ReadAll(req.Body)
+		switch gjson.GetBytes(b, "method").String() {
+		case aeonMethodAttach:
+			attaches.Add(1)
+			w.Header().Set("Content-Type", "application/x-ndjson")
+			w.WriteHeader(200)
+		case aeonMethodRespond:
+			replies.Add(1)
+			http.Error(w, "unconfirmed reply", http.StatusBadGateway)
+		default:
+			t.Error("unexpected upstream RPC")
+		}
+	}))
+	defer srv.Close()
+	acc := newAeonTestAccount(srv.URL)
+	id := randomAeonID()
+	p := &aeonParked{owner: owner, account: acc.DBID, credential: aeonStandbyKey(acc.AeonConfig(), "", nil), thread: "H", turn: "T", model: "m", kinds: map[string]aeonToolKind{"foo": {name: "foo"}}, calls: []aeonPendingCall{{id: id, request: "r"}}}
+	for i := 0; i < aeonParkPerOwner; i++ {
+		slot, err := aeonReservePark(owner)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer slot.release()
+		if i == 0 {
+			if err := slot.park(id, p); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	other, err := aeonReservePark(owner + 1)
+	if err != nil {
+		t.Fatalf("owner exhausted another owner's capacity: %v", err)
+	}
+	other.release()
+	chatID := aeonChatPrefix + randomAeonID()
+	chat := *p
+	chat.calls = nil
+	if err := aeonSaveChat(chatID, &chat); err != nil {
+		t.Fatal(err)
+	}
+	post := func(body string, want int) {
+		t.Helper()
+		resp, err := ExecuteAeonResponsesRequest(withAeonOwner(t.Context(), owner), acc, []byte(body), "", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != want {
+			raw, _ := io.ReadAll(resp.Body)
+			t.Fatalf("got %d, want %d: %s", resp.StatusCode, want, raw)
+		}
+	}
+	post(`{"tools":[{"type":"function","name":"foo"}],"input":"new"}`, 429)
+	chatBody := fmt.Sprintf(`{"previous_response_id":%q,"input":"new"}`, chatID)
+	post(chatBody, 429)
+	if a, err := aeonContinuationAccount(owner, []byte(chatBody)); err != nil || a != acc.DBID {
+		t.Fatal("capacity rejection consumed chat ID")
+	}
+	if attaches.Load() != 0 {
+		t.Fatal("admission ran after Attach")
+	}
+	// The old tool call owns one of the slots already. It can run even at the cap.
+	answer := fmt.Sprintf(`{"previous_response_id":%q,"input":[{"type":"function_call_output","call_id":%q,"output":"ok"}]}`, id, id)
+	post(answer, 502)
+	post(answer, 400)
+	if attaches.Load() != 1 || replies.Load() != 1 {
+		t.Fatal("failed reply was retried")
+	}
+	slot, err := aeonReservePark(owner)
+	if err != nil {
+		t.Fatal("failed reply leaked its reservation")
+	}
+	slot.release()
+}
+
+func TestAeonParkPreSendFailuresKeepOriginalID(t *testing.T) {
+	for _, badProxy := range []bool{true, false} {
+		acc := newAeonTestAccount("http://localhost:1")
+		ctx := withAeonOwner(t.Context(), 709815)
+		cfg := acc.AeonConfig()
+		if badProxy {
+			cfg.ProxyURL = "://invalid"
+		} else {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithCancel(ctx)
+			cancel()
+		}
+		id := randomAeonID()
+		p := &aeonParked{owner: 709815, account: acc.DBID, credential: aeonStandbyKey(cfg, "", nil), thread: "H", turn: "T", calls: []aeonPendingCall{{id: "c", request: "r"}}}
+		s, err := aeonReservePark(p.owner)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.park(id, p); err != nil {
+			t.Fatal(err)
+		}
+		expiry := p.expires
+		body := []byte(fmt.Sprintf(`{"previous_response_id":%q,"input":[{"type":"function_call_output","call_id":"c","output":"ok"}]}`, id))
+		resp, err := ExecuteAeonResponsesRequest(ctx, acc, body, cfg.ProxyURL, nil)
+		if err != nil || resp.StatusCode < 400 {
+			t.Fatal("expected pre-send failure", err)
+		}
+		resp.Body.Close()
+		r, err := aeonLookupContinuation(p.owner, body, p.account, p.credential)
+		if err != nil || r.park != p || p.expires != expiry {
+			t.Fatalf("lost original entry or refreshed TTL: %v", err)
+		}
+		r.slot.beginReply()
+		r.slot.release()
+	}
+}
+
+func TestAeonTextPrefixRequiresProof(t *testing.T) {
+	prefix := aeonTextPrefix{bytes: 2, sum: sha256.Sum256([]byte("AB"))}
+	for _, tc := range []struct {
+		id, text string
+		snapshot bool
+	}{
+		{"item", "A", true}, {"item", "AXC", true}, {"item", "ABC", false}, {"", "ABC", true},
+	} {
+		if tail, err := prefix.suffix(tc.id, []byte(tc.text), tc.snapshot); err == nil || len(tail) != 0 {
+			t.Fatal("accepted unverified suffix", tc)
+		}
+	}
+	if tail, err := prefix.suffix("item", []byte("AB"), false); err != nil || len(tail) != 0 {
+		t.Fatal("redelivered exact replay")
+	}
+}
+
+func TestAeonParkGlobalReservationBound(t *testing.T) {
+	var allocated int
+	for i := 0; i <= aeonParkCapacity; i++ {
+		slot, err := aeonReservePark(int64(800000 + i))
+		if err != nil {
+			break
+		}
+		defer slot.release()
+		allocated++
+	}
+	aeonParkStore.Lock()
+	total := len(aeonParkStore.entries) + len(aeonParkStore.slots)
+	aeonParkStore.Unlock()
+	if allocated == 0 || total != aeonParkCapacity {
+		t.Fatalf("global admission accounting: allocated=%d total=%d", allocated, total)
+	}
+}

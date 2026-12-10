@@ -68,8 +68,7 @@ func TestAeonToolCallStreamsFunctionCall(t *testing.T) {
 			w.Header().Set("Content-Type", "application/x-ndjson")
 			w.WriteHeader(200)
 			lines := []string{
-				`{"result":{"serverRequest":{"itemToolCall":{"params":{"callId":"call_1","tool":"client_apply_patch","arguments":"{\"input\":\"*** Begin Patch\"}"}}}}}`,
-				`{"result":{"notification":{"turnCompleted":{"params":{"turn":{"id":"turn_1"}}}}}}`,
+				`{"result":{"serverRequest":{"itemToolCall":{"id":{"integer":9},"params":{"turnId":"turn_1","callId":"call_1","tool":"client_apply_patch","arguments":"{\"input\":\"*** Begin Patch\"}"}}}}}`,
 			}
 			for _, line := range lines {
 				w.Write([]byte(line + "\n"))
@@ -85,12 +84,12 @@ func TestAeonToolCallStreamsFunctionCall(t *testing.T) {
 	globalAeonPool.standby = nil
 	globalAeonPool.mu.Unlock()
 
-	acc := &auth.Account{UpstreamType: auth.UpstreamAeon, AccessToken: "tk",
+	acc := &auth.Account{DBID: 9, UpstreamType: auth.UpstreamAeon, AccessToken: "tk",
 		Aeon: auth.AeonCredential{GRPCURL: srv.URL, AccountID: "a1"}}
 
 	body := []byte(`{"model":"gpt-6.2-sol","stream":true,"input":"改代码",
 		"tools":[{"type":"function","function":{"name":"apply_patch","parameters":{"type":"object"}}}]}`)
-	resp, err := ExecuteAeonResponsesRequest(context.Background(), acc, body, "", nil)
+	resp, err := ExecuteAeonResponsesRequest(withAeonOwner(context.Background(), 8), acc, body, "", nil)
 	if err != nil {
 		t.Fatalf("错误: %v", err)
 	}
@@ -98,7 +97,7 @@ func TestAeonToolCallStreamsFunctionCall(t *testing.T) {
 	sse := string(raw)
 	for _, want := range []string{
 		`"type":"function_call"`,
-		`"call_id":"call_1"`,
+		`"call_id":"call_aeon_`,
 		`"name":"apply_patch"`,
 		"response.function_call_arguments.delta",
 	} {
@@ -108,5 +107,42 @@ func TestAeonToolCallStreamsFunctionCall(t *testing.T) {
 	}
 	if strings.Contains(sse, "client_apply_patch") {
 		t.Fatalf("回填时未还原 client_ 前缀:\n%s", sse)
+	}
+}
+
+func TestAeonAdditionalToolDeclarations(t *testing.T) {
+	const fn = `{"name":"read","input_schema":{"type":"object"}}`
+	for _, decl := range []string{
+		`"tool":` + fn, `"tools":[` + fn + `]`, `"value":` + fn,
+		`"value":[` + fn + `]`, `"value":{"tools":[` + fn + `]}`,
+	} {
+		body := []byte(`{"input":["a",{"type":"additional_tools",` + decl + `},{"type":"input_image","image_url":"inline"}],"instructions":"keep"}`)
+		plan, err := aeonPlanTools(body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if plan.kinds["read"].name != "read" || len(plan.values) != 1 {
+			t.Fatal("missing client function")
+		}
+		input, err := plan.inputBody(body)
+		if err != nil || gjson.GetBytes(input, "input.#").Int() != 2 || gjson.GetBytes(input, "input.0").String() != "a" || gjson.GetBytes(input, "input.1.image_url").String() != "inline" || gjson.GetBytes(input, "instructions").String() != "keep" {
+			t.Fatalf("changed unrelated input: %s %v", input, err)
+		}
+	}
+	body := []byte(`{"tools":[{"type":"local_shell"},{"type":"function","name":"read"},{"type":"namespace","name":"team","tools":[{"type":"custom","name":"read"}]}],"input":[{"type":"additional_tools","namespace":{"name":"collaboration","tools":[` + fn + `]}}]}`)
+	plan, err := aeonPlanTools(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plan.kinds["client_local_shell"].name != "local_shell" || !plan.kinds[aeonToolKey("team", "read")].custom || plan.kinds[aeonToolKey("client_collaboration", "read")].namespace != "collaboration" {
+		t.Fatal("lost scoped tool identity")
+	}
+	if _, ok := aeonParseToolCall(gjson.Parse(`{"id":"R","params":{"namespace":"unknown","tool":"read"}}`), plan.kinds); ok {
+		t.Fatal("scoped call fell back to top-level name")
+	}
+	for _, decl := range []string{`"tool":` + fn + `,"content":"do not drop"`, `"tools":[` + fn + `],"value":[]`, `"namespace":{"name":"bad","tools":[{"type":"custom","name":"x","format":{"type":"grammar"}}]}`} {
+		if validateAeonToolRequest([]byte(`{"input":[{"type":"additional_tools",`+decl+`}]}`)) == nil {
+			t.Fatal("accepted unsupported or mixed declaration: " + decl)
+		}
 	}
 }

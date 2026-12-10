@@ -5326,6 +5326,27 @@ export default function Accounts() {
     }
   };
 
+  const handleSaveASB = async (id: number, enabled: boolean) => {
+    try {
+      const saved = await api.updateAccountASB(id, enabled);
+      setDetailAccountData((current) =>
+        current?.id === id ? { ...current, ...saved } : current,
+      );
+      setData((current) => ({
+        ...current,
+        accounts: current.accounts.map((item) =>
+          item.id === id ? { ...item, ...saved } : item,
+        ),
+      }));
+      showToast(t("accounts.detailSheet.asbSaved"));
+    } catch (error) {
+      showToast(
+        t("accounts.detailSheet.asbSaveFailed", { error: getErrorMessage(error) }),
+        "error",
+      );
+    }
+  };
+
   const handleSaveModelCooldownPolicy = async (
     account: AccountRow,
     data: {
@@ -9708,6 +9729,11 @@ export default function Accounts() {
             onClose={closeAccountDetail}
             onPrev={goDetailPrev}
             onNext={goDetailNext}
+            onSaveASB={
+              detailAccount
+                ? (enabled) => handleSaveASB(detailAccount.id, enabled)
+                : undefined
+            }
             onConfigSaved={() => {
               if (detailAccount) {
                 void refreshAccountRow(detailAccount.id).catch(() => undefined);

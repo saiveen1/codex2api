@@ -1203,6 +1203,11 @@ export const api = {
     request<{ message: string; success: number; failed: number; not_updated_ids?: number[] }>('/accounts/batch-update', { method: 'POST', body: JSON.stringify(data) }),
   resetAccountStatus: (id: number) =>
     request<MessageResponse>(`/accounts/${id}/reset-status`, { method: 'POST' }),
+  updateAccountASB: (id: number, enabled: boolean) =>
+    request<{ asb_enabled: boolean }>(`/accounts/${id}/asb`, {
+      method: 'PATCH',
+      body: JSON.stringify({ asb_enabled: enabled }),
+    }),
   updateAccountModelCooldownPolicy: (
     id: number,
     data: {

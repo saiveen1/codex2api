@@ -223,8 +223,19 @@ func (h *Handler) buildAccountResponse(
 		}
 		allowedAPIKeyIDs = row.GetCredentialInt64Slice("allowed_api_key_ids")
 	}
+	var asbEnabled *bool
+	asbConfigurable := includeDetails && row.CanConfigureCodexASB()
+	if asbConfigurable {
+		enabled := row.CodexASBEnabled()
+		asbEnabled = &enabled
+	} else if includeDetails && strings.EqualFold(upstreamType, auth.UpstreamAeon) {
+		enabled := strings.TrimSpace(row.GetCredential("access_token")) != ""
+		asbEnabled = &enabled
+	}
 	resp := accountResponse{
 		DetailLoaded:                 includeDetails,
+		ASBEnabled:                   asbEnabled,
+		ASBConfigurable:              asbConfigurable,
 		ID:                           row.ID,
 		Name:                         row.Name,
 		Email:                        email,

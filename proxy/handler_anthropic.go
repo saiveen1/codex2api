@@ -600,7 +600,8 @@ func (h *Handler) Messages(c *gin.Context) {
 	// 因此拿到的是与改动前逐字节一致的入站体。
 	claudeSecurityConfig := h.store.ClaudeSecurityConfig()
 	canonicalBody := rawBody
-	nativeClaudeRoute := h.nativeClaudeRouteForRequest(c, gjson.GetBytes(rawBody, "model").String())
+	useAeon := isAeonRequest(c)
+	nativeClaudeRoute := !useAeon && h.nativeClaudeRouteForRequest(c, gjson.GetBytes(rawBody, "model").String())
 	if nativeClaudeRoute && !h.hasNativeClaudeAccountMatching(c, gjson.GetBytes(rawBody, "model").String(), true) {
 		normalized, canonicalErr := normalizeClaudeRequestBody(rawBody, claudeSecurityConfig)
 		if canonicalErr != nil {
@@ -621,6 +622,10 @@ func (h *Handler) Messages(c *gin.Context) {
 		return
 	}
 	if h.inspectPromptFilterAnthropic(c, canonicalBody, "/v1/messages", model) {
+		return
+	}
+	if useAeon {
+		h.serveAeonMessages(c, rawBody, model, requestGuard)
 		return
 	}
 
@@ -2054,6 +2059,396 @@ func (h *Handler) Messages(c *gin.Context) {
 			h.store.Release(account)
 		}
 		return
+	}
+}
+
+// prepareAeonMessages uses the Messages translator, then adapts the differences
+// between Codex's media/tool conventions and ASB's same-turn tool replies.
+func prepareAeonMessages(rawBody []byte, model string) ([]byte, error) {
+	root := gjson.ParseBytes(rawBody)
+	if len(rawBody) > aeonInputMaxBody || root.Get("model").Type != gjson.String || !root.Get("messages").IsArray() || root.Get("messages.#").Int() == 0 {
+		return nil, errors.New("ASB Messages requires a model and a nonempty messages array within the input size limit")
+	}
+	for _, field := range []string{"mcp_servers", "container", "context_management", "access_programs", "output_config.format", "output_format"} {
+		if root.Get(field).Type != gjson.Null {
+			return nil, fmt.Errorf("ASB Messages does not support %s", field)
+		}
+	}
+	if choice := root.Get("tool_choice"); choice.Type != gjson.Null && (!aeonOnlyFields(choice, "type", "disable_parallel_tool_use") || choice.Get("type").String() != "auto" || choice.Get("disable_parallel_tool_use").Bool()) {
+		return nil, errors.New("ASB Messages supports only automatic tool choice with parallel tool use allowed")
+	}
+	if tools := root.Get("tools"); tools.Type != gjson.Null {
+		if !tools.IsArray() || tools.Get("#").Int() > maxTools {
+			return nil, errors.New("invalid or oversized ASB Messages tools")
+		}
+		for _, tool := range tools.Array() {
+			switch tool.Get("type").String() {
+			case "", "custom":
+			default:
+				return nil, errors.New("ASB Messages supports only client tools")
+			}
+			if !aeonOnlyFields(tool, "type", "name", "description", "input_schema", "cache_control") || !tool.Get("input_schema").IsObject() {
+				return nil, errors.New("ASB Messages client tools require an input_schema object and no hosted tool settings")
+			}
+		}
+	}
+	if system := root.Get("system"); system.Type != gjson.Null && system.Type != gjson.String {
+		if !system.IsArray() {
+			return nil, errors.New("ASB Messages system must be text")
+		}
+		for _, block := range system.Array() {
+			if block.Get("type").String() != "text" || block.Get("text").Type != gjson.String || !aeonOnlyFields(block, "type", "text", "cache_control") {
+				return nil, errors.New("ASB Messages system supports only text blocks")
+			}
+		}
+	}
+
+	type resultOverride struct {
+		parts    []any
+		hasImage bool
+	}
+	results := make(map[string]resultOverride)
+	trailingResults, trailingUserContent := 0, false
+	for _, message := range root.Get("messages").Array() {
+		role, content := message.Get("role").String(), message.Get("content")
+		if !aeonOnlyFields(message, "role", "content") || (role != "user" && role != "assistant") {
+			return nil, errors.New("ASB Messages supports only user and assistant messages")
+		}
+		if role == "assistant" {
+			trailingResults, trailingUserContent = 0, false
+		}
+		if content.Type == gjson.String {
+			trailingUserContent = role == "user"
+			continue
+		}
+		if !content.IsArray() || content.Get("#").Int() == 0 {
+			return nil, errors.New("ASB Messages content must be text or a nonempty block array")
+		}
+		for _, block := range content.Array() {
+			switch block.Get("type").String() {
+			case "tool_use":
+				if role != "assistant" || !aeonOnlyFields(block, "type", "id", "name", "input", "cache_control") || !block.Get("input").IsObject() {
+					return nil, errors.New("invalid ASB Messages tool_use block")
+				}
+			case "tool_result":
+				if role != "user" || !aeonOnlyFields(block, "type", "tool_use_id", "content", "is_error", "cache_control") || block.Get("is_error").Bool() {
+					return nil, errors.New("invalid ASB Messages tool_result block; is_error is unsupported")
+				}
+				id := toCodexCallID(block.Get("tool_use_id").String())
+				if _, exists := results[id]; exists {
+					return nil, errors.New("duplicate ASB Messages tool result")
+				}
+				var result resultOverride
+				if value := block.Get("content"); value.IsArray() {
+					for _, part := range value.Array() {
+						if err := validateAeonMessagesMedia(part, true); err != nil {
+							return nil, err
+						}
+						result.hasImage = result.hasImage || part.Get("type").String() == "image"
+					}
+					if parts := appendUserBlocks(nil, parseAnthropicContent(json.RawMessage(value.Raw))); len(parts) != 0 {
+						result.parts = parts[0].(map[string]any)["content"].([]any)
+					}
+				} else if value.Type != gjson.Null && value.Type != gjson.String {
+					return nil, errors.New("ASB Messages tool_result content must be text or text/image blocks")
+				}
+				results[id] = result
+				trailingResults++
+			default:
+				if err := validateAeonMessagesMedia(block, role == "user"); err != nil {
+					return nil, err
+				}
+				trailingUserContent = role == "user"
+			}
+		}
+	}
+	if trailingResults > 0 && trailingUserContent {
+		return nil, errors.New("ASB Messages requires tool replies without additional user content in the same turn")
+	}
+
+	body, _, err := TranslateAnthropicToCodexWithModels(rawBody, "", []string{model})
+	if err != nil {
+		return nil, err
+	}
+	// The ASB model comes from this route, never the ordinary Claude/Codex fallback.
+	body, err = sjson.SetBytes(body, "model", model)
+	if err != nil {
+		return nil, err
+	}
+	if err := validateAeonToolRequest(body); err != nil {
+		return nil, err
+	}
+	if len(results) == 0 {
+		return body, nil
+	}
+	items := gjson.GetBytes(body, "input").Array()
+	input := make([]json.RawMessage, 0, len(items))
+	for i := 0; i < len(items); i++ {
+		item := items[i]
+		raw := []byte(item.Raw)
+		typ, id := item.Get("type").String(), item.Get("call_id").String()
+		if typ == "function_call" || aeonOutputKind(typ) {
+			// ASB's call_aeon_* IDs have no Codex fc_ prefix.
+			if strings.HasPrefix(id, "fc_call_aeon_") {
+				raw, err = sjson.SetBytes(raw, "call_id", strings.TrimPrefix(id, "fc_"))
+				if err != nil {
+					return nil, err
+				}
+			}
+		}
+		if result, ok := results[id]; aeonOutputKind(typ) && ok && result.parts != nil {
+			raw, err = sjson.SetBytes(raw, "output", result.parts)
+			if err != nil {
+				return nil, err
+			}
+			if result.hasImage {
+				// The shared translator moved these images into the next synthetic
+				// user message; ASB takes them inline in the actual tool response.
+				i++
+			}
+		}
+		input = append(input, raw)
+	}
+	if trailingResults > 0 {
+		// The parked turn already has the preceding transcript, including its
+		// attachments. Only the final tool replies are new input on this request.
+		if trailingResults > len(input) {
+			return nil, errAeonContinuation
+		}
+		input = input[len(input)-trailingResults:]
+		for _, item := range input {
+			if !aeonOutputKind(gjson.GetBytes(item, "type").String()) {
+				return nil, errAeonContinuation
+			}
+		}
+	}
+	return sjson.SetBytes(body, "input", input)
+}
+
+func validateAeonMessagesMedia(block gjson.Result, allowImage bool) error {
+	switch block.Get("type").String() {
+	case "text":
+		if aeonOnlyFields(block, "type", "text", "cache_control") && block.Get("text").Type == gjson.String {
+			return nil
+		}
+	case "image":
+		source := block.Get("source")
+		if allowImage && aeonOnlyFields(block, "type", "source", "cache_control") && aeonOnlyFields(source, "type", "media_type", "data") && source.Get("type").String() == "base64" && source.Get("media_type").Type == gjson.String && source.Get("data").Type == gjson.String {
+			return nil
+		}
+		return errors.New("ASB Messages images require inline base64 data; remote images and file references are unsupported")
+	}
+	return fmt.Errorf("unsupported ASB Messages content block: %.64s", block.Get("type").String())
+}
+
+// serveAeonMessages is deliberately outside the ordinary Messages retry loop:
+// an ASB attach or reply failure says nothing about the account's Codex health,
+// and a failed call may already have consumed a parked turn.
+func (h *Handler) serveAeonMessages(c *gin.Context, rawBody []byte, model string, requestGuard *outputguard.RequestGuard) {
+	apiKeyID := requestAPIKeyID(c)
+	if apiKeyID <= 0 {
+		sendAnthropicError(c, http.StatusUnauthorized, "authentication_error", "ASB Messages requires an authenticated API key")
+		return
+	}
+	effectiveModel := aeonResolveModel(nil, model)
+	if mapped, ok := resolveConfiguredModelMapping(model, h.store.GetModelMapping(), AeonVisibleModelIDs); ok {
+		effectiveModel = aeonResolveModel(nil, mapped)
+	}
+	rememberDaybreakRequest(c, rawBody)
+	if status, message := h.enforceAPIKeyLimits(c, effectiveModel); status != 0 {
+		sendAnthropicError(c, status, mapHTTPStatusToAnthropicError(status), message)
+		return
+	}
+	ctx := c.Request.Context()
+	body, err := prepareAeonMessages(rawBody, effectiveModel)
+	if err != nil {
+		sendAnthropicError(c, http.StatusBadRequest, ErrorTypeInvalidRequest, err.Error())
+		return
+	}
+	continuationAccount, err := aeonContinuationAccount(apiKeyID, body)
+	if err != nil {
+		sendAnthropicError(c, http.StatusBadRequest, ErrorTypeInvalidRequest, err.Error())
+		return
+	}
+	releaseKey, ok := h.acquireAPIKeyConcurrency(c)
+	if !ok {
+		return
+	}
+	if releaseKey != nil {
+		defer releaseKey()
+	}
+	defer h.ReleaseAPIKeyScopeConcurrency(c)
+	isStream := gjson.GetBytes(rawBody, "stream").Bool()
+	identity := resolveClaudeRequestSessionIdentity(c.Request.Header, rawBody)
+	pin := pinnedAccountDispatchForRequest(c)
+	eligible := aeonChannelAccountFilterWithGate(effectiveModel, modelRateLimitGateFor(pin))
+	var filter auth.AccountFilter = func(account *auth.Account) bool {
+		return eligible(account) && (continuationAccount == 0 || account.ID() == continuationAccount)
+	}
+	var account *auth.Account
+	var stickyProxyURL string
+	if pin != nil {
+		account = pin.next(c, h.store, daybreakAccountFilter(c, filter), newRetryAccountExclusions())
+		if account == nil {
+			pin.writeFailure(c, continuousRetryProtocolAnthropic, isStream)
+			return
+		}
+	} else {
+		filter = applyAffinityGroupRouting(c, identity, h.applyScopeBudgetFilter(c, filter))
+		var selectionErr error
+		// ASB continuation ownership, not a shared Codex session binding, pins
+		// the exact account. The scheduler still applies the Key/account limits.
+		account, stickyProxyURL, _, selectionErr = h.nextRetryAccountForSessionWithDispatchGuard(ctx, "", apiKeyID, newRetryAccountExclusions(), filter, selectionOptionsForRequest(c, effectiveModel, auth.DispatchPolicyStandard))
+		if account == nil {
+			if writeSchedulerQueueError(c, selectionErr, continuousRetryProtocolAnthropic) {
+				return
+			}
+			if msg := scopeBudgetExhaustedMessage(c); msg != "" {
+				sendAnthropicError(c, http.StatusTooManyRequests, "rate_limit_error", msg)
+				return
+			}
+			message := "No available ASB account for this model"
+			if continuationAccount != 0 {
+				message = "The original ASB account is unavailable for this tool reply"
+			}
+			sendAnthropicError(c, http.StatusServiceUnavailable, "overloaded_error", message)
+			return
+		}
+	}
+	defer h.store.Release(account)
+	h.AcquireAPIKeyScopeConcurrency(c, account)
+	proxyURL, err := h.resolveProxyForAttempt(account, stickyProxyURL)
+	if err != nil {
+		sendAnthropicError(c, http.StatusServiceUnavailable, "overloaded_error", err.Error())
+		return
+	}
+
+	if err := ConsumeAPIKeyModelRequestQuota(ctx, effectiveModel); err != nil {
+		if !sendAPIKeyModelRequestQuotaError(c, err) && ctx.Err() == nil {
+			sendAnthropicError(c, http.StatusServiceUnavailable, "api_error", "ASB model request quota check failed")
+		}
+		return
+	}
+	start := time.Now()
+	usageLog := &database.UsageLogInput{
+		AccountID: account.ID(), Model: model, EffectiveModel: effectiveModel,
+		Endpoint: "/v1/messages", InboundEndpoint: "/v1/messages", UpstreamEndpoint: account.AeonConfig().GRPCURL,
+		StatusCode: http.StatusOK, Stream: isStream, AttemptIndex: 1,
+	}
+	defer func() {
+		usageLog.DurationMs = int(time.Since(start).Milliseconds())
+		h.logUsageForRequest(c, usageLog)
+	}()
+	upstreamCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	resp, err := executeAeonResponsesRequest(withAeonOwner(upstreamCtx, apiKeyID), account, body, proxyURL, func() {
+		usageLog.FirstTokenMs = int(time.Since(start).Milliseconds())
+		noteUpstreamFirstToken(c)
+	})
+	if err != nil {
+		usageLog.StatusCode = http.StatusBadGateway
+		usageLog.UpstreamErrorKind = classifyTransportFailure(err)
+		usageLog.ErrorMessage = "ASB upstream request failed"
+		sendAnthropicError(c, usageLog.StatusCode, "api_error", usageLog.ErrorMessage)
+		return
+	}
+	defer resp.Body.Close()
+	markPinnedUpstreamResponse(c, resp)
+	if resp.StatusCode != http.StatusOK {
+		errBody, _ := readUpstreamErrorBody(ctx, resp.Body)
+		usageLog.StatusCode = resp.StatusCode
+		usageLog.UpstreamErrorKind = firstGJSONString(errBody, "error.code")
+		usageLog.ErrorMessage = usageLogErrorMessage(resp.StatusCode, errBody)
+		sendAnthropicError(c, resp.StatusCode, mapHTTPStatusToAnthropicError(resp.StatusCode), usageLog.ErrorMessage)
+		return
+	}
+
+	var streamWriter *streamFlushWriter
+	if isStream {
+		flusher, ok := c.Writer.(http.Flusher)
+		if !ok {
+			usageLog.StatusCode = http.StatusInternalServerError
+			usageLog.ErrorMessage = "Streaming not supported"
+			sendAnthropicError(c, usageLog.StatusCode, "api_error", usageLog.ErrorMessage)
+			return
+		}
+		setSSEStreamHeaders(c, "text/event-stream; charset=utf-8")
+		streamWriter = newStreamFlushWriter(c.Writer, flusher)
+	}
+	translator := newAnthropicStreamTranslator(model)
+	accumulator := newAnthropicResponseAccumulator(model)
+	projector := selectNativeProjectorWithScope("messages", false, true, "a0")
+	guardCoord := NewGuardTerminationCoordinator(requestGuard, cancel, resp.Body)
+	var completed []byte
+	var writeErr error
+	var failure []byte
+	readErr := ReadSSEStreamWithEvent(resp.Body, func(event string, data []byte) bool {
+		event = normalizedUpstreamSSEEventType(event, data)
+		if err := ObserveEvent(requestGuard, projector, event, data); err != nil || requestGuard.IsTripped() {
+			_ = guardCoord.HandleTripped(requestGuard.TrippedReason(), func() {
+				if streamWriter != nil {
+					streamWriter.DiscardBuffered()
+				}
+			})
+			return false
+		}
+		if event == "response.failed" || event == "error" {
+			failure = terminalUpstreamErrorPayload(data)
+			return false
+		}
+		events := translator.translateEvent(data)
+		if translator.toolInputError != nil {
+			failure = malformedToolArgumentsFailurePayload(translator.toolInputError)
+			return false
+		}
+		if isResponsesSuccessTerminalEvent(event) {
+			completed = append([]byte(nil), data...)
+		}
+		if streamWriter == nil {
+			accumulator.apply(events)
+		} else {
+			for _, translated := range events {
+				if writeErr = streamWriter.WriteString(anthropicEventToSSE(translated)); writeErr != nil {
+					return false
+				}
+			}
+		}
+		return !isResponsesTerminalEvent(event)
+	})
+	if completed != nil {
+		if usage := extractUsageFromResult(gjson.GetBytes(completed, "response.usage")); usage != nil {
+			usageLog.PromptTokens, usageLog.CompletionTokens, usageLog.TotalTokens = usage.PromptTokens, usage.CompletionTokens, usage.TotalTokens
+			usageLog.InputTokens, usageLog.OutputTokens = usage.InputTokens, usage.OutputTokens
+			usageLog.ReasoningTokens, usageLog.CachedTokens = usage.ReasoningTokens, usage.CachedTokens
+			usageLog.ImageInputTokens, usageLog.ImageOutputTokens, usageLog.CachedImageInputTokens = usage.ImageInputTokens, usage.ImageOutputTokens, usage.CachedImageInputTokens
+			applyUsageCacheWritesToLog(usageLog, usage)
+		}
+		if streamWriter != nil && writeErr == nil {
+			writeErr = streamWriter.Flush()
+		}
+	}
+	outcome := classifyStreamOutcome(ctx.Err(), readErr, writeErr, completed != nil)
+	outcome = OverlayGuardOutcome(outcome, requestGuard)
+	if len(failure) > 0 && !outcome.guardTripped {
+		outcome = classifyResponseFailedOutcome(failure)
+	}
+	usageLog.StatusCode, usageLog.UpstreamErrorKind = outcome.logStatusCode, outcome.failureKind
+	usageLog.ErrorMessage = usageLogFailureMessage(outcome.logStatusCode, outcome.failureMessage)
+	if outcome.guardTripped {
+		_ = SendDownstreamGuardTerminalHTTP(c, nil, nil, "anthropic", requestGuard.TrippedReason())
+	} else if outcome.logStatusCode == http.StatusOK {
+		if !isStream {
+			c.JSON(http.StatusOK, accumulator.build(completed))
+		}
+	} else if ctx.Err() == nil && writeErr == nil {
+		status := safeAeonHTTPStatus(outcome.logStatusCode)
+		kind := mapHTTPStatusToAnthropicError(status)
+		if isStream && c.Writer.Written() {
+			_ = writeAnthropicStreamErrorEvent(streamWriter, kind, clientMessage(c, outcome.failureMessage))
+		} else {
+			c.Header("Content-Type", "application/json; charset=utf-8")
+			sendAnthropicError(c, status, kind, outcome.failureMessage)
+		}
 	}
 }
 

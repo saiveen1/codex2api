@@ -211,8 +211,8 @@ func TestAeonRejectsEmptyPrompt(t *testing.T) {
 	if err != nil {
 		t.Fatalf("不应返回 transport 错误: %v", err)
 	}
-	if resp.StatusCode != http.StatusBadGateway {
-		t.Fatalf("空输入状态码 = %d, want 502", resp.StatusCode)
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("空输入状态码 = %d, want 400", resp.StatusCode)
 	}
 }
 
@@ -239,7 +239,7 @@ func TestAeonReusesExistingCodexAccountCredentials(t *testing.T) {
 		DBID:        902,
 		AccessToken: "codex-access-token",
 		AccountID:   "acct-codex-9",
-		Aeon:        auth.AeonCredential{GRPCURL: srv.URL},
+		Aeon:        auth.AeonCredential{GRPCURL: srv.URL, Enabled: true},
 	}
 
 	globalAeonPool.mu.Lock()
@@ -317,8 +317,12 @@ func TestAeonChannelIsolation(t *testing.T) {
 		t.Fatal("没有显式配置的 Codex 账号不应被改写通道")
 	}
 	oauth := &auth.Account{AccessToken: "tk"}
-	if oauth.IsAeon() || !oauth.CanUseAeon() {
-		t.Fatal("OAuth account should be eligible only when the request selects ASB")
+	if oauth.IsAeon() || oauth.CanUseAeon() {
+		t.Fatal("ordinary OAuth must not be eligible for ASB by default")
+	}
+	oauth.Aeon.Enabled = true
+	if oauth.IsAeon() || !oauth.CanUseAeon() || oauth.IsRelayStyle() {
+		t.Fatal("opting in to ASB must not change normal Codex routing")
 	}
 	if (&auth.Account{UpstreamType: auth.UpstreamOpenAIResponses, AccessToken: "tk", BaseURL: "https://api.openai.com", APIKey: "sk"}).IsAeon() {
 		t.Fatal("OpenAI Responses 中转账号不应被改写成私有协议")
@@ -500,7 +504,7 @@ func TestAeonChannelSupportsModel(t *testing.T) {
 }
 
 // TestAeonHandlerUsesExistingCodexAccount 走真实 /v1/responses 入口：
-// 池里只放一个只有 access_token 的普通账号，验证请求能打到私有线程通道。
+// 无外部调度或指定账号头，ASB Key 只能选显式开启的普通 OAuth 账号。
 func TestAeonHandlerUsesExistingCodexAccount(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	srv, addCalls := fakeASBServer(t, "")
@@ -519,13 +523,13 @@ func TestAeonHandlerUsesExistingCodexAccount(t *testing.T) {
 	}
 	store := auth.NewStore(db, nil, &database.SystemSettings{MaxConcurrency: 2})
 	t.Cleanup(store.Stop)
-	accountID, err := db.InsertAccountWithCredentials(t.Context(), "codex-oauth", map[string]any{"access_token": "codex-at-1"}, "")
+	accountID, err := db.InsertAccountWithCredentials(t.Context(), "codex-oauth", map[string]any{"access_token": "codex-at-1", database.AeonEnabledCredentialKey: true}, "")
 	if err != nil {
 		t.Fatal(err)
 	}
 	account := &auth.Account{
 		DBID: accountID, AccessToken: "codex-at-1", AccountID: "acct-codex-handler",
-		Models: []string{"gpt-6.2-sol"}, Aeon: auth.AeonCredential{GRPCURL: srv.URL},
+		Models: []string{"gpt-6.2-sol"}, Aeon: auth.AeonCredential{GRPCURL: srv.URL, Enabled: true},
 	}
 	store.AddAccount(account)
 	router := gin.New()
@@ -544,7 +548,7 @@ func TestAeonHandlerUsesExistingCodexAccount(t *testing.T) {
 	}
 	for _, rec := range []*httptest.ResponseRecorder{
 		request(http.MethodGet, "/v1/responses", ""),
-		request(http.MethodPost, "/v1/responses", `{"model":"gpt-6.2-sol","input":"ping","tools":[{"type":"function","name":"example"}]}`),
+		request(http.MethodPost, "/v1/responses", `{"model":"gpt-6.2-sol","input":"ping","tools":[{"type":"unknown_tool"}]}`),
 	} {
 		if rec.Code != http.StatusBadRequest || atomic.LoadInt32(addCalls) != 0 {
 			t.Fatalf("unsupported request escaped ASB gate: %d %s", rec.Code, rec.Body)

@@ -219,6 +219,7 @@ export interface AccountDetailSheetProps {
   onPrev?: () => void;
   onNext?: () => void;
   onConfigSaved?: () => void;
+  onSaveASB?: (enabled: boolean) => Promise<void>;
   requestedTab?: "overview" | "config";
   requestedTabNonce?: number;
   onChannelMonitor?: () => void;
@@ -259,6 +260,7 @@ export default function AccountDetailSheet({
   onPrev,
   onNext,
   onConfigSaved,
+  onSaveASB,
   requestedTab,
   requestedTabNonce,
   onChannelMonitor,
@@ -305,6 +307,7 @@ export default function AccountDetailSheet({
     backoff: true,
   });
   const [savingCooldown, setSavingCooldown] = useState(false);
+  const [savingASB, setSavingASB] = useState(false);
 
   const [dirtyPromptOpen, setDirtyPromptOpen] = useState(false);
   const pendingActionRef = useRef<(() => void) | null>(null);
@@ -407,7 +410,17 @@ export default function AccountDetailSheet({
 
   const totalDirtyCount =
     (hasQuickConfig ? quickConfig.dirtyCount : 0) + cooldownDirtyCount;
-  const anySaving = quickConfig.saving || savingCooldown;
+  const anySaving = quickConfig.saving || savingCooldown || savingASB;
+
+  const saveASB = async (enabled: boolean) => {
+    if (!onSaveASB || anySaving) return;
+    setSavingASB(true);
+    try {
+      await onSaveASB(enabled);
+    } finally {
+      setSavingASB(false);
+    }
+  };
 
   const toggleSplitMode = useCallback(() => {
     setSplitMode((current) => {
@@ -1076,6 +1089,22 @@ export default function AccountDetailSheet({
           includeFingerprint={isCodexChannel}
           includeHeaders={isCodexChannel}
         />
+      ) : null}
+
+      {account.asb_configurable && onSaveASB ? (
+        <Section title={t("accounts.detailSheet.asbTitle")}>
+          <div className="flex items-center justify-between gap-3 rounded-xl border border-border/70 bg-card p-3.5 shadow-2xs">
+            <p className="text-xs text-muted-foreground">
+              {t("accounts.detailSheet.asbDescription")}
+            </p>
+            <Switch
+              aria-label={t("accounts.detailSheet.asbTitle")}
+              checked={account.asb_enabled === true}
+              disabled={anySaving}
+              onCheckedChange={(enabled) => void saveASB(enabled)}
+            />
+          </div>
+        </Section>
       ) : null}
 
       {hasModelCooldown ? (

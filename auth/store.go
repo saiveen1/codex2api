@@ -262,7 +262,7 @@ type Account struct {
 	Kiro KiroCredential
 	// OpenCode 是 upstream_type=opencode 账号的专有凭据投影（见 opencode_account.go）。
 	OpenCode OpenCodeCredential
-	// Aeon 是 upstream_type=aeon 账号的专有凭据投影（见 aeon_account.go）。
+	// Aeon holds ASB settings for native Aeon and opted-in Codex accounts.
 	Aeon AeonCredential
 	// claudeSessionWindow 是 Claude 账号的全局默认并发会话窗口数(装载时从系统设置
 	// 快照,>0 时作为无账号级/分组覆盖时的基础并发回退)。
@@ -4102,6 +4102,7 @@ type Store struct {
 	useFixedProxyTimezone              bool
 	mu                                 sync.RWMutex
 	accountMutationMu                  sync.Mutex // serializes account-set and scheduler mutations without nesting their locks
+	codexASBMu                         sync.Mutex // serializes ASB setting writes and outbox projection
 	accounts                           []*Account
 	accountsByID                       map[int64]*Account // DBID -> Account 索引，与 accounts 同步维护，供 O(1) 查找
 	accountSnapshot                    atomic.Pointer[accountListSnapshot]
@@ -6522,6 +6523,7 @@ func (s *Store) buildAccountFromRow(ctx context.Context, row *database.AccountRo
 		oauthGatewayEnvironment:      upstream.KnownEnvironment(row.GetCredential(upstream.EnvironmentCredential)),
 		HealthTier:                   HealthTierWarm,
 		UpstreamType:                 upstreamType,
+		Aeon:                         AeonCredential{Enabled: row.CodexASBEnabled()},
 		AntigravityProjectID:         strings.TrimSpace(row.GetCredential("project_id")),
 		BaseURL:                      strings.TrimRight(strings.TrimSpace(baseURL), "/"),
 		APIKey:                       strings.TrimSpace(apiKey),

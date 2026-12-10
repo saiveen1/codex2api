@@ -1342,6 +1342,7 @@ func (h *Handler) RegisterRoutes(r *gin.Engine) {
 	api.DELETE("/accounts/:id/purge", h.PurgeAccount)
 	api.POST("/accounts/:id/refresh", h.RefreshAccount)
 	api.POST("/accounts/:id/enable", h.ToggleAccountEnabled)
+	api.PATCH("/accounts/:id/asb", h.UpdateAccountASB)
 	api.PATCH("/accounts/:id/note", h.UpdateAccountNote)
 	api.POST("/accounts/:id/lock", h.ToggleAccountLock)
 	api.POST("/accounts/:id/reset-status", h.ResetAccountStatus)
@@ -1893,6 +1894,8 @@ type accountResponse struct {
 	ClaudeRefreshNextRetryAt string `json:"claude_refresh_next_retry_at,omitempty"`
 	UpstreamRequestIDHeader  string `json:"upstream_request_id_header"`
 	DetailLoaded             bool   `json:"detail_loaded,omitempty"`
+	ASBEnabled               *bool  `json:"asb_enabled,omitempty"`
+	ASBConfigurable          bool   `json:"asb_configurable,omitempty"`
 	ID                       int64  `json:"id"`
 	Name                     string `json:"name"`
 	Email                    string `json:"email"`
@@ -2353,6 +2356,38 @@ func (h *Handler) GetAccount(c *gin.Context) {
 		resp.Billed7d = windowBilled(usage7d, id)
 	}
 	c.JSON(http.StatusOK, resp)
+}
+
+// UpdateAccountASB updates only the Codex OAuth account's ASB opt-in.
+func (h *Handler) UpdateAccountASB(c *gin.Context) {
+	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil || id <= 0 {
+		writeError(c, http.StatusBadRequest, "无效的账号 ID")
+		return
+	}
+	var req struct {
+		Enabled *bool `json:"asb_enabled"`
+	}
+	decoder := json.NewDecoder(c.Request.Body)
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&req); err != nil || req.Enabled == nil || decoder.Decode(new(json.RawMessage)) != io.EOF {
+		writeError(c, http.StatusBadRequest, "请求格式错误或包含不支持的字段")
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
+	defer cancel()
+	switch err := h.store.SetCodexASBEnabled(ctx, id, *req.Enabled); {
+	case errors.Is(err, sql.ErrNoRows):
+		writeError(c, http.StatusNotFound, "账号不存在")
+	case errors.Is(err, database.ErrCodexASBUnsupported):
+		writeError(c, http.StatusBadRequest, "仅支持原生 Codex 账号")
+	case err != nil:
+		log.Printf("[账号 %d] 保存 ASB 设置失败: %v", id, err)
+		writeError(c, http.StatusInternalServerError, "服务内部错误，请联系管理员")
+	default:
+		c.JSON(http.StatusOK, gin.H{"asb_enabled": *req.Enabled})
+	}
 }
 
 // accountLiteResponse 是 ?view=lite 的账号条目:身份、绑定和 Force Fast 设置，无用量指标。

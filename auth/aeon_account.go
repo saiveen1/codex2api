@@ -1,8 +1,11 @@
 package auth
 
 import (
+	"context"
+	"database/sql"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"strings"
 	"time"
 
@@ -55,8 +58,10 @@ const (
 	AeonDefaultModelCredential  = "aeon_default_model"
 )
 
-// AeonCredential 是 upstream_type=aeon 账号的专有凭据投影。
+// AeonCredential holds ASB settings for native Aeon and opted-in Codex accounts.
 type AeonCredential struct {
+	// Enabled opts a Codex OAuth account into ASB. Native Aeon ignores it.
+	Enabled bool `json:"enabled,omitempty"`
 	// GRPCURL 覆盖默认的 ASB 端点（自建反代 / 抓包调试用）。
 	GRPCURL string `json:"grpc_url,omitempty"`
 	// AccountID 是 ChatGPT-Account-Id 头，从 access_token 的 JWT 里解出，
@@ -76,7 +81,7 @@ func (a *Account) isAeonLocked() bool {
 	return strings.EqualFold(strings.TrimSpace(a.UpstreamType), UpstreamAeon) && strings.TrimSpace(a.AccessToken) != ""
 }
 
-// CanUseAeon reports whether the dedicated Key can use this OAuth account.
+// CanUseAeon reports whether the dedicated ASB key can use this account.
 func (a *Account) CanUseAeon() bool {
 	if a == nil {
 		return false
@@ -94,9 +99,48 @@ func (a *Account) canUseAeonLocked() bool {
 	case UpstreamAeon:
 		return true
 	case "", "codex":
-		return !a.isCodexAgentIdentityLocked() && strings.TrimSpace(a.BaseURL) == "" && strings.TrimSpace(a.APIKey) == ""
+		return a.Aeon.Enabled && !strings.EqualFold(strings.TrimSpace(a.CodexAuthMode), CodexAuthModeAgentIdentity) &&
+			strings.TrimSpace(a.BaseURL) == "" && strings.TrimSpace(a.APIKey) == ""
 	default:
 		return false
+	}
+}
+
+// SetCodexASBEnabled persists the setting and publishes it to local routing
+// before returning success, without replacing the live Account object.
+func (s *Store) SetCodexASBEnabled(ctx context.Context, id int64, enabled bool) error {
+	s.codexASBMu.Lock()
+	defer s.codexASBMu.Unlock()
+	if err := s.db.SetCodexASBEnabled(ctx, id, enabled); err != nil {
+		return err
+	}
+	s.applyCodexASBEnabled(id, enabled)
+	return nil
+}
+
+func (s *Store) reloadCodexASB(ctx context.Context, id int64) error {
+	s.codexASBMu.Lock()
+	defer s.codexASBMu.Unlock()
+	row, err := s.db.GetAccountByID(ctx, id)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	s.applyCodexASBEnabled(id, row.CodexASBEnabled())
+	return nil
+}
+
+func (s *Store) applyCodexASBEnabled(id int64, enabled bool) {
+	acc := s.FindByID(id)
+	if acc == nil {
+		return
+	}
+	acc.mu.Lock()
+	changed := acc.Aeon.Enabled != enabled
+	acc.Aeon.Enabled = enabled
+	acc.mu.Unlock()
+	if changed {
+		s.invalidateRoutingSchedulers()
+		s.notifySchedulerAvailability()
 	}
 }
 

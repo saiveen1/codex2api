@@ -10,7 +10,6 @@ package proxy
 import (
 	"context"
 	"crypto/rand"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -103,40 +102,28 @@ func aeonExtractContentText(content gjson.Result) string {
 	return sb.String()
 }
 
-// aeonToolOutputItems 把工具调用转成 Responses 的 function_call 项。
-// 下游从 response.completed 的 output 里取工具调用，文本项可以为空。
-func aeonToolOutputItems(result *AeonResponsesResult, requestBody []byte) []any {
-	if result == nil || len(result.ToolCalls) == 0 {
-		return nil
+// Output items retain both assistant text and client calls. Names and types
+// come from the declaration on the original turn, not from a continuation body.
+func aeonOutputItems(result *AeonResponsesResult, responseID string, _ []byte) []any {
+	items := make([]any, 0, len(result.ToolCalls)+1)
+	if result.Text != "" || len(result.ToolCalls) == 0 {
+		items = append(items, map[string]any{"type": "message", "id": "msg_" + responseID, "role": "assistant", "status": "completed", "content": []any{map[string]any{"type": "output_text", "text": result.Text, "annotations": []any{}}}})
 	}
-	items := make([]any, 0, len(result.ToolCalls))
-	for _, call := range result.ToolCalls {
-		items = append(items, map[string]any{
-			"type":      "function_call",
-			"id":        "fc_" + call.CallID,
-			"call_id":   call.CallID,
-			"name":      aeonRestoreToolName(call.Name, requestBody),
-			"arguments": call.Arguments,
-			"status":    "completed",
-		})
+	for _, c := range result.ToolCalls {
+		obj := map[string]any{"type": "function_call", "id": "fc_" + c.CallID, "call_id": c.CallID, "name": c.Name, "status": "completed"}
+		if c.Custom {
+			obj["type"] = "custom_tool_call"
+			obj["id"] = "ctc_" + c.CallID
+			obj["input"] = c.Arguments
+		} else {
+			obj["arguments"] = c.Arguments
+		}
+		if c.Namespace != "" {
+			obj["namespace"] = c.Namespace
+		}
+		items = append(items, obj)
 	}
 	return items
-}
-
-// aeonOutputItems 组装最终的 output：有工具时只保留工具项。
-func aeonOutputItems(result *AeonResponsesResult, responseID string, requestBody []byte) []any {
-	if items := aeonToolOutputItems(result, requestBody); len(items) > 0 {
-		return items
-	}
-	return []any{map[string]any{
-		"type":   "message",
-		"id":     "msg_" + responseID,
-		"role":   "assistant",
-		"status": "completed",
-		"content": []any{
-			map[string]any{"type": "output_text", "text": result.Text, "annotations": []any{}},
-		},
-	}}
 }
 
 // aeonResponsesJSON 构造非流式的 Responses 响应体。
@@ -164,10 +151,11 @@ func aeonResponsesJSON(result *AeonResponsesResult, responseID string, requestBo
 // output_item.done → completed。
 func aeonResponsesSSE(result *AeonResponsesResult, responseID string, requestBody []byte) []byte {
 	created := time.Now().Unix()
-	msgID := "msg_" + responseID
-
 	var sb strings.Builder
-	emit := func(event string, payload any) {
+	sequence := 0
+	emit := func(event string, payload map[string]any) {
+		payload["sequence_number"] = sequence
+		sequence++
 		raw, err := json.Marshal(payload)
 		if err != nil {
 			return
@@ -187,58 +175,39 @@ func aeonResponsesSSE(result *AeonResponsesResult, responseID string, requestBod
 	emit("response.created", map[string]any{
 		"type": "response.created", "response": mergeAeonMap(base, map[string]any{"status": "in_progress", "output": []any{}}),
 	})
-	toolItems := aeonToolOutputItems(result, requestBody)
-	if len(toolItems) > 0 {
-		// 工具轮：逐条发 function_call 的 added/done，客户端据此去跑工具。
-		for index, item := range toolItems {
-			obj, _ := item.(map[string]any)
-			callID, _ := obj["call_id"].(string)
-			emit("response.output_item.added", map[string]any{
-				"type": "response.output_item.added", "output_index": index, "item_id": "fc_" + callID,
-				"item": map[string]any{"type": "function_call", "id": "fc_" + callID, "call_id": callID,
-					"name": obj["name"], "arguments": "", "status": "in_progress"},
-			})
-			if args, _ := obj["arguments"].(string); args != "" {
-				emit("response.function_call_arguments.delta", map[string]any{
-					"type": "response.function_call_arguments.delta", "item_id": "fc_" + callID,
-					"output_index": index, "delta": args,
-				})
-				emit("response.function_call_arguments.done", map[string]any{
-					"type": "response.function_call_arguments.done", "item_id": "fc_" + callID,
-					"output_index": index, "arguments": args,
-				})
+	items := aeonOutputItems(result, responseID, requestBody)
+	for i, item := range items {
+		obj := item.(map[string]any)
+		id := obj["id"]
+		emitItem := func(event string, fields map[string]any) {
+			fields["type"] = event
+			fields["output_index"] = i
+			fields["item_id"] = id
+			emit(event, fields)
+		}
+		started := mergeAeonMap(obj, map[string]any{"status": "in_progress"})
+		if obj["type"] == "message" {
+			started["content"] = []any{}
+			emitItem("response.output_item.added", map[string]any{"item": started})
+			emitItem("response.content_part.added", map[string]any{"content_index": 0, "part": map[string]any{"type": "output_text", "text": "", "annotations": []any{}}})
+			emitItem("response.output_text.delta", map[string]any{"content_index": 0, "delta": result.Text})
+			emitItem("response.output_text.done", map[string]any{"content_index": 0, "text": result.Text})
+			emitItem("response.content_part.done", map[string]any{"content_index": 0, "part": obj["content"].([]any)[0]})
+		} else {
+			field, event := "arguments", "response.function_call_arguments"
+			if obj["type"] == "custom_tool_call" {
+				field, event = "input", "response.custom_tool_call_input"
 			}
-			emit("response.output_item.done", map[string]any{
-				"type": "response.output_item.done", "output_index": index, "item_id": "fc_" + callID,
-				"item": obj,
-			})
+			started[field] = ""
+			emitItem("response.output_item.added", map[string]any{"item": started})
+			emitItem(event+".delta", map[string]any{"delta": obj[field]})
+			emitItem(event+".done", map[string]any{field: obj[field], "name": obj["name"]})
 		}
-	} else {
-		emit("response.output_item.added", map[string]any{
-			"type": "response.output_item.added", "output_index": 0, "item_id": msgID,
-			"item": map[string]any{"type": "message", "id": msgID, "role": "assistant", "status": "in_progress", "content": []any{}},
-		})
-		if result.Text != "" {
-			emit("response.output_text.delta", map[string]any{
-				"type": "response.output_text.delta", "item_id": msgID, "output_index": 0, "content_index": 0,
-				"delta": result.Text,
-			})
-		}
-		emit("response.output_text.done", map[string]any{
-			"type": "response.output_text.done", "item_id": msgID, "output_index": 0, "content_index": 0,
-			"text": result.Text,
-		})
-		emit("response.output_item.done", map[string]any{
-			"type": "response.output_item.done", "output_index": 0, "item_id": msgID,
-			"item": map[string]any{
-				"type": "message", "id": msgID, "role": "assistant", "status": "completed",
-				"content": []any{map[string]any{"type": "output_text", "text": result.Text, "annotations": []any{}}},
-			},
-		})
+		emitItem("response.output_item.done", map[string]any{"item": obj})
 	}
 	completed := mergeAeonMap(base, map[string]any{
 		"status": "completed",
-		"output": aeonOutputItems(result, responseID, requestBody),
+		"output": items,
 	})
 	if result.Usage != nil {
 		completed["usage"] = result.Usage
@@ -265,6 +234,10 @@ func aeonStreamingBody(payload []byte) io.ReadCloser {
 	return io.NopCloser(strings.NewReader(string(payload)))
 }
 
+func aeonBadRequest(err error) (*http.Response, error) {
+	return aeonErrorResponse(&AeonRPCError{Method: "/Request", HTTPStatus: http.StatusBadRequest, Message: err.Error()})
+}
+
 // No SSE has been sent yet; the relay consumes HTTP failures as JSON.
 func aeonErrorResponse(err error) (*http.Response, error) {
 	status := http.StatusBadGateway
@@ -282,7 +255,12 @@ func aeonErrorResponse(err error) (*http.Response, error) {
 			if rpcErr.Method == aeonMethodAttach && status == http.StatusServiceUnavailable && rpcErr.Code == aeonOverloadCode {
 				code = "asb_server_overloaded"
 			}
-			msg = "ASB " + method + ": " + truncateAeon(rpcErr.Message, 240)
+			detail := rpcErr.Message
+			if len(rpcErr.Body) > 0 {
+				// A remote error may quote the uploaded file or tool result.
+				detail = "upstream rejected the request"
+			}
+			msg = "ASB " + method + ": " + truncateAeon(detail, 240)
 		}
 	}
 
@@ -319,11 +297,7 @@ func safeAeonHTTPStatus(status int) int {
 
 // randomAeonID 生成本地 response id 后缀。
 func randomAeonID() string {
-	b := make([]byte, 12)
-	if _, err := rand.Read(b); err != nil {
-		return fmt.Sprintf("%d", time.Now().UnixNano())
-	}
-	return hex.EncodeToString(b)
+	return rand.Text()
 }
 
 // ExecuteAeonResponsesRequest 是 Aeon 通道的 relay 执行器。
@@ -341,24 +315,114 @@ func executeAeonResponsesRequest(ctx context.Context, account *auth.Account, req
 		cfg.ProxyURL = proxyOverride
 	}
 
-	model, prompt, stream := aeonPromptFromResponses(requestBody)
-	if prompt == "" {
-		return aeonErrorResponse(fmt.Errorf("aeon: request contains no text input"))
+	plan, err := aeonPlanTools(requestBody)
+	if err != nil {
+		return aeonBadRequest(err)
 	}
-	if model == "" {
-		model = cfg.DefaultModel
+	owner, _ := ctx.Value(aeonOwnerKey{}).(int64)
+	root := gjson.ParseBytes(requestBody)
+	stream := root.Get("stream").Bool()
+	model := aeonResolveModel(account, root.Get("model").String())
+	credential := aeonStandbyKey(cfg, "", nil)
+	claimID := account.DBID
+	if claimID <= 0 {
+		claimID = -1
+	} // never use read-only lookup semantics in the executor
+	resume, err := aeonLookupContinuation(owner, requestBody, claimID, credential)
+	if err != nil {
+		if _, ok := err.(*AeonRPCError); ok {
+			return aeonErrorResponse(err)
+		}
+		return aeonBadRequest(err)
 	}
-
+	var slot *aeonParkSlot
+	var values, dynamicTools []any
+	var kinds map[string]aeonToolKind
+	if resume != nil {
+		slot = resume.slot
+		model = resume.park.model
+		kinds = resume.park.kinds
+		values = resume.values
+	} else {
+		inputBody, err := plan.inputBody(requestBody)
+		if err != nil {
+			return aeonBadRequest(err)
+		}
+		inputBody, err = aeonCompletedHistory(inputBody)
+		if err != nil {
+			return aeonBadRequest(err)
+		}
+		values, err = aeonInputValues(inputBody)
+		if err != nil {
+			return aeonBadRequest(err)
+		}
+		kinds = plan.kinds
+		if len(kinds) > 0 && (owner == 0 || account.DBID <= 0) {
+			return aeonBadRequest(fmt.Errorf("ASB client tools require a key owner and stable account"))
+		}
+		if len(kinds) > 0 {
+			slot, err = aeonReservePark(owner)
+			if err != nil {
+				return aeonErrorResponse(err)
+			}
+		}
+		dynamicTools = plan.values
+	}
+	defer slot.release()
 	responseID := "resp_aeon_" + randomAeonID()
 	client, err := aeonHTTPClient(cfg)
 	if err != nil {
 		return aeonErrorResponse(err)
 	}
-
-	dynamicTools := aeonDynamicTools(requestBody)
-	result, err := executeAeonSingleTurn(ctx, client, cfg, model, prompt, dynamicTools, onText)
+	defer client.CloseIdleConnections()
+	result, err := executeAeonTurn(ctx, client, cfg, model, values, dynamicTools, kinds, resume, onText)
 	if err != nil {
 		return aeonErrorResponse(err)
+	}
+	storeChat := len(result.ToolCalls) == 0 && owner != 0 && account.DBID > 0 && root.Get("store").Type != gjson.False
+	if len(result.ToolCalls) > 0 || storeChat {
+		p := &aeonParked{owner: owner, account: account.DBID, credential: credential, thread: strings.Clone(result.ThreadID), turn: strings.Clone(result.TurnID), model: strings.Clone(model), kinds: kinds, completedTurns: result.previousTurns}
+		if resume != nil {
+			p.tools, p.additional = resume.park.tools, resume.park.additional
+		} else {
+			p.tools = aeonDigestJSON(root.Get("tools").Raw, false)
+			p.additional = aeonAdditionalDigest(root.Get("input"))
+		}
+		if storeChat {
+			responseID = aeonChatPrefix + randomAeonID()
+			if err := aeonSaveChat(responseID, p); err != nil {
+				return aeonErrorResponse(err)
+			}
+		} else {
+			p.seenText, p.seenRequests = result.seenText, result.seenRequests
+			if resume != nil && !resume.chat {
+				p.instructions = resume.park.instructions
+				p.history = append(p.history, resume.park.history...)
+				p.history = append(p.history, resume.outputHashes...)
+			} else {
+				p.instructions = aeonDigestJSON(root.Get("instructions").Raw, false)
+				input := root.Get("input")
+				if input.IsArray() {
+					input.ForEach(func(_, it gjson.Result) bool {
+						p.history = append(p.history, aeonDigestJSON(it.Raw, true))
+						return len(p.history) <= aeonMaxChainItems
+					})
+				} else if input.Exists() {
+					p.history = append(p.history, aeonDigestJSON(input.Raw, true))
+				}
+			}
+			for _, it := range aeonOutputItems(result, responseID, requestBody) {
+				raw, _ := json.Marshal(it)
+				p.history = append(p.history, aeonDigestJSON(string(raw), true))
+				p.lastItems++
+			}
+			for _, c := range result.ToolCalls {
+				p.calls = append(p.calls, aeonPendingCall{id: c.CallID, request: c.RequestID, custom: c.Custom})
+			}
+			if err := slot.park(responseID, p); err != nil {
+				return aeonErrorResponse(err)
+			}
+		}
 	}
 
 	var body []byte

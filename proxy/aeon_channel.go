@@ -26,10 +26,16 @@ func rejectAeonEndpoint(c *gin.Context) bool {
 		return false
 	}
 	switch c.Request.Method + " " + c.FullPath() {
-	case "POST /v1/responses", "POST /responses", "GET /v1/models", "GET /models":
+	case "POST /v1/responses", "POST /responses", "POST /v1/chat/completions", "POST /chat/completions", "POST /v1/messages", "POST /messages",
+		"GET /v1/models", "GET /models", "POST /v1/files", "POST /files", "DELETE /v1/files/:id", "DELETE /files/:id":
 		return false
 	}
-	writeOpenAICodedError(c, http.StatusBadRequest, "unsupported_channel", "Codex ASB keys support only HTTP Responses and model discovery")
+	if c.Request.Method == http.MethodGet && strings.HasSuffix(c.FullPath(), "/responses") && isResponsesWebSocketUpgradeRequest(c.Request) {
+		writeOpenAICodedError(c, http.StatusUpgradeRequired, "websocket_not_supported", "Use POST /v1/responses with HTTP streaming for this ASB key")
+		c.Abort()
+		return true
+	}
+	writeOpenAICodedError(c, http.StatusBadRequest, "unsupported_channel", "Unsupported endpoint for a Codex ASB key")
 	c.Abort()
 	return true
 }
@@ -38,29 +44,29 @@ func rejectUnsupportedAeonInput(c *gin.Context, body []byte) bool {
 	if !isAeonRequest(c) {
 		return false
 	}
+	if err := validateAeonToolRequest(body); err != nil {
+		writeOpenAICodedError(c, http.StatusBadRequest, "unsupported_parameter", err.Error())
+		return true
+	}
 	root := gjson.ParseBytes(body)
-	unsupported := len(root.Get("tools").Array()) != 0 || len(root.Get("include").Array()) != 0
-	for _, field := range []string{"previous_response_id", "conversation", "text.format", "background", "context_management"} {
-		value := root.Get(field)
-		unsupported = unsupported || (value.Exists() && value.Type != gjson.Null && value.Type != gjson.False && value.String() != "")
-	}
-	for _, item := range root.Get("input").Array() {
-		if item.Type == gjson.String {
-			continue
-		}
-		kind := item.Get("type").String()
-		unsupported = unsupported || (kind != "" && kind != "message")
-		for _, part := range item.Get("content").Array() {
-			if part.Type != gjson.String {
-				kind := part.Get("type").String()
-				unsupported = unsupported || (kind != "input_text" && kind != "output_text")
-			}
+	for _, field := range []string{"conversation", "background", "context_management"} {
+		v := root.Get(field)
+		if v.Exists() && v.Type != gjson.Null && v.Type != gjson.False && v.String() != "" {
+			writeOpenAICodedError(c, http.StatusBadRequest, "unsupported_parameter", "ASB does not support "+field)
+			return true
 		}
 	}
-	if unsupported {
-		writeOpenAICodedError(c, http.StatusBadRequest, "unsupported_parameter", "Codex ASB currently supports text Responses without tools or server-side continuation; use a normal Codex key for this request")
+	if format := root.Get("text.format"); format.Exists() && format.Type != gjson.Null && format.Get("type").String() != "text" {
+		writeOpenAICodedError(c, http.StatusBadRequest, "unsupported_parameter", "ASB supports only the text output format")
+		return true
 	}
-	return unsupported
+	for _, include := range root.Get("include").Array() {
+		if include.String() != codexReasoningEncryptedContentInclude {
+			writeOpenAICodedError(c, http.StatusBadRequest, "unsupported_parameter", "Unsupported ASB include field")
+			return true
+		}
+	}
+	return false
 }
 
 // AeonVisibleModelIDs 是 Aeon 通道默认对外暴露的模型集合。

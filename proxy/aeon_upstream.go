@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"strconv"
 	"strings"
@@ -88,6 +89,10 @@ func aeonHeaders(cfg auth.AeonAccountConfig, accept string) http.Header {
 
 // aeonCallUnary 发一次 unary RPC 并解析 JSON 结果。
 func aeonCallUnary(ctx context.Context, client *http.Client, cfg auth.AeonAccountConfig, method string, request any) (map[string]any, error) {
+	return aeonSendUnary(ctx, client, cfg, method, request, nil)
+}
+
+func aeonSendUnary(ctx context.Context, client *http.Client, cfg auth.AeonAccountConfig, method string, request any, beforeSend func()) (map[string]any, error) {
 	if client == nil {
 		client = http.DefaultClient
 	}
@@ -103,7 +108,12 @@ func aeonCallUnary(ctx context.Context, client *http.Client, cfg auth.AeonAccoun
 		return nil, err
 	}
 	req.Header = aeonHeaders(cfg, "application/json")
-
+	if beforeSend != nil {
+		if err := callCtx.Err(); err != nil {
+			return nil, err
+		}
+		beforeSend() // From Do onward the server may have received the reply, even on error.
+	}
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
@@ -258,7 +268,7 @@ func (p *aeonSessionPool) replenishAsync(client *http.Client, cfg auth.AeonAccou
 	key := aeonStandbyKey(cfg, model, dynamicTools)
 
 	p.mu.Lock()
-	if p.replenish[key] || len(p.standby) >= auth.AeonMaxStandby {
+	if p.replenish[key] || len(p.standby)+len(p.replenish) >= auth.AeonMaxStandby {
 		p.mu.Unlock()
 		return
 	}
@@ -340,7 +350,10 @@ type AeonResponsesResult struct {
 	Usage      map[string]any
 	StatusCode int
 	// ToolCalls 是本次调用要求客户端执行的工具；非空时本轮以工具调用结束。
-	ToolCalls []aeonToolCallItem
+	ToolCalls     []aeonToolCallItem
+	previousTurns map[aeonDigest]bool
+	seenRequests  map[string]bool
+	seenText      map[aeonDigest]aeonTextPrefix
 }
 
 // executeAeonSingleTurn 完成 Ping 到结束的整条链路：
@@ -349,6 +362,14 @@ type AeonResponsesResult struct {
 //
 // 返回完整文本与用量。工具调用的 parked turn 不在本函数内处理。
 func executeAeonSingleTurn(ctx context.Context, client *http.Client, cfg auth.AeonAccountConfig, model, prompt string, dynamicTools []any, onText func()) (_ *AeonResponsesResult, turnErr error) {
+	if strings.TrimSpace(prompt) == "" {
+		return nil, errors.New("aeon: empty prompt")
+	}
+	values := []any{map[string]any{"text": map[string]any{"text": prompt}}}
+	return executeAeonTurn(ctx, client, cfg, model, values, dynamicTools, nil, nil, onText)
+}
+
+func executeAeonTurn(ctx context.Context, client *http.Client, cfg auth.AeonAccountConfig, model string, values, dynamicTools []any, kinds map[string]aeonToolKind, resume *aeonResume, onText func()) (_ *AeonResponsesResult, turnErr error) {
 	ctx, cancel := context.WithTimeout(ctx, aeonTurnTimeout)
 	defer cancel()
 	method := aeonMethodPrewarm
@@ -367,16 +388,59 @@ func executeAeonSingleTurn(ctx context.Context, client *http.Client, cfg auth.Ae
 			turnErr = &AeonRPCError{Method: method, HTTPStatus: http.StatusGatewayTimeout, Message: message}
 		}
 	}()
-	if strings.TrimSpace(prompt) == "" {
-		return nil, errors.New("aeon: empty prompt")
+	chat := resume != nil && resume.chat
+	if (resume == nil || chat) && len(values) == 0 {
+		return nil, errors.New("aeon: empty input")
 	}
 	if strings.TrimSpace(model) == "" {
 		model = cfg.DefaultModel
 	}
 
-	threadID, _, err := globalAeonPool.take(ctx, client, cfg, model, dynamicTools)
-	if err != nil {
-		return nil, err
+	var threadID, turnID string
+	previousTurns := make(map[aeonDigest]bool)
+	if resume != nil {
+		maps.Copy(previousTurns, resume.park.completedTurns)
+	}
+	rememberOld := func(id string) bool {
+		if id != "" {
+			previousTurns[sha256.Sum256([]byte(id))] = true
+		}
+		return len(previousTurns) < aeonMaxChatTurns
+	}
+	if chat {
+		method = aeonMethodResume
+		threadID = resume.park.thread
+		res, err := aeonCallUnary(ctx, client, cfg, method, map[string]any{"threadId": threadID, "wait": true, "sharedAccess": false})
+		if err != nil {
+			return nil, err
+		}
+		if thread, ok := res["thread"].(map[string]any); ok {
+			if thread["id"] != nil && thread["id"] != threadID {
+				return nil, &AeonRPCError{Method: method, HTTPStatus: 502, Message: "ASB resumed an unexpected thread"}
+			}
+			// Resume can include a snapshot. Every turn in it predates our AddUserMessage.
+			turns := thread["turns"]
+			if wrapper, ok := turns.(map[string]any); ok {
+				turns = wrapper["values"]
+			}
+			if list, ok := turns.([]any); ok {
+				for _, item := range list {
+					turn, _ := item.(map[string]any)
+					id, _ := turn["id"].(string)
+					if !rememberOld(id) {
+						return nil, errors.New("ASB conversation history limit reached")
+					}
+				}
+			}
+		}
+	} else if resume != nil {
+		threadID, turnID = resume.park.thread, resume.park.turn
+	} else {
+		var err error
+		threadID, _, err = globalAeonPool.take(ctx, client, cfg, model, dynamicTools)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	method = aeonMethodAttach
@@ -443,53 +507,80 @@ func executeAeonSingleTurn(ctx context.Context, client *http.Client, cfg auth.Ae
 		return nil, &AeonRPCError{Method: aeonMethodAttach, HTTPStatus: http.StatusBadGateway, Message: "unexpected Attach content type"}
 	}
 
-	method = aeonMethodAddMessage
-	addReq := map[string]any{
-		"threadId":            threadID,
-		"clientUserMessageId": uuid.NewString(),
-		"mode":                aeonAddUserMessageStartIfIdle,
-		"model":               model,
-		"effort":              "medium",
-		"summary":             map[string]any{"string": "REASONING_SUMMARY_STRING_AUTO"},
-		"input": map[string]any{
-			"values": []any{map[string]any{"text": map[string]any{"text": prompt}}},
-		},
-	}
-	addRes, err := aeonCallUnary(ctx, client, cfg, aeonMethodAddMessage, addReq)
-	if err != nil {
-		return nil, err
-	}
-	// 同样：先把 map 序列化回 JSON 再取字段。
-	rawAdd, _ := json.Marshal(addRes)
-	turnID := gjson.GetBytes(rawAdd, "turn.id").String()
-	admission := gjson.GetBytes(rawAdd, "admissionOutcome")
-	if value := admission.String(); admission.Exists() && value != "" && (!strings.HasSuffix(value, "ADMISSION_OUTCOME_STARTED") && !strings.HasSuffix(value, "ADMISSION_OUTCOME_DUPLICATE")) {
-		message := "ASB did not admit the turn"
-		switch admission.Type {
-		case gjson.String:
-			if len(value) <= 96 && strings.IndexFunc(value, func(r rune) bool { return (r < 'A' || r > 'Z') && r != '_' }) == -1 {
-				message += " (" + value + ")"
-			}
-		case gjson.Number:
-			if n, err := strconv.ParseInt(admission.Raw, 10, 32); err == nil {
-				message += fmt.Sprintf(" (numeric admission outcome: %d)", n)
+	if resume != nil && !chat {
+		method = aeonMethodRespond
+		for i, a := range resume.answers {
+			_, err := aeonSendUnary(ctx, client, cfg, method, map[string]any{
+				"threadId": threadID, "requestId": resume.park.calls[i].request,
+				"result": map[string]any{"dynamicToolCallResponse": map[string]any{
+					"contentItems": map[string]any{"values": a.values}, "success": true,
+				}},
+			}, resume.slot.beginReply)
+			if err != nil {
+				return nil, err
 			}
 		}
-		return nil, &AeonRPCError{Method: aeonMethodAddMessage, HTTPStatus: http.StatusConflict, Message: message}
-	}
+	} else {
+		method = aeonMethodAddMessage
+		addReq := map[string]any{
+			"threadId":            threadID,
+			"clientUserMessageId": uuid.NewString(),
+			"mode":                aeonAddUserMessageStartIfIdle,
+			"model":               model,
+			"effort":              "medium",
+			"summary":             map[string]any{"string": "REASONING_SUMMARY_STRING_AUTO"},
+			"input": map[string]any{
+				"values": values,
+			},
+		}
+		addRes, err := aeonCallUnary(ctx, client, cfg, aeonMethodAddMessage, addReq)
+		if err != nil {
+			return nil, err
+		}
+		// 同样：先把 map 序列化回 JSON 再取字段。
+		rawAdd, _ := json.Marshal(addRes)
+		turnID = gjson.GetBytes(rawAdd, "turn.id").String()
+		if chat && turnID != "" && previousTurns[sha256.Sum256([]byte(turnID))] {
+			return nil, &AeonRPCError{Method: method, HTTPStatus: 502, Message: "ASB returned an already completed turn ID"}
+		}
+		admission := gjson.GetBytes(rawAdd, "admissionOutcome")
+		if value := admission.String(); admission.Exists() && value != "" && (!strings.HasSuffix(value, "ADMISSION_OUTCOME_STARTED") && !strings.HasSuffix(value, "ADMISSION_OUTCOME_DUPLICATE")) {
+			message := "ASB did not admit the turn"
+			switch admission.Type {
+			case gjson.String:
+				if len(value) <= 96 && strings.IndexFunc(value, func(r rune) bool { return (r < 'A' || r > 'Z') && r != '_' }) == -1 {
+					message += " (" + value + ")"
+				}
+			case gjson.Number:
+				if n, err := strconv.ParseInt(admission.Raw, 10, 32); err == nil {
+					message += fmt.Sprintf(" (numeric admission outcome: %d)", n)
+				}
+			}
+			return nil, &AeonRPCError{Method: aeonMethodAddMessage, HTTPStatus: http.StatusConflict, Message: message}
+		}
 
-	// Some admitted responses learn their turn ID from Attach's turnStarted.
-	if turnID == "" && admission.String() == "" {
-		return nil, &AeonRPCError{Method: aeonMethodAddMessage, HTTPStatus: http.StatusBadGateway, Message: "missing turn ID and admission outcome"}
-	}
+		// Some admitted responses learn their turn ID from Attach's turnStarted.
+		if turnID == "" && admission.String() == "" {
+			return nil, &AeonRPCError{Method: aeonMethodAddMessage, HTTPStatus: http.StatusBadGateway, Message: "missing turn ID and admission outcome"}
+		}
 
+	}
 	method = aeonMethodAttach
 	admitted, bound = true, turnID != ""
 	result := &AeonResponsesResult{Model: model, ThreadID: threadID, TurnID: turnID, StatusCode: http.StatusOK}
+	result.previousTurns = previousTurns
+	result.seenRequests = make(map[string]bool)
+	result.seenText = make(map[aeonDigest]aeonTextPrefix)
+	if resume != nil {
+		maps.Copy(result.seenRequests, resume.park.seenRequests)
+		maps.Copy(result.seenText, resume.park.seenText)
+	}
 	var items [][]byte
 	itemIndexes := make(map[string]int)
+	lastWasSnapshot := make(map[string]bool)
 	textBytes := 0
 	putText := func(itemID, value string, replace bool) bool {
+		lastWasSnapshot[itemID] = replace
 		index, found := itemIndexes[itemID]
 		if !found {
 			if len(items) >= 1024 {
@@ -509,11 +600,52 @@ func executeAeonSingleTurn(ctx context.Context, client *http.Client, cfg auth.Ae
 		items[index] = append(items[index], value...)
 		textBytes += len(value)
 		if onText != nil {
-			onText()
-			onText = nil
+			_, replay := result.seenText[sha256.Sum256([]byte(itemID))]
+			if !replay {
+				onText()
+				onText = nil
+			}
 		}
 		return true
 	}
+	finishText := func() error {
+		if len(kinds) != 0 {
+			for id, i := range itemIndexes {
+				if resume != nil && !chat && len(resume.park.seenText) > 0 {
+					_, anonymousPrefix := resume.park.seenText[sha256.Sum256(nil)]
+					if id == "" || anonymousPrefix {
+						return errors.New("ASB cannot identify text across a tool continuation")
+					}
+				}
+				key := sha256.Sum256([]byte(id))
+				full := items[i]
+				if prior, ok := result.seenText[key]; ok {
+					suffix, err := prior.suffix(id, full, lastWasSnapshot[id])
+					if err != nil {
+						return err
+					}
+					items[i] = suffix
+				}
+				result.seenText[key] = aeonTextPrefix{bytes: len(full), sum: sha256.Sum256(full)}
+			}
+			if len(result.seenText) > aeonMaxChainItems {
+				return errors.New("ASB text item limit reached")
+			}
+		}
+		result.Text = string(bytes.Join(items, nil))
+		if result.Text != "" && onText != nil {
+			onText()
+			onText = nil
+		}
+		return nil
+	}
+	var parkTimer *time.Timer
+	defer func() {
+		if parkTimer != nil {
+			parkTimer.Stop()
+		}
+	}()
+	toolBytes := 0
 	var usageTail *time.Timer
 	defer func() {
 		if usageTail != nil {
@@ -541,16 +673,36 @@ func executeAeonSingleTurn(ctx context.Context, client *http.Client, cfg auth.Ae
 			if result.TurnID == "" {
 				continue
 			}
-			tc := sr.Get("itemToolCall.params")
-			if id := tc.Get("turnId").String(); id != "" && id != result.TurnID {
+			tc := sr.Get("itemToolCall")
+			params := tc.Get("params")
+			if t := params.Get("threadId").String(); t != "" && t != threadID {
+				continue
+			}
+			if id := params.Get("turnId").String(); (id != "" || resume != nil && tc.Exists()) && id != result.TurnID {
 				mismatches++
 				continue
 			}
-			if len(dynamicTools) == 0 || !tc.Exists() {
-				return nil, &AeonRPCError{Method: aeonMethodAttach, HTTPStatus: http.StatusBadGateway, Message: "unsupported server request during ASB turn"}
+			if id := aeonRequestID(tc.Get("id")); result.seenRequests[id] {
+				continue
 			}
-			if call, ok := aeonParseToolCall(tc); ok {
-				result.ToolCalls = append(result.ToolCalls, call)
+			call, ok := aeonParseToolCall(tc, kinds)
+			if !ok {
+				return nil, &AeonRPCError{Method: aeonMethodAttach, HTTPStatus: http.StatusBadGateway, Message: "unsupported or malformed server request during ASB turn"}
+			}
+			toolBytes += len(call.Arguments)
+			if len(result.seenRequests) >= aeonMaxChainCalls || toolBytes > aeonMaxTextBytes {
+				return nil, &AeonRPCError{Method: aeonMethodAttach, HTTPStatus: 502, Message: "ASB tool calls exceed the gateway limit"}
+			}
+			result.seenRequests[call.RequestID] = true
+			result.ToolCalls = append(result.ToolCalls, call)
+			if onText != nil {
+				onText()
+				onText = nil
+			}
+			// Park without waiting for turnCompleted. Allow a short window for sibling calls;
+			// later calls can also arrive on the next Attach.
+			if parkTimer == nil {
+				parkTimer = time.AfterFunc(250*time.Millisecond, attachCancel)
 			}
 			continue
 		}
@@ -559,7 +711,7 @@ func executeAeonSingleTurn(ctx context.Context, client *http.Client, cfg auth.Ae
 		if !notif.Exists() {
 			// 流里也可能带 error 信封
 			if e := gjson.GetBytes(notifRaw, "error.message"); e.Exists() {
-				return nil, &AeonRPCError{Method: aeonMethodAttach, Message: e.String()}
+				return nil, &AeonRPCError{Method: aeonMethodAttach, HTTPStatus: http.StatusBadGateway, Message: "upstream Attach reported an error"}
 			}
 			continue
 		}
@@ -574,7 +726,20 @@ func executeAeonSingleTurn(ctx context.Context, client *http.Client, cfg auth.Ae
 		if event == "turnStarted" || event == "turnCompleted" {
 			id = params.Get("turn.id").String()
 		}
+		if t := params.Get("threadId").String(); t != "" && t != threadID {
+			continue
+		}
+		if resume != nil && id == "" {
+			continue
+		}
+		if chat && previousTurns[sha256.Sum256([]byte(id))] {
+			mismatches++
+			continue
+		}
 		if id != "" && result.TurnID != "" && id != result.TurnID {
+			if event == "turnCompleted" && !rememberOld(id) {
+				return nil, errors.New("ASB conversation history limit reached")
+			}
 			mismatches++
 			continue
 		}
@@ -582,7 +747,7 @@ func executeAeonSingleTurn(ctx context.Context, client *http.Client, cfg auth.Ae
 			if event == "turnStarted" && id != "" {
 				result.TurnID = id
 				bound = true
-			} else if event != "error" {
+			} else if chat || event != "error" {
 				// Do not let an old text or terminal event claim an unbound turn.
 				continue
 			}
@@ -601,7 +766,7 @@ func executeAeonSingleTurn(ctx context.Context, client *http.Client, cfg auth.Ae
 			}
 		case "itemCompleted":
 			item := params.Get("item.agentMessage")
-			if final := item.Get("text").String(); final != "" && !putText(item.Get("id").String(), final, true) {
+			if final := item.Get("text"); final.Type == gjson.String && !putText(item.Get("id").String(), final.String(), true) {
 				return nil, &AeonRPCError{Method: aeonMethodAttach, HTTPStatus: http.StatusBadGateway, Message: "ASB text output exceeded the gateway limit"}
 			}
 		case "threadTokenUsageUpdated":
@@ -625,6 +790,9 @@ func executeAeonSingleTurn(ctx context.Context, client *http.Client, cfg auth.Ae
 				return result, nil
 			}
 		case "turnCompleted":
+			if len(result.ToolCalls) > 0 {
+				return nil, &AeonRPCError{Method: aeonMethodAttach, HTTPStatus: 502, Message: "ASB completed with unanswered tool calls"}
+			}
 			turn := params.Get("turn")
 			if id != "" && bound && aeonServerOverloaded(turn.Get("error")) {
 				return nil, aeonOverloadError()
@@ -636,7 +804,9 @@ func executeAeonSingleTurn(ctx context.Context, client *http.Client, cfg auth.Ae
 			if id != "" {
 				result.TurnID = id
 			}
-			result.Text = string(bytes.Join(items, nil))
+			if err := finishText(); err != nil {
+				return nil, err
+			}
 			if result.Text == "" && len(result.ToolCalls) == 0 {
 				return nil, &AeonRPCError{Method: aeonMethodAttach, HTTPStatus: http.StatusBadGateway, Message: "ASB completed without text"}
 			}
@@ -648,6 +818,12 @@ func executeAeonSingleTurn(ctx context.Context, client *http.Client, cfg auth.Ae
 		}
 	}
 	if usageTail != nil {
+		return result, nil
+	}
+	if len(result.ToolCalls) > 0 && ctx.Err() == nil && (stream.Err() == nil || attachCtx.Err() == context.Canceled) {
+		if err := finishText(); err != nil {
+			return nil, err
+		}
 		return result, nil
 	}
 	if stream.Err() != nil {

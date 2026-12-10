@@ -3444,6 +3444,8 @@ func (h *Handler) RegisterRoutes(r *gin.Engine) {
 	v1.POST("/prompt-filter/newapi/verify", h.VerifyNewAPIPolicyHandshake)
 	v1.POST("/codex/task-replays", h.recordPromptTaskClient)
 	v1.POST("/chat/completions", h.RecordModelRequest, h.requireChatCompletionsAllowed, h.ChatCompletions)
+	v1.POST("/files", h.aeonUploadFile)
+	v1.DELETE("/files/:id", h.aeonDeleteFile)
 	v1.POST("/responses", h.RecordModelRequest, h.Responses)
 	v1.GET("/responses", h.ResponsesWebSocket)
 	v1.GET("/realtime", h.RealtimeWebSocket)
@@ -3470,6 +3472,8 @@ func (h *Handler) RegisterRoutes(r *gin.Engine) {
 
 	// 无前缀路由（兼容 base_url 已包含 /v1 的客户端）
 	r.POST("/chat/completions", auth, h.RecordModelRequest, h.requireChatCompletionsAllowed, h.ChatCompletions)
+	r.POST("/files", auth, h.aeonUploadFile)
+	r.DELETE("/files/:id", auth, h.aeonDeleteFile)
 	r.POST("/responses", auth, h.RecordModelRequest, h.Responses)
 	r.GET("/responses", auth, h.ResponsesWebSocket)
 	r.GET("/realtime", auth, h.RealtimeWebSocket)
@@ -4231,6 +4235,21 @@ func (h *Handler) Responses(c *gin.Context) {
 	if rejectUnsupportedAeonInput(c, rawBody) {
 		return
 	}
+	var aeonAccountID int64
+	ingressBody := rawBody
+	if isAeonRequest(c) {
+		owner := requestAPIKeyID(c)
+		rawBody, err = resolveAeonFileIDs(owner, rawBody)
+		if err != nil {
+			writeOpenAICodedError(c, http.StatusBadRequest, "invalid_file_reference", err.Error())
+			return
+		}
+		aeonAccountID, err = aeonContinuationAccount(owner, rawBody)
+		if err != nil {
+			writeOpenAICodedError(c, http.StatusBadRequest, "invalid_tool_continuation", err.Error())
+			return
+		}
+	}
 	// [OutputGuard 门禁与状态机初始化] 必须在 attempt 循环外初始化一次，
 	// 跨 attempt 继承事件与字节预算，严禁每次 attempt 重建。
 	if outputGuardHTTPGateArmed() && !RequireOutputGuardReadyHTTP(c) {
@@ -4244,7 +4263,7 @@ func (h *Handler) Responses(c *gin.Context) {
 		MaxChannelBytes:       guardSnapshot.MaxChannelBytes,
 		MaxRequestBytes:       guardSnapshot.MaxRequestBytes,
 	})
-	h.capturePromptRequestIngress(c, rawBody)
+	h.capturePromptRequestIngress(c, ingressBody)
 	bodyReadDone := time.Now()
 	compactionMeta := requestCompactionMetaForHTTP(c, rawBody)
 	cacheRequestCompactionMeta(c, compactionMeta)
@@ -4356,7 +4375,15 @@ func (h *Handler) Responses(c *gin.Context) {
 		api.SendMissingFieldError(c, "model")
 		return
 	}
-	if h.inspectPromptFilterOpenAI(c, rawBody, "/v1/responses", model) {
+	inspectionBody := rawBody
+	if useAeon {
+		inspectionBody, err = aeonFileInspectionBody(rawBody)
+		if err != nil {
+			writeOpenAICodedError(c, http.StatusBadRequest, "invalid_attachment", err.Error())
+			return
+		}
+	}
+	if h.inspectPromptFilterOpenAI(c, inspectionBody, "/v1/responses", model) {
 		return
 	}
 
@@ -4434,7 +4461,14 @@ func (h *Handler) Responses(c *gin.Context) {
 	rateLimitGate := modelRateLimitGateFor(pin)
 	var accountFilter auth.AccountFilter
 	if useAeon {
-		accountFilter = aeonChannelAccountFilterWithGate(effectiveModel, rateLimitGate)
+		eligible := aeonChannelAccountFilterWithGate(effectiveModel, rateLimitGate)
+		accountFilter = func(account *auth.Account) bool {
+			return eligible(account) && (aeonAccountID == 0 || account.ID() == aeonAccountID)
+		}
+		if aeonAccountID > 0 {
+			// Resume the owned ASB thread rather than replaying Codex history.
+			continuationUnavailable = false
+		}
 	} else if nativeRemoteCompactionV2 {
 		accountFilter = accountFilterForInlineCompactionModelWithGate(logModel, effectiveModel, allowCodexAccounts, rateLimitGate)
 	} else {
@@ -4658,7 +4692,7 @@ func (h *Handler) Responses(c *gin.Context) {
 				c.JSON(http.StatusBadRequest, clientErrorH(c, unsupportedModelPoolError(msg)))
 				return
 			}
-				terminal("no_available_account", http.StatusServiceUnavailable, true)
+			terminal("no_available_account", http.StatusServiceUnavailable, true)
 			const noAccountHint = "当前没有可处理该请求的账号，请稍后重试；如持续失败，请提供请求 ID"
 			if isStream && writeCommittedResponsesRetryError(c, noAccountHint) {
 				return
@@ -4809,7 +4843,7 @@ func (h *Handler) Responses(c *gin.Context) {
 					return resp, err
 				}
 				if useAeon {
-					return executeAeonResponsesRequest(upstreamCtx, account, upstreamBody, proxyURL, ttftGuard.MarkFirstToken)
+					return executeAeonResponsesRequest(withAeonOwner(upstreamCtx, apiKeyID), account, upstreamBody, proxyURL, ttftGuard.MarkFirstToken)
 				}
 				return ExecuteRelayStyleProtocolRequest(upstreamCtx, account, GrokProtocolResponses, rawBody, upstreamBody, proxyURL, downstreamHeaders)
 			})
@@ -6475,7 +6509,9 @@ func (h *Handler) Responses(c *gin.Context) {
 			}
 		}
 		// Only a terminal attempt can override the request's final HTTP status.
-		if logStatusCode != http.StatusOK { c.Set(AccessLogStatusContextKey, logStatusCode) }
+		if logStatusCode != http.StatusOK {
+			c.Set(AccessLogStatusContextKey, logStatusCode)
+		}
 
 		if outcome.guardTripped {
 			if !downstreamWrote && !c.Writer.Written() {
@@ -7598,6 +7634,493 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 		return
 	}
 	h.capturePromptRequestIngress(c, rawBody)
+
+	if isAeonRequest(c) {
+		const chatEndpoint = "/v1/chat/completions"
+		if len(rawBody) > aeonInputMaxBody {
+			writeOpenAICodedError(c, http.StatusRequestEntityTooLarge, "invalid_request", "ASB request exceeds the input limit")
+			return
+		}
+		validator := api.NewValidator(rawBody)
+		if !validator.ValidateRequest(api.ChatCompletionValidationRules()).Valid {
+			api.SendError(c, validator.ToAPIError())
+			return
+		}
+		root := gjson.ParseBytes(rawBody)
+		logModel := strings.TrimSpace(root.Get("model").String())
+		model := aeonResolveModel(nil, logModel)
+		if logModel == "" || strings.TrimPrefix(logModel, "aeon/") == "" || security.ValidateModelName(model) != nil {
+			writeOpenAICodedError(c, http.StatusBadRequest, "invalid_request", "Invalid ASB model")
+			return
+		}
+		for _, field := range []string{"model", "stream", "store", "tools", "tool_choice", "parallel_tool_calls", "response_format", "stream_options"} {
+			if rejectDuplicateJSONField(c, rawBody, field) {
+				return
+			}
+		}
+		var unsupported bool
+		root.ForEach(func(key, value gjson.Result) bool {
+			switch key.String() {
+			case "model", "messages", "stream", "tools", "tool_choice", "parallel_tool_calls", "n":
+				return true
+			case "response_format":
+				unsupported = value.Type != gjson.Null && (!aeonOnlyFields(value, "type") || value.Get("type").String() != "text")
+			case "store":
+				unsupported = value.Type != gjson.Null && value.Type != gjson.False
+			case "stream_options":
+				include := value.Get("include_usage")
+				unsupported = value.Type != gjson.Null && (!root.Get("stream").Bool() || !aeonOnlyFields(value, "include_usage") || include.Exists() && include.Type != gjson.True && include.Type != gjson.False)
+			default:
+				unsupported = value.Type != gjson.Null
+			}
+			if unsupported {
+				writeOpenAICodedError(c, http.StatusBadRequest, "unsupported_parameter", fmt.Sprintf("ASB does not support Chat parameter %.80q with this value", key.String()))
+			}
+			return !unsupported
+		})
+		if unsupported {
+			return
+		}
+
+		// Keep Chat message boundaries while resolving attachments. The Codex
+		// translator flattens tool output arrays and may remove malformed history;
+		// neither is suitable for a parked ASB turn.
+		messages := root.Get("messages").Array()
+		if len(messages) > aeonInputMaxParts {
+			writeOpenAICodedError(c, http.StatusBadRequest, "invalid_request", "Too many ASB messages")
+			return
+		}
+		lowerMessage := func(msg gjson.Result) (json.RawMessage, error) {
+			if !aeonOnlyFields(msg, "role", "content", "tool_calls", "tool_call_id") {
+				return nil, errors.New("Unsupported ASB Chat message field")
+			}
+			for _, field := range []string{"role", "content", "tool_calls", "tool_call_id"} {
+				if _, err := aeonUniqueFileField(msg, field); err != nil {
+					return nil, fmt.Errorf("Duplicate Chat message field: %s", field)
+				}
+			}
+			content := msg.Get("content")
+			if content.Type == gjson.String || content.Type == gjson.Null {
+				return json.RawMessage(msg.Raw), nil
+			}
+			if !content.IsArray() || content.Get("#").Int() > aeonInputMaxParts {
+				return nil, errors.New("ASB Chat content must be text or a bounded array of content parts")
+			}
+			parts := make([]json.RawMessage, 0, len(content.Array()))
+			for _, part := range content.Array() {
+				raw := []byte(part.Raw)
+				typ, err := aeonUniqueFileField(part, "type")
+				if err != nil {
+					return nil, errors.New("Duplicate ASB Chat content type")
+				}
+				switch typ.String() {
+				case "text":
+					partType := "input_text"
+					if msg.Get("role").String() == "assistant" {
+						partType = "output_text"
+					}
+					raw, err = sjson.SetBytes(raw, "type", partType)
+				case "image_url":
+					url := part.Get("image_url")
+					if url.IsObject() {
+						if !aeonOnlyFields(url, "url", "detail") || url.Get("url").Type != gjson.String || url.Get("detail").Exists() && url.Get("detail").String() != "auto" {
+							return nil, errors.New("ASB images require a URL and support only automatic detail")
+						}
+						raw, err = sjson.SetRawBytes(raw, "image_url", []byte(url.Get("url").Raw))
+					}
+					if err == nil {
+						raw, err = sjson.SetBytes(raw, "type", "input_image")
+					}
+				case "file":
+					file := part.Get("file")
+					if !aeonOnlyFields(part, "type", "file") || !aeonOnlyFields(file, "file_id", "file_data", "filename") {
+						return nil, errors.New("Invalid ASB Chat file part")
+					}
+					raw, err = sjson.SetBytes([]byte(file.Raw), "type", "input_file")
+				case "input_text", "output_text", "input_image", "input_file", "refusal":
+				default:
+					return nil, errors.New("Unsupported ASB Chat content part")
+				}
+				if err != nil {
+					return nil, err
+				}
+				parts = append(parts, json.RawMessage(raw))
+			}
+			return sjson.SetBytes([]byte(msg.Raw), "content", parts)
+		}
+		normalized := make([]json.RawMessage, 0, len(messages))
+		for _, msg := range messages {
+			item, err := lowerMessage(msg)
+			if err != nil {
+				writeOpenAICodedError(c, http.StatusBadRequest, "invalid_request", err.Error())
+				return
+			}
+			normalized = append(normalized, item)
+		}
+		owner := requestAPIKeyID(c)
+		attachmentBody, err := json.Marshal(map[string]any{"input": normalized})
+		if err == nil {
+			attachmentBody, err = resolveAeonFileIDs(owner, attachmentBody)
+		}
+		if err != nil {
+			writeOpenAICodedError(c, http.StatusBadRequest, "invalid_file_reference", err.Error())
+			return
+		}
+		messages = gjson.GetBytes(attachmentBody, "input").Array()
+		isStream := root.Get("stream").Bool()
+		asb := map[string]any{"model": model, "stream": isStream, "store": false}
+		for _, field := range []string{"tool_choice", "parallel_tool_calls"} {
+			if v := root.Get(field); v.Type != gjson.Null {
+				asb[field] = json.RawMessage(v.Raw)
+			}
+		}
+		// Copy only client declarations, not the Codex-built tools or schemas.
+		if declarations := root.Get("tools"); declarations.Type != gjson.Null {
+			tools := make([]any, 0, len(declarations.Array()))
+			for _, tool := range declarations.Array() {
+				if tool.Get("type").String() != "custom" || !tool.Get("custom").Exists() {
+					tools = append(tools, json.RawMessage(tool.Raw))
+					continue
+				}
+				var nested map[string]any
+				d := json.NewDecoder(strings.NewReader(tool.Raw))
+				d.UseNumber()
+				if !aeonOnlyFields(tool, "type", "custom") || !tool.Get("custom").IsObject() || d.Decode(&nested) != nil {
+					writeOpenAICodedError(c, http.StatusBadRequest, "invalid_request", "Invalid ASB Chat custom tool")
+					return
+				}
+				tools = append(tools, lowerChatCustomTool(nested))
+			}
+			asb["tools"] = tools
+		}
+		input := make([]any, 0, len(messages))
+		calls := make(map[string]string)
+		trailingOutputs, pendingBatchSize := 0, 0
+		for _, msg := range messages {
+			role, content := msg.Get("role").String(), msg.Get("content")
+			if role == "tool" {
+				id := msg.Get("tool_call_id").String()
+				typ := calls[id]
+				if typ == "" || msg.Get("tool_calls").Type != gjson.Null || content.Type == gjson.Null {
+					writeOpenAICodedError(c, http.StatusBadRequest, "invalid_tool_continuation", "ASB tool message must answer an outstanding call")
+					return
+				}
+				delete(calls, id)
+				input = append(input, map[string]any{"type": typ + "_output", "call_id": id, "output": json.RawMessage(content.Raw)})
+				trailingOutputs++
+				continue
+			}
+			if len(calls) > 0 {
+				writeOpenAICodedError(c, http.StatusBadRequest, "invalid_tool_continuation", "ASB needs all tool outputs before the next message")
+				return
+			}
+			trailingOutputs, pendingBatchSize = 0, 0
+			toolCalls := msg.Get("tool_calls")
+			if msg.Get("tool_call_id").Type != gjson.Null || toolCalls.Type != gjson.Null && (role != "assistant" || !toolCalls.IsArray()) {
+				writeOpenAICodedError(c, http.StatusBadRequest, "invalid_request", "Invalid ASB Chat tool message")
+				return
+			}
+			if content.Type != gjson.Null {
+				input = append(input, map[string]any{"type": "message", "role": role, "content": json.RawMessage(content.Raw)})
+			}
+			var chatCalls []openAIToolCall
+			for _, call := range toolCalls.Array() {
+				id, kind := call.Get("id"), call.Get("type").String()
+				if kind == "" {
+					kind = "function"
+				}
+				spec := call.Get(kind)
+				typ, dataField := "function_call", "arguments"
+				if kind == "custom" {
+					typ, dataField = "custom_tool_call", "input"
+				}
+				if (kind != "function" && kind != "custom") || !aeonOnlyFields(call, "id", "type", kind, "namespace") || !aeonOnlyFields(spec, "name", dataField) || id.Type != gjson.String || id.String() == "" || calls[id.String()] != "" || !aeonToolName(spec.Get("name")) || spec.Get(dataField).Type != gjson.String {
+					writeOpenAICodedError(c, http.StatusBadRequest, "invalid_request", "Invalid ASB Chat tool call")
+					return
+				}
+				if ns := call.Get("namespace"); ns.Exists() && !aeonToolName(ns) {
+					writeOpenAICodedError(c, http.StatusBadRequest, "invalid_request", "Invalid ASB Chat tool namespace")
+					return
+				}
+				var parsed openAIToolCall
+				if err := json.Unmarshal([]byte(call.Raw), &parsed); err != nil || (kind == "function" && !gjson.Valid(parsed.Function.Arguments)) {
+					writeOpenAICodedError(c, http.StatusBadRequest, "invalid_request", "Invalid ASB Chat tool arguments")
+					return
+				}
+				chatCalls = append(chatCalls, parsed)
+				calls[id.String()] = typ
+				pendingBatchSize++
+			}
+			if len(chatCalls) > 0 {
+				items := convertMessagesToInputSlice([]openAIMessage{{Role: "assistant", ToolCalls: chatCalls}})
+				for i, call := range chatCalls {
+					if call.Type != "custom" && call.Namespace != "" {
+						items[i].(map[string]any)["namespace"] = call.Namespace
+					}
+				}
+				input = append(input, items...)
+			}
+		}
+		if len(calls) > 0 {
+			writeOpenAICodedError(c, http.StatusBadRequest, "invalid_tool_continuation", "ASB needs all outstanding tool outputs")
+			return
+		}
+		if trailingOutputs > 0 && trailingOutputs == pendingBatchSize {
+			// Chat clients echo the assistant/history but lack the Responses item
+			// IDs. Submit the terminal output batch using ASB's bare continuation
+			// form. Ownership, exact pending call IDs/types and the original
+			// credentials are validated by the continuation helpers, not the echo.
+			input = input[len(input)-trailingOutputs:]
+		}
+		asb["input"] = input
+		upstreamBody, err := json.Marshal(asb)
+		if err != nil {
+			writeOpenAICodedError(c, http.StatusBadRequest, "invalid_request", "Invalid ASB Chat input")
+			return
+		}
+		if rejectUnsupportedAeonInput(c, upstreamBody) {
+			return
+		}
+		aeonAccountID, err := aeonContinuationAccount(owner, upstreamBody)
+		if err != nil {
+			writeOpenAICodedError(c, http.StatusBadRequest, "invalid_tool_continuation", err.Error())
+			return
+		}
+		// Inspect the resolved Chat transcript with the Chat adapter, retaining
+		// the original signed ingress captured above. The default filter treats
+		// attachment bytes as opaque, so give it the same decoded text as ASB.
+		for i, msg := range messages {
+			normalized[i] = json.RawMessage(msg.Raw)
+			content := msg.Get("content")
+			if !content.IsArray() {
+				continue
+			}
+			parts := content.Array()
+			for j, part := range parts {
+				if part.Get("type").String() != "input_file" {
+					continue
+				}
+				text, fileErr := aeonInputFileText(part.Get("file_data").String())
+				if fileErr != nil {
+					writeOpenAICodedError(c, http.StatusBadRequest, "invalid_file_reference", fileErr.Error())
+					return
+				}
+				// Replace the policy-only part, leaving the executor's input intact.
+				partJSON, _ := json.Marshal(map[string]string{"type": "text", "text": string(text)})
+				parts[j].Raw = string(partJSON)
+			}
+			policyParts := make([]json.RawMessage, len(parts))
+			for j, part := range parts {
+				policyParts[j] = json.RawMessage(part.Raw)
+			}
+			normalized[i], _ = sjson.SetBytes(normalized[i], "content", policyParts)
+		}
+		policyBody, err := sjson.SetBytes(rawBody, "messages", normalized)
+		if err != nil {
+			writeOpenAICodedError(c, http.StatusBadRequest, "invalid_request", "Invalid ASB Chat messages")
+			return
+		}
+		if h.inspectPromptFilterOpenAI(c, policyBody, chatEndpoint, logModel) || h.enforceAPIKeyLimitsAndReply(c, model) {
+			return
+		}
+		release, ok := h.acquireAPIKeyConcurrency(c)
+		if !ok {
+			return
+		}
+		if release != nil {
+			defer release()
+		}
+		pin := pinnedAccountDispatchForRequest(c)
+		eligible := aeonChannelAccountFilterWithGate(model, modelRateLimitGateFor(pin))
+		var filter auth.AccountFilter = func(account *auth.Account) bool {
+			return eligible(account) && (aeonAccountID == 0 || account.ID() == aeonAccountID)
+		}
+		defer h.ReleaseAPIKeyScopeConcurrency(c)
+		var account *auth.Account
+		var stickyProxy string
+		var guard auth.SessionAffinityGuard
+		policy := auth.DispatchPolicyStandard
+		if pin != nil {
+			account = pin.next(c, h.store, daybreakAccountFilter(c, filter), nil)
+		} else {
+			identity := resolveTracedCodexRequestSession(c, upstreamBody, rawBody)
+			filter = h.withRequestModelCooldownFilter(c, c.Request.Context(), model, filter)
+			filter = h.applyScopeBudgetFilter(c, applyAffinityGroupRouting(c, identity, filter))
+			account, stickyProxy, guard = h.nextAccountForSessionWithDispatchGuard("", owner, nil, filter, selectionOptionsForRequest(c, model, policy))
+		}
+		if account == nil {
+			switch {
+			case pin != nil:
+				pin.writeFailure(c, continuousRetryProtocolChat, isStream)
+			case scopeBudgetExhaustedMessage(c) != "":
+				SendAPIKeyLimitError(c, http.StatusTooManyRequests, scopeBudgetExhaustedMessage(c))
+			case h.accountPoolConcurrencySaturated(owner, nil, filter, policy):
+				setConcurrencySaturatedRetryAfter(c)
+				c.JSON(http.StatusServiceUnavailable, clientErrorH(c, concurrencySaturatedError()))
+			default:
+				c.JSON(http.StatusServiceUnavailable, clientErrorH(c, noAvailableAccountError(model)))
+			}
+			return
+		}
+		defer h.store.Release(account)
+		h.AcquireAPIKeyScopeConcurrency(c, account)
+		start := time.Now()
+		endpoint := c.FullPath()
+		if endpoint == "" {
+			endpoint = chatEndpoint
+		}
+		reason := guard.SelectionReason()
+		if pin != nil {
+			reason = selectionPinned
+		}
+		setCodexSelectionAttempt(c, account, 1, reason, endpoint, logModel, isStream)
+		defer h.finishCodexSelectionAttempt(c, false)
+		entry := database.UsageLogInput{
+			AccountID: account.ID(), Channel: database.UpstreamChannelAeon, Endpoint: endpoint, InboundEndpoint: endpoint,
+			UpstreamEndpoint: account.AeonConfig().GRPCURL, Model: logModel, EffectiveModel: model, Stream: isStream, AttemptIndex: 1,
+		}
+		defer func() {
+			entry.DurationMs = int(time.Since(start).Milliseconds())
+			h.logUsageForRequest(c, &entry)
+		}()
+		fail := func(status int, code, message string) {
+			entry.StatusCode = status
+			entry.ErrorMessage = usageLogFailureMessage(status, message)
+			if !c.Writer.Written() {
+				c.Header("Content-Type", "application/json; charset=utf-8")
+				writeOpenAICodedError(c, status, code, message)
+			} else {
+				writeCommittedChatRetryError(c, message)
+			}
+		}
+		proxyURL, err := h.resolveProxyForAttempt(account, stickyProxy)
+		if err != nil {
+			fail(http.StatusServiceUnavailable, "proxy_unavailable", err.Error())
+			return
+		}
+		ctx := withAeonOwner(c.Request.Context(), owner)
+		if err := ConsumeAPIKeyModelRequestQuota(ctx, model); err != nil {
+			if sendAPIKeyModelRequestQuotaError(c, err) {
+				entry.StatusCode = c.Writer.Status()
+				entry.ErrorMessage = usageLogFailureMessage(entry.StatusCode, err.Error())
+				return
+			}
+			fail(http.StatusServiceUnavailable, "quota_unavailable", "Unable to check the ASB model request quota")
+			return
+		}
+		// One executor call; no Codex transport fallback, retry or cooldown.
+		resp, err := executeAeonResponsesRequest(ctx, account, upstreamBody, proxyURL, func() {
+			entry.FirstTokenMs = int(time.Since(start).Milliseconds())
+			noteUpstreamFirstToken(c)
+		})
+		if err != nil {
+			fail(http.StatusBadGateway, ErrorCodeUpstreamError, "ASB request failed")
+			return
+		}
+		defer resp.Body.Close()
+		markPinnedUpstreamResponse(c, resp)
+		if resp.StatusCode != http.StatusOK {
+			body, err := readUpstreamErrorBody(ctx, resp.Body)
+			if err != nil {
+				fail(http.StatusBadGateway, ErrorCodeUpstreamError, "Unable to read the ASB error response")
+				return
+			}
+			entry.StatusCode, entry.ErrorMessage = resp.StatusCode, usageLogErrorMessage(resp.StatusCode, body)
+			entry.UpstreamErrorKind = gjson.GetBytes(body, "error.code").String()
+			c.Data(resp.StatusCode, "application/json", body)
+			return
+		}
+		var usage *UsageInfo
+		projector := NewResponsesProjector()
+		chunkID := "chatcmpl-" + uuid.New().String()[:8]
+		created := time.Now().Unix()
+		if isStream {
+			setSSEStreamHeaders(c, "text/event-stream")
+			writer := h.newStreamFlushWriter(c, c.Writer, c.Writer)
+			translator := NewStreamTranslator(chunkID, logModel, created)
+			includeUsage := root.Get("stream_options.include_usage").Bool()
+			var completed bool
+			var writeErr error
+			readErr := ReadSSEStreamWithEvent(resp.Body, func(event string, data []byte) bool {
+				if err := ObserveEvent(reqGuard, projector, event, data); err != nil {
+					return false
+				}
+				parsed := gjson.ParseBytes(data)
+				translation := translator.TranslateParsedResult(parsed)
+				if translation.Failed {
+					return false
+				}
+				chunk := translation.Chunk
+				if event == "response.output_item.added" && parsed.Get("item.type").String() == "function_call" && parsed.Get("item.namespace").Exists() {
+					chunk, _ = sjson.SetBytes(chunk, "choices.0.delta.tool_calls.0.namespace", parsed.Get("item.namespace").String())
+				}
+				if translation.Terminal {
+					usage = extractUsageFromResult(parsed.Get("response.usage"))
+					chunk, _ = sjson.DeleteBytes(chunk, "usage")
+				}
+				if len(chunk) > 0 {
+					writeErr = writer.WriteSSEData(chunk)
+				}
+				if translation.Terminal {
+					if writeErr == nil && includeUsage && usage != nil {
+						usageChunk, _ := json.Marshal(openAIStreamChunk{ID: chunkID, Object: "chat.completion.chunk", Model: logModel, Created: created, Choices: []streamChoice{}, Usage: usage})
+						writeErr = writer.WriteSSEData(usageChunk)
+					}
+					if writeErr == nil {
+						writeErr = writer.WriteString("data: [DONE]\n\n")
+					}
+					completed = true
+				}
+				return !completed && writeErr == nil
+			})
+			if reqGuard.IsTripped() {
+				writer.DiscardBuffered()
+				entry.StatusCode, entry.UpstreamErrorKind = http.StatusBadGateway, outputguard.TriggeredCode
+				_ = SendDownstreamGuardTerminalHTTP(c, nil, nil, "chat", reqGuard.TrippedReason())
+				return
+			}
+			if writeErr == nil && completed {
+				writeErr = writer.Flush()
+			}
+			if writeErr != nil || readErr != nil || !completed {
+				writer.DiscardBuffered()
+				fail(http.StatusBadGateway, ErrorCodeUpstreamStreamBreak, "No complete ASB Chat stream received")
+				return
+			}
+		} else {
+			body, err := io.ReadAll(resp.Body)
+			if err != nil || !gjson.ValidBytes(body) || gjson.GetBytes(body, "status").String() != "completed" {
+				fail(http.StatusBadGateway, ErrorCodeUpstreamError, "Invalid ASB response")
+				return
+			}
+			terminal := append(append([]byte(`{"type":"response.completed","response":`), body...), '}')
+			if err := ObserveEvent(reqGuard, projector, "response.completed", terminal); err != nil {
+				entry.StatusCode, entry.UpstreamErrorKind = http.StatusBadGateway, outputguard.TriggeredCode
+				_ = SendDownstreamGuardTerminalHTTP(c, nil, nil, "chat", reqGuard.TrippedReason())
+				return
+			}
+			toolCalls, err := ExtractToolCallsFromOutputValidated(terminal)
+			if err != nil {
+				fail(http.StatusBadGateway, ErrorCodeUpstreamError, "Invalid ASB tool output")
+				return
+			}
+			var text strings.Builder
+			response := gjson.ParseBytes(body)
+			for _, item := range response.Get("output").Array() {
+				if item.Get("type").String() == "message" {
+					text.WriteString(aeonExtractContentText(item.Get("content")))
+				}
+			}
+			usage = extractUsageFromResult(response.Get("usage"))
+			c.Data(http.StatusOK, "application/json", BuildCompactChatResponse(chunkID, logModel, response.Get("created_at").Int(), text.String(), "", toolCalls, usage, "", ""))
+		}
+		entry.StatusCode = http.StatusOK
+		if usage != nil {
+			entry.PromptTokens, entry.CompletionTokens, entry.TotalTokens = usage.PromptTokens, usage.CompletionTokens, usage.TotalTokens
+			entry.InputTokens, entry.OutputTokens, entry.ReasoningTokens, entry.CachedTokens = usage.InputTokens, usage.OutputTokens, usage.ReasoningTokens, usage.CachedTokens
+		}
+		return
+	}
 
 	supportedModels := h.supportedModelIDs(c.Request.Context())
 	rememberDaybreakRequest(c, rawBody)

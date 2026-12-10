@@ -13,7 +13,12 @@ import (
 
 const MaxPromptTaskClientBodySize = 512 << 10
 
+func IsASBFileUploadPath(path string) bool { return path == "/v1/files" || path == "/files" }
+
 func requestBodySizeLimit(path string, maxSize int64) int64 {
+	if IsASBFileUploadPath(path) {
+		return min(maxSize, (1<<20)+(64<<10)) // file plus multipart headers
+	}
 	if path == "/v1/codex/task-replays" {
 		return min(maxSize, MaxPromptTaskClientBodySize)
 	}

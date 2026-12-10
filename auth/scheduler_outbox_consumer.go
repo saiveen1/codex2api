@@ -318,6 +318,8 @@ func (s *Store) applySchedulerOutboxEvent(ctx context.Context, event database.Sc
 	switch strings.ToLower(strings.TrimSpace(event.EntityType)) {
 	case database.SchedulerEntityAccount:
 		return s.reloadDispatchAccountByID(ctx, event.EntityID)
+	case database.SchedulerEntityCodexASB:
+		return s.reloadCodexASB(ctx, event.EntityID)
 	case database.SchedulerEntityAPIKey:
 		return s.reloadAPIKeyRoutingByID(ctx, event.EntityID)
 	case database.SchedulerEntityGroup:

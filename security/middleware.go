@@ -78,7 +78,17 @@ func requestSizeLimiterWithMemory(maxSize int64, budget *requestMemoryBudget) gi
 		// handler,不整体 ReadAll、不缓存 raw_body。避免 200MB 文件在中间件里常驻
 		// 一整份内存(handler 用 ParseMultipartForm 流式解析,>32MB 落临时文件)。
 		// 超限时 handler 的 body 读取会返回错误,由 handler 侧回 400。
-		if largeImport {
+		if IsASBFileUploadPath(c.Request.URL.Path) {
+			if c.Request.ContentLength > limit {
+				rejectRequestSize(c, limit, -1, "content_length", false)
+				return
+			}
+			if len(parseContentEncodings(c.GetHeader("Content-Encoding"))) != 0 {
+				c.AbortWithStatus(http.StatusUnsupportedMediaType)
+				return
+			}
+		}
+		if largeImport || IsASBFileUploadPath(c.Request.URL.Path) {
 			c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, limit)
 			c.Next()
 			return
