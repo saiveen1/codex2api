@@ -567,7 +567,18 @@ func executeAeonTurn(ctx context.Context, client *http.Client, cfg auth.AeonAcco
 	if first <= 0 {
 		first = aeonDefaultFirstOutputTimeout
 	}
-	return executeAeonTurnWithTimeouts(ctx, client, cfg, model, requestedTier, values, dynamicTools, kinds, resume, onText, first, aeonProgressIdleTimeout)
+	result, err := executeAeonTurnWithTimeouts(ctx, client, cfg, model, requestedTier, values, dynamicTools, kinds, resume, onText, first, aeonProgressIdleTimeout)
+	if err != nil {
+		return nil, err
+	}
+	if err := resume.finishReply(true); err != nil {
+		park := *resume.park
+		park.usageSeen = result.usageSeen
+		resume.park = &park
+		resume.interruptedUsage = result.Usage
+		return nil, err
+	}
+	return result, nil
 }
 
 func executeAeonTurnWithTimeouts(ctx context.Context, client *http.Client, cfg auth.AeonAccountConfig, model, requestedTier string, values, dynamicTools []any, kinds map[string]aeonToolKind, resume *aeonResume, onText func(), firstTimeout, idleTimeout time.Duration) (_ *AeonResponsesResult, turnErr error) {
@@ -745,17 +756,18 @@ func executeAeonTurnWithTimeouts(ctx context.Context, client *http.Client, cfg a
 	if resume != nil && !chat {
 		maps.Copy(usageSeen, resume.park.usageSeen)
 		method = aeonMethodRespond
-		for i, a := range resume.answers {
+		for _, a := range resume.answers {
+			call := resume.park.calls[resume.repliesStarted]
 			_, err := aeonSendUnary(ctx, client, cfg, method, map[string]any{
-				"threadId": threadID, "requestId": resume.park.calls[i].request,
+				"threadId": threadID, "requestId": call.request,
 				"result": map[string]any{"dynamicToolCallResponse": map[string]any{
 					"contentItems": map[string]any{"values": a.values}, "success": !a.failed,
 				}},
 			}, func() error {
-				if err := resume.slot.beginReply(); err != nil {
+				if err := resume.checkpointReply(); err != nil {
 					return err
 				}
-				resume.lastReplyStarted = i == len(resume.answers)-1
+				resume.repliesStarted++
 				return nil
 			})
 			if err != nil {

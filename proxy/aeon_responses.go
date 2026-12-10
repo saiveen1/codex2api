@@ -11,11 +11,13 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/codex2api/auth"
@@ -353,6 +355,13 @@ func executeAeonResponsesRequestForTier(ctx context.Context, account *auth.Accou
 	if claimID <= 0 {
 		claimID = -1
 	} // never use read-only lookup semantics in the executor
+	var deliveryKey aeonDeliveryKey
+	if owner != 0 && claimID > 0 && (root.Get("previous_response_id").Type == gjson.String || root.Get("input").IsArray()) {
+		deliveryKey = aeonDeliveryKey{owner, claimID, credential, requestedTier, sha256.Sum256(requestBody)}
+		if replay := deliveryKey.take(); replay != nil {
+			return replay, nil
+		}
+	}
 	resume, err := aeonLookupContinuationForTier(owner, requestBody, claimID, credential, requestedTier)
 	if err != nil {
 		if _, ok := err.(*AeonRPCError); ok {
@@ -410,6 +419,17 @@ func executeAeonResponsesRequestForTier(ctx context.Context, account *auth.Accou
 	ctx = withAeonEffort(ctx, effort)
 	run := func(ctx context.Context, live *aeonLiveStream) (*http.Response, error) {
 		defer slot.release()
+		var deliveryCopy *aeonDeliveryCopy
+		if deliveryKey.owner != 0 && resume != nil {
+			deliveryCopy = &aeonDeliveryCopy{key: deliveryKey, expires: resume.park.expires}
+			if live != nil {
+				live.copy = deliveryCopy
+				live.copyTier = requestedTier
+				live.clientWriter = live.w
+				live.prefix = &aeonDeliveryBuffer{}
+				live.w = io.MultiWriter(live.w, live.prefix)
+			}
+		}
 		client, err := aeonHTTPClient(cfg)
 		if err != nil {
 			return aeonErrorResponse(err)
@@ -417,7 +437,9 @@ func executeAeonResponsesRequestForTier(ctx context.Context, account *auth.Accou
 		defer client.CloseIdleConnections()
 		result, err := executeAeonTurn(ctx, client, cfg, model, requestedTier, values, dynamicTools, kinds, resume, onText)
 		if err != nil {
-			resume.allowReadRetry()
+			if checkpointErr := resume.allowReadRetry(); checkpointErr != nil {
+				return aeonErrorResponse(checkpointErr)
+			}
 			return aeonErrorResponse(err)
 		}
 		result.evidence.Turn = diagnosticFingerprint(result.ThreadID + "\x00" + result.TurnID)
@@ -503,11 +525,18 @@ func executeAeonResponsesRequestForTier(ctx context.Context, account *auth.Accou
 			header.Set("X-Aeon-Turn-Id", result.TurnID)
 		}
 
+		var reader io.ReadCloser = io.NopCloser(bytes.NewReader(body))
+		if deliveryCopy != nil {
+			deliveryCopy.wire = body
+			deliveryCopy.header = header.Clone()
+			deliveryCopy.header.Set(aeonRequestedTierHeader, requestedTier)
+			reader = &aeonDeliveryReader{ReadCloser: reader, failure: sync.OnceFunc(deliveryCopy.save)}
+		}
 		return &http.Response{
 			StatusCode:    http.StatusOK,
 			Status:        "200 OK",
 			Header:        header,
-			Body:          &aeonReceiptBody{io.NopCloser(bytes.NewReader(body)), result.late, result.evidence},
+			Body:          &aeonReceiptBody{reader, result.late, result.evidence},
 			ContentLength: int64(len(body)),
 		}, nil
 	}

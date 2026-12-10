@@ -59,7 +59,12 @@ func TestAeonAgentReencodedSevenToolReplay(t *testing.T) {
 	}
 	defer func() { aeonParkStore.Lock(); defer aeonParkStore.Unlock(); delete(aeonParkStore.entries, key) }()
 	body := `{"model":"m","input":[` + strings.Join(append(items, outputs...), ",") + `]}`
-	for _, bad := range []string{strings.Replace(body, "checking", "changed", 1), strings.Replace(body, `"name":"read"`, `"name":"write"`, 1), strings.Replace(body, `\"n\":0`, `\"n\":8`, 1)} {
+	checkpoint := `{"role":"user","content":[{"type":"input_text","text":"The conversation history before this point was compacted into the following summary:\n\n<summary>\ncheckpoint\n</summary>"}]}`
+	compacted := strings.Replace(body, user, checkpoint, 1)
+	if account, err := aeonContinuationAccount(owner, []byte(compacted)); err != nil || account != p.account {
+		t.Fatalf("compacted prefix: account=%d err=%v", account, err)
+	}
+	for _, bad := range []string{strings.Replace(compacted, "checking", "changed", 1), strings.Replace(body, "checking", "changed", 1), strings.Replace(body, `"name":"read"`, `"name":"write"`, 1), strings.Replace(body, `\"n\":0`, `\"n\":8`, 1)} {
 		if _, e := aeonLookupContinuation(owner, []byte(bad), 7, "cred"); e == nil {
 			t.Fatal("altered history accepted")
 		}

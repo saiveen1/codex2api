@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -18,6 +19,7 @@ import (
 // as well as unblocking a write if a client leaves between events.
 type aeonStreamBody struct {
 	*io.PipeReader
+	delivery   aeonDeliveryNotice
 	cancel     context.CancelFunc
 	actual     atomic.Value // confirmed tier may change after headers
 	usageState atomic.Value
@@ -35,6 +37,10 @@ type aeonLiveStream struct {
 	base           map[string]any
 	seq, textBytes int
 	err            error
+	copy           *aeonDeliveryCopy
+	copyTier       string
+	prefix         *aeonDeliveryBuffer
+	clientWriter   io.Writer
 }
 
 func (s *aeonLiveStream) emit(event string, payload map[string]any) {
@@ -98,9 +104,27 @@ func (s *aeonLiveStream) prepareTerminal(result *AeonResponsesResult) (func() er
 		s.body.usageState.Store(result.usageState())
 		s.body.late.Store(result.late)
 		s.body.evidence.Store(result.evidence)
+		if s.copy != nil {
+			_, _ = s.prefix.Write(tail.Bytes())
+			s.w = s.clientWriter
+			if !s.prefix.full {
+				s.copy.wire = s.prefix.Bytes()
+				s.copy.header = aeonStreamHeaders(result, s.copyTier)
+				s.body.delivery.arm(sync.OnceFunc(s.copy.save))
+			}
+		}
 		_, err := tail.WriteTo(s.w)
 		return err
 	}, nil
+}
+
+func aeonStreamHeaders(r *AeonResponsesResult, tier string) http.Header {
+	h := http.Header{"Content-Type": []string{"text/event-stream"}}
+	h.Set("X-Aeon-Thread-Id", r.ThreadID)
+	h.Set("X-Aeon-Turn-Id", r.TurnID)
+	h.Set(aeonActualTierHeader, r.ActualServiceTier)
+	h.Set(aeonRequestedTierHeader, tier)
+	return h
 }
 
 func aeonRunStream(parent context.Context, id, tier string, run func(context.Context, *aeonLiveStream) (*http.Response, error)) (*http.Response, error) {
@@ -115,11 +139,7 @@ func aeonRunStream(parent context.Context, id, tier string, run func(context.Con
 	ready := make(chan reply, 1)
 	s := &aeonLiveStream{id: id, w: wr, body: body}
 	s.ready = func(r *AeonResponsesResult) {
-		h := http.Header{"Content-Type": []string{"text/event-stream"}}
-		h.Set("X-Aeon-Thread-Id", r.ThreadID)
-		h.Set("X-Aeon-Turn-Id", r.TurnID)
-		h.Set(aeonActualTierHeader, r.ActualServiceTier)
-		h.Set(aeonRequestedTierHeader, tier)
+		h := aeonStreamHeaders(r, tier)
 		ready <- reply{resp: &http.Response{StatusCode: 200, Status: "200 OK", Header: h, Body: body, ContentLength: -1}}
 	}
 	go func() {

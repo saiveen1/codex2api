@@ -10,7 +10,21 @@ import (
 	"time"
 )
 
+// Unpublished usage contains nested token-detail maps behind interface values.
+func init() {
+	gob.Register(map[string]any{})
+}
+
+type readRetrySnapshot struct {
+	Outputs        prefixSnapshot
+	Usage          map[string]any
+	Expires        time.Time
+	RepliesStarted int
+	BatchProgress  bool // older read-only records had already attempted every reply
+}
+
 type parkedSnapshot struct {
+	ReadRetry                                                  *readRetrySnapshot
 	Ephemeral                                                  bool
 	Owner, Account                                             int64
 	Thread, Turn, Model, Effort, Requested, Actual, Credential string
@@ -73,6 +87,11 @@ func (s *strictSnapshot) restore() *aeonStrictSchema {
 }
 func snapshotPark(p *aeonParked) parkedSnapshot {
 	v := parkedSnapshot{Ephemeral: p.ephemeral, Owner: p.owner, Account: p.account, Thread: p.thread, Turn: p.turn, Model: p.model, Effort: p.effort, Requested: p.requestedServiceTier, Actual: p.actualServiceTier, Credential: p.credential, Instructions: p.instructions, Completed: p.completedTurns, Seen: p.seenRequests, Expires: p.expires, History: prefixSnapshot{p.history.count, p.history.sum}, Last: prefixSnapshot{p.lastOutput.count, p.lastOutput.sum}}
+	if p.readRetry != nil {
+		v.ReadRetry = &readRetrySnapshot{prefixSnapshot{p.readRetry.count, p.readRetry.sum}, p.unpublishedUsage, p.expires, p.repliesStarted, true}
+		// Older readers must discard this handle instead of submitting its calls.
+		v.Expires = time.Time{}
+	}
 	v.UsageSeen = make(map[aeonDigest]bool, len(p.usageSeen)+1)
 	for id := range p.usageSeen {
 		v.UsageSeen[id] = true
@@ -96,8 +115,37 @@ func snapshotPark(p *aeonParked) parkedSnapshot {
 	}
 	return v
 }
+func (v parkedSnapshot) repliesStarted() int {
+	if v.ReadRetry == nil {
+		return 0
+	}
+	if !v.ReadRetry.BatchProgress {
+		return len(v.Calls)
+	}
+	return v.ReadRetry.RepliesStarted
+}
+
+func (v parkedSnapshot) validateProgress() error {
+	if n := v.repliesStarted(); v.ReadRetry != nil && (n < 1 || n > len(v.Calls)) {
+		return errors.New("invalid ASB reply progress")
+	}
+	return nil
+}
+
+func (v parkedSnapshot) expiry() time.Time {
+	if v.ReadRetry != nil {
+		return v.ReadRetry.Expires
+	}
+	return v.Expires
+}
+
 func (v parkedSnapshot) restore() *aeonParked {
-	p := &aeonParked{ephemeral: v.Ephemeral, owner: v.Owner, account: v.Account, thread: v.Thread, turn: v.Turn, model: v.Model, effort: v.Effort, requestedServiceTier: v.Requested, actualServiceTier: v.Actual, credential: v.Credential, instructions: v.Instructions, completedTurns: v.Completed, seenRequests: v.Seen, usageSeen: v.UsageSeen, expires: v.Expires, history: aeonHistoryDigest{v.History.Count, v.History.Digest}, lastOutput: aeonHistoryDigest{v.Last.Count, v.Last.Digest}}
+	p := &aeonParked{ephemeral: v.Ephemeral, owner: v.Owner, account: v.Account, thread: v.Thread, turn: v.Turn, model: v.Model, effort: v.Effort, requestedServiceTier: v.Requested, actualServiceTier: v.Actual, credential: v.Credential, instructions: v.Instructions, completedTurns: v.Completed, seenRequests: v.Seen, usageSeen: v.UsageSeen, expires: v.expiry(), history: aeonHistoryDigest{v.History.Count, v.History.Digest}, lastOutput: aeonHistoryDigest{v.Last.Count, v.Last.Digest}}
+	if retry := v.ReadRetry; retry != nil {
+		p.readRetry = &aeonHistoryDigest{retry.Outputs.Count, retry.Outputs.Digest}
+		p.unpublishedUsage = retry.Usage
+		p.repliesStarted = v.repliesStarted()
+	}
 	p.kinds = make(map[string]aeonToolKind, len(v.Tools))
 	for k, t := range v.Tools {
 		p.kinds[k] = aeonToolKind{name: t.Name, namespace: t.Namespace, nonemptySource: t.Source, custom: t.Custom, additional: t.Additional, disabled: t.Disabled, schema: t.Schema, strict: t.Strict.restore()}
@@ -125,9 +173,6 @@ func SaveAeonHandoff(path string) error {
 		s.pruneLocked(time.Now())
 		state[i] = make(map[string]parkedSnapshot, len(s.entries))
 		for id, p := range s.entries {
-			if p.readRetry != nil {
-				continue // Never serialize a read-only retry as an unsent tool reply.
-			}
 			state[i][id] = snapshotPark(p)
 		}
 		count += len(state[i])
@@ -171,6 +216,11 @@ func LoadAeonHandoff(path string) error {
 		return err
 	}
 	for _, entries := range state {
+		for _, v := range entries {
+			if err := v.validateProgress(); err != nil {
+				return err
+			}
+		}
 		if len(entries) > aeonParkCapacity {
 			return fmt.Errorf("ASB checkpoint exceeds capacity")
 		}
@@ -178,7 +228,11 @@ func LoadAeonHandoff(path string) error {
 	// Import legacy tool handles before removing the old checkpoint. No HTTP
 	// listener is open while importing, so a restart can safely repeat this.
 	for id, v := range state[0] {
-		if time.Now().Before(v.Expires) {
+		if _, exists := aeonParkStore.entries[id]; exists {
+			delete(state[0], id) // A newer per-handle record is authoritative.
+			continue
+		}
+		if time.Now().Before(v.expiry()) {
 			if err := aeonParkStore.writePending(id, v); err != nil {
 				return err
 			}
@@ -190,7 +244,7 @@ func LoadAeonHandoff(path string) error {
 	for i, s := range [2]*aeonContinuationStore{aeonParkStore, aeonChatStore} {
 		s.Lock()
 		for id, v := range state[i] {
-			if time.Now().Before(v.Expires) {
+			if time.Now().Before(v.expiry()) {
 				s.entries[id] = v.restore()
 			}
 		}

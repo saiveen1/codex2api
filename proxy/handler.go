@@ -1813,6 +1813,9 @@ func populateInternalUsageMetaFromContext(c *gin.Context, input *database.UsageL
 }
 
 func (h *Handler) logUsageForRequest(c *gin.Context, input *database.UsageLogInput) {
+	if c.GetBool("asb_replayed_delivery") {
+		return
+	}
 	if input.Channel == "" && isAeonRequest(c) && input.AccountID > 0 {
 		input.Channel = database.UpstreamChannelAeon
 	}
@@ -4882,7 +4885,7 @@ func (h *Handler) Responses(c *gin.Context) {
 			var mappedModel string
 			var accountMappingApplied bool
 			if useAeon {
-				if err := ConsumeAPIKeyModelRequestQuota(c.Request.Context(), attemptEffectiveModel); err != nil {
+				if err := consumeAeonModelRequestQuota(c, c.Request.Context(), attemptEffectiveModel); err != nil {
 					stopTTFTGuard()
 					h.store.Release(account)
 					if !sendAPIKeyModelRequestQuotaError(c, err) && c.Request.Context().Err() == nil {
@@ -5630,6 +5633,9 @@ func (h *Handler) Responses(c *gin.Context) {
 				}
 				copyGrokNativeResponseHeaders(c, resp.Header)
 				if commitErr := h.commitResponsesStreamAttempt(c, streamAttempt, affinityKey, account, attemptEffectiveModel, resp.Header); commitErr != nil {
+					if useAeon {
+						aeonDeliveryFailed(resp)
+					}
 					if isContinuousRetryLocalFailure(commitErr) {
 						outcome = overlayContinuousRetryLocalFailure(outcome, commitErr)
 					} else {
@@ -5704,7 +5710,13 @@ func (h *Handler) Responses(c *gin.Context) {
 				}
 			} else if !isStream && outcome.logStatusCode == http.StatusOK && len(nonStreamResponseBody) > 0 {
 				copyGrokNativeResponseHeaders(c, resp.Header)
-				c.Data(http.StatusOK, nonStreamContentType, nonStreamResponseBody)
+				if useAeon {
+					if err := writeAeonResponseData(c, resp, nonStreamContentType, nonStreamResponseBody); err != nil {
+						outcome = classifyStreamOutcome(nil, nil, err, true)
+					}
+				} else {
+					c.Data(http.StatusOK, nonStreamContentType, nonStreamResponseBody)
+				}
 				h.recordCompactionProvenanceFromPayload(context.Background(), account, nonStreamResponseBody)
 			}
 			if outcome.logStatusCode != http.StatusOK {
@@ -5745,6 +5757,16 @@ func (h *Handler) Responses(c *gin.Context) {
 				AttemptIndex:           attempt + 1,
 			}
 			if useAeon {
+				if isStream && writeErr == nil && outcome.logStatusCode == http.StatusOK {
+					writeErr = aeonFlushDelivery(c)
+					if writeErr != nil {
+						outcome = classifyStreamOutcome(nil, nil, writeErr, true)
+						logInput.StatusCode = outcome.logStatusCode
+					}
+				}
+				if isStream && (writeErr != nil || c.Request.Context().Err() != nil) {
+					aeonDeliveryFailed(resp)
+				}
 				recordAeonUsageTiers(c, logInput, resp)
 			}
 			if outcome.logStatusCode != http.StatusOK {
@@ -8135,7 +8157,7 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 		}
 		ctx, cancel := context.WithCancel(withAeonOwner(c.Request.Context(), owner))
 		defer cancel()
-		if err := ConsumeAPIKeyModelRequestQuota(ctx, model); err != nil {
+		if err := consumeAeonModelRequestQuota(c, ctx, model); err != nil {
 			if sendAPIKeyModelRequestQuotaError(c, err) {
 				entry.StatusCode = c.Writer.Status()
 				entry.ErrorMessage = usageLogFailureMessage(entry.StatusCode, err.Error())
@@ -8226,11 +8248,17 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 			})
 			if writeErr == nil && completed {
 				writeErr = writer.Finalize()
+				if writeErr == nil {
+					writeErr = aeonFlushDelivery(c)
+				}
 			}
 			outcome := OverlayGuardOutcome(classifyAeonStreamOutcome(c.Request.Context().Err(), readErr, writeErr, completed, failure), reqGuard)
 			entry.StatusCode, entry.UpstreamErrorKind = outcome.logStatusCode, outcome.failureKind
 			entry.ErrorMessage = usageLogFailureMessage(outcome.logStatusCode, outcome.failureMessage)
 			applyAeonResponseUsage(&entry, usage)
+			if writeErr != nil || c.Request.Context().Err() != nil {
+				aeonDeliveryFailed(resp)
+			}
 			if outcome.guardTripped {
 				_ = SendDownstreamGuardTerminalHTTP(c, nil, nil, "chat", reqGuard.TrippedReason())
 			} else if outcome.logStatusCode != http.StatusOK {
@@ -8279,7 +8307,12 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 			}
 			usage = extractUsageFromResult(response.Get("usage"))
 			finishReason := responsesIncompleteFinishReason(parsed.Get("type").String(), response.Get("incomplete_details.reason").String())
-			c.Data(http.StatusOK, "application/json", BuildCompactChatResponse(chunkID, logModel, response.Get("created_at").Int(), text.String(), "", toolCalls, usage, finishReason, response.Get("service_tier").String()))
+			payload := BuildCompactChatResponse(chunkID, logModel, response.Get("created_at").Int(), text.String(), "", toolCalls, usage, finishReason, response.Get("service_tier").String())
+			if err := writeAeonResponseData(c, resp, "application/json", payload); err != nil {
+				entry.StatusCode = logStatusClientClosed
+				applyAeonResponseUsage(&entry, usage)
+				return
+			}
 		}
 		entry.StatusCode = http.StatusOK
 		applyAeonResponseUsage(&entry, usage)

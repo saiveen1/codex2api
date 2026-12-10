@@ -2333,12 +2333,11 @@ func (h *Handler) serveAeonMessages(c *gin.Context, rawBody []byte, model string
 		sendAnthropicError(c, http.StatusBadRequest, ErrorTypeInvalidRequest, err.Error())
 		return
 	}
-	resume, err := aeonLookupContinuation(apiKeyID, body, 0, "")
+	resume, continuationAccount, err := aeonLookupHTTPReplay(c, apiKeyID, body)
 	if err != nil {
 		sendAnthropicError(c, http.StatusBadRequest, ErrorTypeInvalidRequest, err.Error())
 		return
 	}
-	var continuationAccount int64
 	if resume != nil {
 		if err := aeonValidateInheritedToolControls(body, resume.park.activeTools()); err != nil {
 			sendAnthropicError(c, http.StatusBadRequest, ErrorTypeInvalidRequest, err.Error())
@@ -2399,7 +2398,7 @@ func (h *Handler) serveAeonMessages(c *gin.Context, rawBody []byte, model string
 		return
 	}
 
-	if err := ConsumeAPIKeyModelRequestQuota(ctx, effectiveModel); err != nil {
+	if err := consumeAeonModelRequestQuota(c, ctx, effectiveModel); err != nil {
 		if !sendAPIKeyModelRequestQuotaError(c, err) && ctx.Err() == nil {
 			sendAnthropicError(c, http.StatusServiceUnavailable, "api_error", "ASB model request quota check failed")
 		}
@@ -2461,7 +2460,15 @@ func (h *Handler) serveAeonMessages(c *gin.Context, rawBody []byte, model string
 			sendAnthropicError(c, usageLog.StatusCode, "api_error", usageLog.ErrorMessage)
 			return
 		}
-		c.JSON(http.StatusOK, buildAnthropicResponseFromCompleted(completed, model))
+		payload, err := json.Marshal(buildAnthropicResponseFromCompleted(completed, model))
+		if err != nil {
+			usageLog.StatusCode = http.StatusInternalServerError
+			sendAnthropicError(c, usageLog.StatusCode, "api_error", "Unable to encode ASB answer")
+			return
+		}
+		if err := writeAeonResponseData(c, resp, "application/json; charset=utf-8", payload); err != nil {
+			usageLog.StatusCode = logStatusClientClosed
+		}
 		return
 	}
 
@@ -2507,6 +2514,12 @@ func (h *Handler) serveAeonMessages(c *gin.Context, rawBody []byte, model string
 	})
 	if completed && writeErr == nil {
 		writeErr = streamWriter.Finalize()
+		if writeErr == nil {
+			writeErr = aeonFlushDelivery(c)
+		}
+	}
+	if writeErr != nil || ctx.Err() != nil {
+		aeonDeliveryFailed(resp)
 	}
 	outcome := OverlayGuardOutcome(classifyAeonStreamOutcome(ctx.Err(), readErr, writeErr, completed, failure), requestGuard)
 	usageLog.StatusCode, usageLog.UpstreamErrorKind = outcome.logStatusCode, outcome.failureKind

@@ -3,10 +3,13 @@ package proxy
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/gob"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -121,7 +124,8 @@ type aeonParked struct {
 	completedTurns              map[aeonDigest]bool
 	kinds                       map[string]aeonToolKind
 	history, lastOutput         aeonHistoryDigest
-	readRetry                   *aeonHistoryDigest // validated outputs of a failed delivery
+	readRetry                   *aeonHistoryDigest // binds a retry to the validated batch
+	repliesStarted              int                // prefix handed to transport, including uncertain deliveries
 	unpublishedUsage            map[string]any
 	calls                       []aeonPendingCall
 	seenRequests                map[string]bool
@@ -139,7 +143,8 @@ type aeonAnswer struct {
 }
 type aeonResume struct {
 	interruptedUsage map[string]any // same HTTP request, after a read-only reattach
-	lastReplyStarted bool           // all preceding replies were acknowledged; the last may have arrived
+	repliesStarted   int            // absolute prefix length in park.calls
+	replyConsumed    bool
 	park             *aeonParked
 	answers          []aeonAnswer
 	outputHashes     []aeonDigest
@@ -345,19 +350,74 @@ func (r *aeonResume) outputsDigest() (d aeonHistoryDigest) {
 	return d
 }
 
-// The original pending record was consumed before transport. Restore only a
-// read capability, together with the usage that has no terminal response yet.
-func (r *aeonResume) allowReadRetry() {
-	if r == nil || r.slot == nil || (!r.lastReplyStarted && r.park.readRetry == nil) {
-		return
+// Restore the unsent suffix and any usage awaiting a terminal response.
+func (r *aeonResume) allowReadRetry() error {
+	return r.finishReply(false)
+}
+
+func (r *aeonResume) finishReply(completed bool) error {
+	if r == nil || r.slot == nil || r.repliesStarted == 0 {
+		return nil
 	}
+	slot := r.slot
+	store := slot.store
+	if store == nil {
+		return nil
+	}
+	store.Lock()
+	defer store.Unlock()
+	if r.replyConsumed || store.slots[slot.key] != slot {
+		return errAeonContinuation
+	}
+	slot.restore = nil
 	p := *r.park
 	digest := r.outputsDigest()
 	p.readRetry = &digest
+	p.repliesStarted = r.repliesStarted
 	p.unpublishedUsage = r.interruptedUsage
-	r.slot.store.Lock()
-	r.slot.restore = &p
-	r.slot.store.Unlock()
+	if store.journalDir != "" {
+		err := store.withJournal(false, func() error {
+			path := store.pendingPath(slot.key)
+			f, err := os.Open(path)
+			if err != nil {
+				return err
+			}
+			var record pendingRecord
+			err = gob.NewDecoder(io.LimitReader(f, 128<<20)).Decode(&record)
+			f.Close()
+			if err != nil {
+				return err
+			}
+			v := record.Park
+			if record.ID != slot.key || v.ReadRetry == nil || v.repliesStarted() != p.repliesStarted ||
+				v.Owner != p.owner || v.Account != p.account || v.Credential != p.credential ||
+				v.Thread != p.thread || v.Turn != p.turn || !v.expiry().Equal(p.expires) ||
+				v.ReadRetry.Outputs != (prefixSnapshot{digest.count, digest.sum}) {
+				return errAeonContinuation
+			}
+			if completed {
+				return os.Remove(path)
+			}
+			v.ReadRetry.Usage = p.unpublishedUsage
+			if v.UsageSeen == nil {
+				v.UsageSeen = make(map[aeonDigest]bool)
+			}
+			for fingerprint := range p.usageSeen {
+				v.UsageSeen[fingerprint] = true
+			}
+			p.usageSeen = v.UsageSeen
+			return store.publishPending(slot.key, v)
+		})
+		if err != nil {
+			return err
+		}
+	}
+	if completed {
+		r.replyConsumed = true
+	} else {
+		slot.restore = &p
+	}
+	return nil
 }
 
 func (s *aeonParkSlot) release() {
@@ -616,17 +676,8 @@ func aeonLookupContinuationForTier(owner int64, body []byte, claimAccount int64,
 		return nil, errors.New("ASB tool continuation cannot change the effort of an already admitted turn")
 	}
 	cut := len(items) - len(p.calls)
-	if cut > 0 {
-		if cut != p.history.count && cut != p.lastOutput.count {
-			return nil, errAeonContinuation
-		}
-		var prefix aeonHistoryDigest
-		for _, it := range items[:cut] {
-			prefix.add(aeonDigestJSON(it.Raw, true))
-		}
-		if prefix != p.history && prefix != p.lastOutput {
-			return nil, errors.New("ASB continuation history does not match the parked turn")
-		}
+	if cut > 0 && !aeonMatchesReplayPrefix(items[:cut], p) {
+		return nil, errors.New("ASB continuation history does not match the parked turn")
 	}
 	plan, err := aeonPlanTools(body)
 	if err != nil {
@@ -670,17 +721,15 @@ func aeonLookupContinuationForTier(owner int64, body []byte, claimAccount int64,
 		return nil, errAeonContinuation
 	}
 	if p.readRetry != nil {
-		if r.outputsDigest() != *p.readRetry {
+		if r.outputsDigest() != *p.readRetry || p.repliesStarted <= 0 || p.repliesStarted > len(r.answers) {
 			return nil, errAeonContinuation
 		}
-		r.answers = nil // RespondServerRequest may already have committed.
+		r.repliesStarted = p.repliesStarted
+		r.answers = r.answers[p.repliesStarted:]
 		r.interruptedUsage = p.unpublishedUsage
 	}
 	if claimAccount != 0 {
 		r.slot = aeonParkStore.checkoutLocked(key, p)
-		if p.readRetry != nil {
-			r.slot.restore = nil // consume this read attempt on successful completion
-		}
 	}
 	return r, nil
 }

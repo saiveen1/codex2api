@@ -10,6 +10,7 @@ package proxy
 import (
 	"context"
 	"errors"
+	"io"
 	"net/http"
 	"strings"
 	"sync/atomic"
@@ -198,8 +199,59 @@ func aeonValidateInheritedToolControls(body []byte, count int) error {
 	return nil
 }
 
-func aeonHTTPContinuationAccount(c *gin.Context, owner int64, body []byte) (int64, bool) {
+// A completed delivery has already consumed its parked handle. It can
+// only be routed to the account that produced the original answer.
+func aeonLookupHTTPReplay(c *gin.Context, owner int64, body []byte) (*aeonResume, int64, error) {
 	r, err := aeonLookupContinuation(owner, body, 0, "")
+	if err != nil {
+		if account := aeonDeliveryAccount(owner, body); account != 0 {
+			c.Set("asb_delivery_retry", true)
+			return nil, account, nil
+		}
+	}
+	return r, 0, err
+}
+
+func consumeAeonModelRequestQuota(c *gin.Context, ctx context.Context, model string) error {
+	if c.GetBool("asb_delivery_retry") {
+		return nil
+	}
+	return ConsumeAPIKeyModelRequestQuota(ctx, model)
+}
+
+// net/http can buffer a successful small Write and report the connection
+// error only on flush. Gin's http.Flusher interface discards that error.
+func aeonFlushDelivery(c *gin.Context) error {
+	raw, _ := unwrapHTTPResponseWriter(c.Writer)
+	if f, ok := raw.(interface{ FlushError() error }); ok {
+		if err := f.FlushError(); err != nil {
+			return err
+		}
+	}
+	return c.Request.Context().Err()
+}
+
+func writeAeonResponseData(c *gin.Context, resp *http.Response, contentType string, data []byte) error {
+	c.Header("Content-Type", contentType)
+	c.Status(http.StatusOK)
+	n, err := c.Writer.Write(data)
+	if err == nil && n != len(data) {
+		err = io.ErrShortWrite
+	}
+	if err == nil {
+		err = aeonFlushDelivery(c)
+	}
+	if err != nil {
+		aeonDeliveryFailed(resp)
+	}
+	return err
+}
+
+func aeonHTTPContinuationAccount(c *gin.Context, owner int64, body []byte) (int64, bool) {
+	r, account, err := aeonLookupHTTPReplay(c, owner, body)
+	if account != 0 {
+		return account, false
+	}
 	if err != nil {
 		writeOpenAICodedError(c, http.StatusBadRequest, "invalid_tool_continuation", err.Error())
 		return 0, true
