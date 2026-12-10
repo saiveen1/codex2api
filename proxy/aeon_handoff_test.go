@@ -11,6 +11,7 @@ func TestAeonHandoffSingleUse(t *testing.T) {
 	defer func() { aeonParkStore, aeonChatStore = oldPark, oldChat }()
 	aeonParkStore, aeonChatStore = newAeonContinuationStore(), newAeonContinuationStore()
 	p := &aeonParked{owner: 1, account: 2, model: "m", credential: "cred", calls: []aeonPendingCall{{id: "c", request: "r"}}}
+	p.policyHistory.add(aeonPolicyDigest(gjson.Parse(`{"role":"developer","content":"original policy"}`)))
 	if err := (*aeonParkSlot)(nil).park("key", p); err != nil {
 		t.Fatal(err)
 	}
@@ -29,6 +30,9 @@ func TestAeonHandoffSingleUse(t *testing.T) {
 	r, err := aeonLookupContinuation(1, body, 2, "cred")
 	if err != nil {
 		t.Fatal(err)
+	}
+	if r.park.policyHistory != p.policyHistory {
+		t.Fatal("policy commitment lost on handoff")
 	}
 	if !r.park.expires.Equal(p.expires) {
 		t.Fatal("expiry changed")

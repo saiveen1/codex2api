@@ -1,44 +1,65 @@
 package proxy
 
 import (
-	"strings"
-
 	"github.com/tidwall/gjson"
+	"github.com/tidwall/sjson"
 )
 
-func aeonMatchesReplayPrefix(items []gjson.Result, p *aeonParked) bool {
-	digest := func(items []gjson.Result) (d aeonHistoryDigest) {
-		for _, item := range items {
-			d.add(aeonDigestJSON(item.Raw, true))
+const aeonAssistantItemsField = "_aeon_assistant_items"
+
+func aeonPolicyMessage(item gjson.Result) bool {
+	role := item.Get("role").Str
+	return role == "system" || role == "developer" || item.Get("type").Str == "additional_tools"
+}
+
+// ASB reads a single text part and a plain content string identically.
+func aeonPolicyDigest(item gjson.Result) aeonDigest {
+	content := item.Get("content")
+	if item.Get("type").Str != "additional_tools" && content.IsArray() && content.Get("#").Int() == 1 {
+		part := content.Get("0")
+		if part.Get("type").Str == "input_text" && part.Get("text").Type == gjson.String && aeonOnlyFields(part, "type", "text") {
+			raw, err := sjson.SetRaw(item.Raw, "content", part.Get("text").Raw)
+			if err == nil {
+				return aeonDigestJSON(raw, true)
+			}
 		}
-		return d
 	}
-	if len(items) == p.history.count || len(items) == p.lastOutput.count {
-		full := digest(items)
-		if full == p.history || full == p.lastOutput {
-			return true
+	return aeonDigestJSON(item.Raw, true)
+}
+
+func aeonMatchesReplayPrefix(items []gjson.Result, p *aeonParked) bool {
+	matches := func(items []gjson.Result, want aeonHistoryDigest) bool {
+		if len(items) != want.count || want.count == 0 {
+			return false
 		}
+		var got aeonHistoryDigest
+		for _, item := range items {
+			got.add(aeonDigestJSON(item.Raw, true))
+		}
+		return got == want
+	}
+	if matches(items, p.history) {
+		return true
 	}
 
-	// PI replaces older messages with a checkpoint while keeping the live
-	// tool turn. Only the exact parked output can identify that retained tail.
+	// Older conversation content can be summarized or omitted. Only the
+	// original assistant output binds this replay to the parked tool batch.
 	start := len(items) - p.lastOutput.count
-	if start <= 0 || p.lastOutput.count == 0 {
-		return false
+	hasOutput := start >= 0 && matches(items[start:], p.lastOutput)
+	if hasOutput {
+		items = items[:start]
 	}
-	for _, item := range items[:start] {
-		if item.Get("role").Str != "user" {
-			continue
-		}
-		content := item.Get("content")
-		if content.IsArray() {
-			content = content.Get("0.text")
-		}
-		if (strings.HasPrefix(content.Str, "The conversation history before this point was compacted into the following summary:") ||
-			strings.HasPrefix(content.Str, "This harness-generated checkpoint is newer than the original request above.")) &&
-			strings.Contains(content.Str, "\n<summary>\n") && strings.Contains(content.Str, "\n</summary>") {
-			return digest(items[start:]) == p.lastOutput
+	var policy aeonHistoryDigest
+	for _, item := range items {
+		if aeonPolicyMessage(item) {
+			policy.add(aeonPolicyDigest(item))
 		}
 	}
-	return false
+	// Omitted instructions remain on the attached thread. When supplied,
+	// the ordered policy messages must match the original commitment.
+	if !hasOutput {
+		// A result-only request can repeat the parked system instructions.
+		return policy.count == len(items) && policy == p.policyHistory
+	}
+	return policy.count == 0 || policy == p.policyHistory
 }

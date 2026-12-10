@@ -479,6 +479,7 @@ func executeAeonResponsesRequestForTier(ctx context.Context, account *auth.Accou
 				if resume != nil && !resume.chat {
 					p.instructions = resume.park.instructions
 					p.history = resume.park.history
+					p.policyHistory = resume.park.policyHistory
 					for _, digest := range resume.outputHashes {
 						p.history.add(digest)
 					}
@@ -487,7 +488,11 @@ func executeAeonResponsesRequestForTier(ctx context.Context, account *auth.Accou
 					input := root.Get("input")
 					if input.IsArray() {
 						input.ForEach(func(_, it gjson.Result) bool {
-							p.history.add(aeonDigestJSON(it.Raw, true))
+							digest := aeonDigestJSON(it.Raw, true)
+							p.history.add(digest)
+							if aeonPolicyMessage(it) {
+								p.policyHistory.add(aeonPolicyDigest(it))
+							}
 							return true
 						})
 					} else if input.Exists() {

@@ -2134,6 +2134,9 @@ func prepareAeonMessages(rawBody []byte, model string) ([]byte, error) {
 		failed   bool
 	}
 	results := make(map[string]resultOverride)
+	calls := make(map[string]gjson.Result)
+	bareResults := true
+	assistantItems := 0
 	trailingResults, trailingUserContent := 0, false
 	for _, message := range root.Get("messages").Array() {
 		role, content := message.Get("role").String(), message.Get("content")
@@ -2141,18 +2144,32 @@ func prepareAeonMessages(rawBody []byte, model string) ([]byte, error) {
 			return nil, errors.New("ASB Messages supports only user and assistant messages")
 		}
 		if role == "assistant" {
+			assistantItems = 0
 			trailingResults, trailingUserContent = 0, false
 		}
 		if content.Type == gjson.String {
+			bareResults = false
+			if role == "assistant" {
+				assistantItems = 1
+			}
 			trailingUserContent = role == "user"
 			continue
 		}
 		if !content.IsArray() || content.Get("#").Int() == 0 {
 			return nil, errors.New("ASB Messages content must be text or a nonempty block array")
 		}
+		inText := false
 		for _, block := range content.Array() {
 			switch block.Get("type").String() {
 			case "tool_use":
+				assistantItems++
+				inText = false
+				bareResults = false
+				id := toCodexCallID(block.Get("id").Str)
+				if _, exists := calls[id]; exists {
+					return nil, errors.New("duplicate ASB Messages tool use")
+				}
+				calls[id] = block
 				if role != "assistant" || !aeonOnlyFields(block, "type", "id", "name", "input", "cache_control") || !block.Get("input").IsObject() {
 					return nil, errors.New("invalid ASB Messages tool_use block")
 				}
@@ -2161,7 +2178,11 @@ func prepareAeonMessages(rawBody []byte, model string) ([]byte, error) {
 				if role != "user" || !aeonOnlyFields(block, "type", "tool_use_id", "content", "is_error", "cache_control") || failedErr != nil || (failed.Exists() && failed.Type != gjson.True && failed.Type != gjson.False) {
 					return nil, errors.New("invalid ASB Messages tool_result block; is_error must be a boolean")
 				}
-				id := toCodexCallID(block.Get("tool_use_id").String())
+				resultID := block.Get("tool_use_id").Str
+				if resultID == "" || strings.HasPrefix(resultID, "fc_call_aeon_") {
+					return nil, errors.New("invalid ASB Messages tool result ID")
+				}
+				id := toCodexCallID(resultID)
 				if _, exists := results[id]; exists {
 					return nil, errors.New("duplicate ASB Messages tool result")
 				}
@@ -2171,7 +2192,7 @@ func prepareAeonMessages(rawBody []byte, model string) ([]byte, error) {
 						if err := validateAeonMessagesMedia(part, true); err != nil {
 							return nil, err
 						}
-						result.hasImage = result.hasImage || part.Get("type").String() == "image"
+						result.hasImage = result.hasImage || (part.Get("type").String() == "image" && part.Get("source.data").Str != "")
 					}
 					if parts := appendUserBlocks(nil, parseAnthropicContent(json.RawMessage(value.Raw))); len(parts) != 0 {
 						result.parts = parts[0].(map[string]any)["content"].([]any)
@@ -2182,6 +2203,11 @@ func prepareAeonMessages(rawBody []byte, model string) ([]byte, error) {
 				results[id] = result
 				trailingResults++
 			default:
+				if role == "assistant" && !inText {
+					assistantItems++
+					inText = true
+				}
+				bareResults = false
 				if err := validateAeonMessagesMedia(block, role == "user"); err != nil {
 					return nil, err
 				}
@@ -2193,7 +2219,7 @@ func prepareAeonMessages(rawBody []byte, model string) ([]byte, error) {
 		return nil, errors.New("ASB Messages requires tool replies without additional user content in the same turn")
 	}
 
-	body, _, err := TranslateAnthropicToCodexWithModels(rawBody, "", []string{model})
+	body, _, err := translateAnthropicToResponses(rawBody, "", []string{model}, false, nil, bareResults && len(results) > 0)
 	if err != nil {
 		return nil, err
 	}
@@ -2247,6 +2273,22 @@ func prepareAeonMessages(rawBody []byte, model string) ([]byte, error) {
 		item := items[i]
 		raw := []byte(item.Raw)
 		typ, id := item.Get("type").String(), item.Get("call_id").String()
+		if trailingResults > 0 && i+1 < len(items) && items[i+1].Get("type").Str == "function_call" && item.Get("role").Str == "assistant" {
+			// Messages text blocks omit the empty annotations emitted by aeonOutputItems.
+			if item.Get("content.#").Int() == 1 {
+				raw, err = sjson.SetRawBytes(raw, "content.0.annotations", []byte("[]"))
+				if err != nil {
+					return nil, err
+				}
+			}
+		}
+		if call, ok := calls[id]; ok && typ == "function_call" {
+			// Match the supplied arguments before any Codex-specific corrections.
+			raw, err = sjson.SetBytes(raw, "arguments", call.Get("input").Raw)
+			if err != nil {
+				return nil, err
+			}
+		}
 		if typ == "function_call" || aeonOutputKind(typ) {
 			// ASB's call_aeon_* IDs have no Codex fc_ prefix.
 			if strings.HasPrefix(id, "fc_call_aeon_") {
@@ -2278,13 +2320,20 @@ func prepareAeonMessages(rawBody []byte, model string) ([]byte, error) {
 		input = append(input, raw)
 	}
 	if trailingResults > 0 {
-		// The parked turn already has the preceding transcript, including its
-		// attachments. Only the final tool replies are new input on this request.
+		// Flattened items alone cannot distinguish an older summary from text
+		// inside the assistant message being echoed. Include its item count in
+		// the translated body so cached delivery retries also bind this boundary.
+		if assistantItems > 0 {
+			body, err = sjson.SetBytes(body, aeonAssistantItemsField, assistantItems)
+			if err != nil {
+				return nil, err
+			}
+		}
+		// Validate the tail while retaining the prefix for the parked-history check.
 		if trailingResults > len(input) {
 			return nil, errAeonContinuation
 		}
-		input = input[len(input)-trailingResults:]
-		for _, item := range input {
+		for _, item := range input[len(input)-trailingResults:] {
 			if !aeonOutputKind(gjson.GetBytes(item, "type").String()) {
 				return nil, errAeonContinuation
 			}
@@ -2460,7 +2509,7 @@ func (h *Handler) serveAeonMessages(c *gin.Context, rawBody []byte, model string
 			sendAnthropicError(c, usageLog.StatusCode, "api_error", usageLog.ErrorMessage)
 			return
 		}
-		payload, err := json.Marshal(buildAnthropicResponseFromCompleted(completed, model))
+		payload, err := json.Marshal(buildAnthropicCompletedMessage(completed, model, nil))
 		if err != nil {
 			usageLog.StatusCode = http.StatusInternalServerError
 			sendAnthropicError(c, usageLog.StatusCode, "api_error", "Unable to encode ASB answer")

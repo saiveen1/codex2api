@@ -267,8 +267,22 @@ func TestAeonToolOutputUsesSharedImageBudget(t *testing.T) {
 	if _, err := aeonLookupContinuation(owner, body(part("https://example.invalid/image.png"), `"text"`), 8, "cred"); err == nil || !strings.Contains(err.Error(), "inline base64") {
 		t.Fatalf("remote image was not rejected: %v", err)
 	}
-	if _, err := aeonLookupContinuation(owner, body(imagePart, imagePart+","+imagePart), 8, "cred"); err == nil || !strings.Contains(err.Error(), "ASB message size limit") {
-		t.Fatalf("media wire budget was not shared across answers: %v", err)
+	twoRPCs, err := aeonLookupContinuation(owner, body(imagePart, imagePart+","+imagePart), 8, "cred")
+	if err != nil {
+		t.Fatalf("independent RPCs were charged against a single wire budget: %v", err)
+	}
+	for _, answer := range twoRPCs.answers {
+		for _, value := range answer.values {
+			if value.(map[string]any)["inputImage"].(map[string]any)["imageUrl"] != url {
+				t.Fatal("resized an image in an answer that already fits")
+			}
+		}
+	}
+	twoRPCs.slot.release()
+	// Charge text and images together inside the actual tool-answer RPC.
+	mixed := body(imagePart, `"`+strings.Repeat("x", aeonInputMaxWire)+`",`+imagePart)
+	if _, err := aeonLookupContinuation(owner, mixed, 8, "cred"); !errors.Is(err, errAeonImageBudget) {
+		t.Fatalf("accepted an oversized mixed answer: %v", err)
 	}
 	r, err := aeonLookupContinuation(owner, body(imagePart, `"before",`+imagePart+`,"after"`), 8, "cred")
 	if err != nil {

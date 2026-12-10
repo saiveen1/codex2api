@@ -70,16 +70,8 @@ func aeonInputValues(body []byte) ([]any, error) {
 	if len(b.values) == 0 || (!b.hasText && b.images == 0) {
 		return nil, errors.New("aeon: request contains no usable input")
 	}
-	if b.images > 0 {
-		// Reject rather than silently dropping any image. Escaping may increase
-		// the size, but can never shrink it below the unescaped content size.
-		if b.imageBytes+b.textBytes > aeonInputMaxWire {
-			return nil, errors.New("aeon: image input exceeds ASB message size limit")
-		}
-		wire, err := json.Marshal(b.values)
-		if err != nil || len(wire) > aeonInputMaxWire {
-			return nil, errors.New("aeon: image input exceeds ASB message size limit")
-		}
+	if err := aeonFitImageValues(b.values, b.urls, "url", b.textBytes); err != nil {
+		return nil, err
 	}
 	return b.values, nil
 }
@@ -105,12 +97,13 @@ func aeonEachInput(array gjson.Result, label string, consume func(gjson.Result) 
 }
 
 type aeonInputBuilder struct {
-	values                []any
-	pending               strings.Builder
-	textBytes, imageBytes int
-	images, files         int
-	pixels                int64
-	hasText               bool
+	values        []any
+	pending       strings.Builder
+	textBytes     int
+	urls          []map[string]any
+	images, files int
+	pixels        int64
+	hasText       bool
 }
 
 func (b *aeonInputBuilder) text(text, sep string) {
@@ -236,13 +229,13 @@ func (t *aeonInputTurn) part(part gjson.Result) error {
 	}
 }
 
-func (t *aeonInputTurn) image(part gjson.Result) error {
-	b := t.b
+// Image decoding budgets apply across the incoming batch, before re-encoding.
+func (b *aeonInputBuilder) imageURL(part gjson.Result) (string, error) {
 	if b.images >= aeonInputMaxImages {
-		return errors.New("aeon: too many input images")
+		return "", errors.New("aeon: too many input images")
 	}
 	if part.Get("file_id").Type != gjson.Null {
-		return errors.New("aeon: image file IDs are unsupported; use inline image data")
+		return "", errors.New("aeon: image file IDs are unsupported; use inline image data")
 	}
 	var media, payload string
 	imageURL, source := part.Get("image_url"), part.Get("source")
@@ -260,44 +253,49 @@ func (t *aeonInputTurn) image(part gjson.Result) error {
 		var ok, encoded bool
 		media, _, payload, encoded, ok = aeonInputDataURL(imageURL.String())
 		if !ok || !encoded {
-			return errors.New("aeon: images require an inline base64 data URL; remote URLs and paths are unsupported")
+			return "", errors.New("aeon: images require an inline base64 data URL; remote URLs and paths are unsupported")
 		}
 	}
 	media = strings.ToLower(media)
 	switch media {
 	case "image/png", "image/jpeg", "image/webp":
 	default:
-		return errors.New("aeon: only PNG, JPEG and WebP images are supported")
+		return "", errors.New("aeon: only PNG, JPEG and WebP images are supported")
 	}
 	data, err := aeonInputBase64(payload, aeonInputMaxImage)
 	if err != nil {
-		return err
-	}
-	b.imageBytes += len("data:;base64,") + len(media) + base64.StdEncoding.EncodedLen(len(data))
-	if b.imageBytes+b.textBytes > aeonInputMaxWire {
-		return errors.New("aeon: image input exceeds ASB message size limit")
+		return "", err
 	}
 	cfg, format, err := image.DecodeConfig(bytes.NewReader(data))
 	if err != nil || "image/"+format != media || cfg.Width <= 0 || cfg.Height <= 0 || cfg.Width > 4096 || cfg.Height > 4096 {
-		return errors.New("aeon: invalid image, mismatched MIME type, or dimensions exceed limit")
+		return "", errors.New("aeon: invalid image, mismatched MIME type, or dimensions exceed limit")
 	}
 	pixels := int64(cfg.Width) * int64(cfg.Height)
 	if pixels > aeonInputMaxPixels/2 || b.pixels+pixels > aeonInputMaxPixels {
-		return errors.New("aeon: input exceeds image pixel limit")
+		return "", errors.New("aeon: input exceeds image pixel limit")
 	}
 	if _, _, err := image.Decode(bytes.NewReader(data)); err != nil {
-		return errors.New("aeon: corrupt image data")
+		return "", errors.New("aeon: corrupt image data")
+	}
+	b.images++
+	b.pixels += pixels
+	return "data:" + media + ";base64," + base64.StdEncoding.EncodeToString(data), nil
+}
+
+func (t *aeonInputTurn) image(part gjson.Result) error {
+	b := t.b
+	url, err := b.imageURL(part)
+	if err != nil {
+		return err
 	}
 	if t.first && t.label != "" {
 		b.text(t.label, "\n\n")
 	}
 	t.first = false
 	b.flush()
-	b.images++
-	b.pixels += pixels
-	b.values = append(b.values, map[string]any{"image": map[string]any{"image": map[string]any{
-		"url": "data:" + media + ";base64," + base64.StdEncoding.EncodeToString(data),
-	}}})
+	image := map[string]any{"url": url}
+	b.values = append(b.values, map[string]any{"image": map[string]any{"image": image}})
+	b.urls = append(b.urls, image)
 	return nil
 }
 

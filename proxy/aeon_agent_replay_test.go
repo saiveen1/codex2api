@@ -38,9 +38,12 @@ func TestAeonAgentReencodedSevenToolReplay(t *testing.T) {
 		}
 	}
 	user := `{"role":"user","content":[{"type":"input_text","text":"request"}]}`
+	policy := `{"role":"developer","content":"use the parked tool"}`
+	add(policy, false)
+	p.policyHistory.add(aeonDigestJSON(policy, true))
 	add(user, false)
 	add(`{"type":"message","id":"msg_resp_aeon_server","role":"assistant","status":"completed","content":[{"type":"output_text","text":"checking","annotations":[]}]}`, true)
-	items := []string{user, `{"type":"message","role":"assistant","content":[{"type":"output_text","text":"checking","annotations":[]}],"status":"completed","id":"msg_pi_1"}`}
+	items := []string{policy, user, `{"type":"message","role":"assistant","content":[{"type":"output_text","text":"checking","annotations":[]}],"status":"completed","id":"msg_pi_1"}`}
 	var outputs []string
 	for i := 0; i < 7; i++ {
 		id := fmt.Sprintf("call_aeon_%d", i)
@@ -59,17 +62,19 @@ func TestAeonAgentReencodedSevenToolReplay(t *testing.T) {
 	}
 	defer func() { aeonParkStore.Lock(); defer aeonParkStore.Unlock(); delete(aeonParkStore.entries, key) }()
 	body := `{"model":"m","input":[` + strings.Join(append(items, outputs...), ",") + `]}`
-	checkpoint := `{"role":"user","content":[{"type":"input_text","text":"The conversation history before this point was compacted into the following summary:\n\n<summary>\ncheckpoint\n</summary>"}]}`
+	checkpoint := `{"role":"user","content":[{"type":"input_text","text":"工具执行完毕，等待结果。"}]}`
 	compacted := strings.Replace(body, user, checkpoint, 1)
-	if account, err := aeonContinuationAccount(owner, []byte(compacted)); err != nil || account != p.account {
-		t.Fatalf("compacted prefix: account=%d err=%v", account, err)
+	for _, replay := range []string{body, compacted, strings.Replace(compacted, `"content":"use the parked tool"`, `"content":[{"type":"input_text","text":"use the parked tool"}]`, 1), strings.Replace(compacted, policy+",", "", 1), strings.Replace(compacted, checkpoint, `"Earlier context","More context"`, 1)} {
+		if account, err := aeonContinuationAccount(owner, []byte(replay)); err != nil || account != p.account {
+			t.Fatalf("replayed prefix: account=%d err=%v", account, err)
+		}
 	}
-	for _, bad := range []string{strings.Replace(compacted, "checking", "changed", 1), strings.Replace(body, "checking", "changed", 1), strings.Replace(body, `"name":"read"`, `"name":"write"`, 1), strings.Replace(body, `\"n\":0`, `\"n\":8`, 1)} {
+	for _, bad := range []string{strings.Replace(compacted, "use the parked tool", "changed policy", 1), strings.Replace(compacted, "checking", "changed", 1), strings.Replace(body, "checking", "changed", 1), strings.Replace(body, `"name":"read"`, `"name":"write"`, 1), strings.Replace(body, `\"n\":0`, `\"n\":8`, 1)} {
 		if _, e := aeonLookupContinuation(owner, []byte(bad), 7, "cred"); e == nil {
 			t.Fatal("altered history accepted")
 		}
 	}
-	r, e := aeonLookupContinuation(owner, []byte(body), 7, "cred")
+	r, e := aeonLookupContinuation(owner, []byte(compacted), 7, "cred")
 	if e != nil {
 		t.Fatal(e)
 	}

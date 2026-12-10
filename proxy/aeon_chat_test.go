@@ -231,7 +231,13 @@ func TestAeonChatHTTP(t *testing.T) {
 		t.Fatalf("non-streaming Chat tool call: %d %s", parked.Code, parked.Body)
 	}
 	continuation := fmt.Sprintf(`{"model":"gpt-6.2-sol","messages":[%s,%s,{"role":"tool","tool_call_id":%q,"content":[{"type":"text","text":"tool-result"},{"type":"image_url","image_url":{"url":%q}}]}],"tools":[%s]}`, user, message.Raw, call.Get("id").String(), imageURL, tool)
+	// Moving the original assistant text into an earlier message preserves
+	// the flattened item sequence, but changes the tool-bearing message.
+	split := strings.Replace(continuation, message.Raw,
+		`{"role":"assistant","content":[{"type":"output_text","text":"tool-answer","annotations":[]}]},`+
+			strings.Replace(message.Raw, `"tool-answer"`, "null", 1), 1)
 	for _, changed := range []string{
+		split,
 		strings.Replace(continuation, user, `{"role":"system","content":"changed"},`+user, 1),
 		strings.Replace(continuation, "tool-answer", "edited answer", 1),
 	} {
@@ -241,10 +247,7 @@ func TestAeonChatHTTP(t *testing.T) {
 		}
 	}
 	for _, key := range []string{other, owner} {
-		body := continuation
-		if key == other {
-			body = strings.Replace(body, user, `{"role":"user","content":"tool"}`, 1)
-		}
+		body := strings.Replace(continuation, user, `{"role":"user","content":"Earlier messages were condensed."}`, 1)
 		rec := chat(key, body)
 		if key == other {
 			if rec.Code != http.StatusBadRequest || gjson.Get(rec.Body.String(), "error.code").String() != "invalid_tool_continuation" || answers.Load() != 0 {

@@ -397,8 +397,8 @@ func TestAeonFileResolvedExpansionLimits(t *testing.T) {
 		id := putTestAeonFile(t, s, 1, "test.png", "image/png", payload)
 		parts = append(parts, fmt.Sprintf(`{"type":"input_image","file_id":%q}`, id))
 	}
-	if out, err := s.resolve(1, []byte(`{"input":[`+strings.Join(parts, ",")+`]}`)); err != errAeonFileExpansion || out != nil {
-		t.Fatalf("excess total inline bytes: got %v", err)
+	if out, err := s.resolve(1, []byte(`{"input":[`+strings.Join(parts, ",")+`]}`)); err != nil || len(out) <= aeonInputMaxWire {
+		t.Fatalf("image references must reach shared image sizing: %v", err)
 	}
 	prefix := `{"input":[` + parts[0] + `],"metadata":"`
 	suffix := `"}`

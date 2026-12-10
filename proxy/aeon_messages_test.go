@@ -172,7 +172,16 @@ func TestAeonMessagesTextImageAndUsage(t *testing.T) {
 }
 
 func TestAeonMessagesToolContinuation(t *testing.T) {
-	router, db, store, group, _ := newAeonMessagesTestRouter(t, 0)
+	for _, intro := range []string{"", "Checking now"} {
+		t.Run(fmt.Sprintf("assistantText=%t", intro != ""), func(t *testing.T) {
+			testAeonMessagesToolContinuation(t, intro)
+		})
+	}
+}
+
+func testAeonMessagesToolContinuation(t *testing.T, intro string) {
+	t.Helper()
+	router, db, store, group, owner := newAeonMessagesTestRouter(t, 0)
 	var adds, answers, attaches, otherAccountRPCs atomic.Int32
 	answered := make(chan struct{})
 	imageData := base64.StdEncoding.EncodeToString(aeonInputTestPNG(t, 127))
@@ -181,7 +190,7 @@ func TestAeonMessagesToolContinuation(t *testing.T) {
 		request := gjson.GetBytes(body, "request")
 		switch gjson.GetBytes(body, "method").String() {
 		case aeonMethodPrewarm:
-			if request.Get("dynamicTools.values.0.function.name").String() != "lookup" {
+			if request.Get("dynamicTools.values.0.function.name").String() != "Read" {
 				t.Errorf("missing client tool: %s", body)
 			}
 			fmt.Fprint(w, `{"thread":{"id":"messages-tool-thread"}}`)
@@ -192,7 +201,10 @@ func TestAeonMessagesToolContinuation(t *testing.T) {
 			w.Header().Set("Content-Type", "application/x-ndjson")
 			w.(http.Flusher).Flush()
 			if attaches.Add(1) == 1 {
-				fmt.Fprintln(w, `{"result":{"serverRequest":{"itemToolCall":{"id":{"string":"request-x"},"params":{"turnId":"turn-x","tool":"lookup","arguments":{"x":1}}}}}}`)
+				if intro != "" {
+					fmt.Fprintf(w, `{"result":{"notification":{"itemAgentMessageDelta":{"params":{"turnId":"turn-x","itemId":"intro","delta":%q}}}}}`+"\n", intro)
+				}
+				fmt.Fprintln(w, `{"result":{"serverRequest":{"itemToolCall":{"id":{"string":"request-x"},"params":{"turnId":"turn-x","tool":"Read","arguments":{"file_path":"/x","pages":""}}}}}}`)
 				return
 			}
 			select {
@@ -226,16 +238,60 @@ func TestAeonMessagesToolContinuation(t *testing.T) {
 	defer other.Close()
 	addAeonMessagesTestAccount(t, db, store, server.URL, group, true)
 
-	const prefix = `{"model":"gpt-6.2-sol","max_tokens":256,"tools":[{"name":"lookup","input_schema":{"type":"object"}}],"messages":[{"role":"user","content":"look it up"}`
+	const prefix = `{"model":"gpt-6.2-sol","system":"Use the lookup tool","max_tokens":256,"tools":[{"name":"Read","input_schema":{"type":"object"}}],"messages":[{"role":"user","content":"look it up"}`
 	first := postAeonMessagesTest(router, aeonMessagesTestKey, prefix+`]}`)
-	call := gjson.Get(first.Body.String(), "content.0")
-	if first.Code != http.StatusOK || gjson.Get(first.Body.String(), "stop_reason").String() != "tool_use" || call.Get("type").String() != "tool_use" || call.Get("name").String() != "lookup" || call.Get("input.x").Int() != 1 || !strings.HasPrefix(call.Get("id").String(), "call_aeon_") {
+	content := gjson.Get(first.Body.String(), "content")
+	if content.Get("0.text").Str != intro {
+		t.Fatalf("missing assistant text before tool use: %s", first.Body)
+	}
+	blocks := content.Array()
+	if len(blocks) == 0 {
+		t.Fatalf("missing content: %s", first.Body)
+	}
+	call := blocks[len(blocks)-1]
+	if first.Code != http.StatusOK || gjson.Get(first.Body.String(), "stop_reason").String() != "tool_use" || call.Get("type").String() != "tool_use" || call.Get("name").String() != "Read" || call.Get("input.file_path").Str != "/x" || call.Get("input.pages").Raw != `""` || !strings.HasPrefix(call.Get("id").String(), "call_aeon_") {
 		t.Fatalf("expected an Anthropic tool_use: %d %s", first.Code, first.Body)
 	}
 	addAeonMessagesTestAccount(t, db, store, other.URL, group, true)
-	follow := prefix + `,{"role":"assistant","content":[` + call.Raw + `]},{"role":"user","content":[` + fmt.Sprintf(`{"type":"tool_result","tool_use_id":%q,"is_error":true,"content":[{"type":"text","text":"client-result"},{"type":"image","source":{"type":"base64","media_type":"image/png","data":%q}}]}`, call.Get("id").String(), imageData) + `]}],"stream":true}`
+	follow := prefix + `,{"role":"assistant","content":` + content.Raw + `},{"role":"user","content":[` + fmt.Sprintf(`{"type":"tool_result","tool_use_id":%q,"is_error":true,"content":[{"type":"text","text":"client-result"},{"type":"image","source":{"type":"base64","media_type":"image/png","data":%q}}]}`, call.Get("id").String(), imageData) + `]}],"stream":true}`
 	if r := postAeonMessagesTest(router, aeonMessagesOtherKey, follow); r.Code != http.StatusBadRequest || answers.Load() != 0 {
 		t.Fatalf("tool reply crossed key boundary: %d %s", r.Code, r.Body)
+	}
+	changes := [][2]string{
+		{"Use the lookup tool", "Use different instructions"},
+		{`"role":"assistant","content":[`, `"role":"assistant","content":[{"type":"text","text":"Summary"},`},
+		{`"file_path":"/x"`, `"file_path":"/y"`},
+	}
+	if intro != "" {
+		changes = append(changes, [2]string{intro, "Checking later"}, [2]string{blocks[0].Raw + ",", blocks[0].Raw + `]},{"role":"assistant","content":[`})
+	}
+	for _, change := range changes {
+		changed := strings.Replace(follow, change[0], change[1], 1)
+		if changed == follow {
+			t.Fatalf("fixture lacks %q", change[0])
+		}
+		if r := postAeonMessagesTest(router, aeonMessagesTestKey, changed); r.Code != http.StatusBadRequest || answers.Load() != 0 {
+			t.Fatalf("changed replay %q: %d %s", change[0], r.Code, r.Body)
+		}
+	}
+	bare := `{"model":"gpt-6.2-sol","messages":[` + gjson.Get(follow, "messages.2").Raw + `]}`
+	body, err := prepareAeonMessages([]byte(bare), "gpt-6.2-sol")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if account, err := aeonContinuationAccount(owner, body); err != nil || account == 0 {
+		t.Fatalf("bare result did not resolve the parked turn: account=%d err=%v", account, err)
+	}
+	for _, system := range []string{"Use the lookup tool", "Changed policy"} {
+		withPolicy := strings.Replace(bare, `"messages":`, `"system":"`+system+`","messages":`, 1)
+		body, err := prepareAeonMessages([]byte(withPolicy), "gpt-6.2-sol")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = aeonContinuationAccount(owner, body)
+		if (err == nil) != (system == "Use the lookup tool") {
+			t.Fatalf("bare result with system %q: %v", system, err)
+		}
 	}
 	mixed := strings.Replace(follow, `]}],"stream":true}`, `,{"type":"text","text":"new prompt"}]}],"stream":true}`, 1)
 	if r := postAeonMessagesTest(router, aeonMessagesTestKey, mixed); r.Code != http.StatusBadRequest || answers.Load() != 0 {
@@ -245,9 +301,12 @@ func TestAeonMessagesToolContinuation(t *testing.T) {
 	if r := postAeonMessagesTest(router, aeonMessagesTestKey, badFlag); r.Code != http.StatusBadRequest || answers.Load() != 0 {
 		t.Fatalf("non-boolean tool error flag was accepted: %d %s", r.Code, r.Body)
 	}
-	disabled := strings.Replace(follow, `"tools":[{"name":"lookup","input_schema":{"type":"object"}}]`, `"tool_choice":{"type":"none","disable_parallel_tool_use":true}`, 1)
+	disabled := strings.Replace(follow, `"tools":[{"name":"Read","input_schema":{"type":"object"}}]`, `"tool_choice":{"type":"none","disable_parallel_tool_use":true}`, 1)
 	if r := postAeonMessagesTest(router, aeonMessagesTestKey, disabled); r.Code != http.StatusBadRequest || answers.Load() != 0 {
 		t.Fatalf("inherited client tools silently ignored tool controls: %d %s", r.Code, r.Body)
+	}
+	if intro == "" {
+		follow = strings.Replace(follow, `{"role":"assistant","content":[`, `{"role":"assistant","content":"Summary"},{"role":"assistant","content":[`, 1)
 	}
 	if r := postAeonMessagesTest(router, aeonMessagesTestKey, follow); r.Code != http.StatusOK || !strings.Contains(r.Body.String(), `"text":"finished"`) || !strings.Contains(r.Body.String(), "event: message_stop") {
 		t.Fatalf("failed tool continuation: %d %s", r.Code, r.Body)

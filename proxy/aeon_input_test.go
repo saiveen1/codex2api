@@ -3,11 +3,15 @@ package proxy
 import (
 	"bytes"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"hash/crc32"
 	"image"
 	"image/color"
+	"image/jpeg"
 	"image/png"
+	"math/rand"
 	"strings"
 	"testing"
 )
@@ -49,6 +53,72 @@ func TestAeonInputValuesImageWire(t *testing.T) {
 		{"type":"image","source":{"type":"base64","media_type":"image/png","data":%q}},
 		{"type":"input_text","text":"last"}]}]}`, red, blueBase64),
 		fmt.Sprintf(`[{"text":{"text":"rules\n\nfirst"}},{"image":{"image":{"url":%q}}},{"text":{"text":"between"}},{"image":{"image":{"url":%q}}},{"text":{"text":"last"}}]`, red, blue))
+}
+
+func TestAeonLargeImageReplayPreservesLatestImageAndText(t *testing.T) {
+	img := image.NewGray(image.Rect(0, 0, 900, 900))
+	_, _ = rand.New(rand.NewSource(41)).Read(img.Pix)
+	var pngBytes bytes.Buffer
+	if err := png.Encode(&pngBytes, img); err != nil {
+		t.Fatal(err)
+	}
+	url := "data:image/png;base64," + base64.StdEncoding.EncodeToString(pngBytes.Bytes())
+	part := fmt.Sprintf(`{"type":"input_image","image_url":%q}`, url)
+	text := strings.Repeat("a", aeonInputMaxWire-2*len(url)+4096)
+	body := fmt.Sprintf(`{"input":[%s,{"role":"user","content":%q},%s]}`, part, text, part)
+	values, err := aeonInputValues([]byte(body))
+	if err != nil || len(values) != 3 {
+		t.Fatalf("expected both images and text: %v", err)
+	}
+	wire, err := json.Marshal(values)
+	if err != nil || len(wire) > aeonInputMaxWire {
+		t.Fatal("adapted input exceeds the limit")
+	}
+	imageURL := func(i int) string {
+		return values[i].(map[string]any)["image"].(map[string]any)["image"].(map[string]any)["url"].(string)
+	}
+	if imageURL(2) != url || values[1].(map[string]any)["text"].(map[string]any)["text"] != text {
+		t.Fatal("latest screenshot or original text changed")
+	}
+	first, err := base64.StdEncoding.DecodeString(strings.SplitN(imageURL(0), ",", 2)[1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoded, _, err := image.Decode(bytes.NewReader(first))
+	if err != nil || decoded.Bounds() != img.Bounds() {
+		t.Fatal("historical image did not retain its resolution")
+	}
+}
+
+func TestAeonReplayFitsAroundPreservedImageMetadata(t *testing.T) {
+	im := image.NewGray(image.Rect(0, 0, 1000, 1000))
+	_, _ = rand.New(rand.NewSource(42)).Read(im.Pix)
+	var p, j bytes.Buffer
+	if err := png.Encode(&p, im); err != nil {
+		t.Fatal(err)
+	}
+	if err := jpeg.Encode(&j, im, &jpeg.Options{Quality: 85}); err != nil {
+		t.Fatal(err)
+	}
+	// Insert a real PNG comment before IEND and an APP1 Exif marker after SOI.
+	comment := []byte("tEXtComment\x00acTL eXIf")
+	chunk := binary.BigEndian.AppendUint32(nil, uint32(len(comment)-4))
+	chunk = append(chunk, comment...)
+	chunk = binary.BigEndian.AppendUint32(chunk, crc32.ChecksumIEEE(comment))
+	pngData := bytes.Join([][]byte{p.Bytes()[:p.Len()-12], chunk, p.Bytes()[p.Len()-12:]}, nil)
+	jpegData := bytes.Join([][]byte{j.Bytes()[:2], []byte("\xff\xe1\x00\x08Exif\x00\x00"), j.Bytes()[2:]}, nil)
+	original := "data:image/jpeg;base64," + base64.StdEncoding.EncodeToString(jpegData)
+	history := "data:image/png;base64," + base64.StdEncoding.EncodeToString(pngData)
+	text := strings.Repeat("x", aeonInputMaxWire-len(original)-(120<<10))
+	body := fmt.Sprintf(`{"input":[{"type":"input_image","image_url":%q},%q,{"type":"input_image","image_url":%q}]}`, history, text, original)
+	values, err := aeonInputValues([]byte(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wire, err := json.Marshal(values)
+	if err != nil || len(wire) > aeonInputMaxWire || !bytes.Contains(wire, []byte(original)) {
+		t.Fatal("expected a fitting replay with the Exif image intact")
+	}
 }
 
 func TestAeonInputValuesFileWire(t *testing.T) {

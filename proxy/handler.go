@@ -7954,6 +7954,7 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 			asb["tools"] = tools
 		}
 		input := make([]any, 0, len(messages))
+		var toolMessageItems int
 		calls := make(map[string]string)
 		for _, msg := range messages {
 			role, content := msg.Get("role").String(), msg.Get("content")
@@ -7977,6 +7978,7 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 				writeOpenAICodedError(c, http.StatusBadRequest, "invalid_request", "Invalid ASB Chat tool message")
 				return
 			}
+			messageStart := len(input)
 			if toolCalls.Get("#").Int() > 0 && content.Type == gjson.String {
 				// Chat projects ASB's output_text item as a plain string.
 				// Reconstruct that item so the shared history check sees the echo.
@@ -8021,11 +8023,15 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 					}
 				}
 				input = append(input, items...)
+				toolMessageItems = len(input) - messageStart
 			}
 		}
 		if len(calls) > 0 {
 			writeOpenAICodedError(c, http.StatusBadRequest, "invalid_tool_continuation", "ASB needs all outstanding tool outputs")
 			return
+		}
+		if toolMessageItems > 0 && messages[len(messages)-1].Get("role").Str == "tool" {
+			asb[aeonAssistantItemsField] = toolMessageItems
 		}
 		asb["input"] = input
 		upstreamBody, err := json.Marshal(asb)

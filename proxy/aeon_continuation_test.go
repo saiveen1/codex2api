@@ -161,7 +161,9 @@ func TestAeonParkedTurnRoundTrip(t *testing.T) {
 	// A client refreshes its inventory between execution and delivery: drop
 	// one tool, keep lookup with a new description, and advertise a new tool.
 	body := []byte(fmt.Sprintf(`{"previous_response_id":%q,"tools":[{"type":"function","name":"lookup","description":"updated"},{"type":"function","name":"next_turn_only"}],"input":[%s,%s]}`, gjson.GetBytes(park, "id").String(), strings.Join(prefix, ","), outputs))
-	post([]byte(strings.Replace(string(body), `"prior"`, `"edited"`, 1)), 400)
+	if _, err := aeonContinuationAccount(73, []byte(strings.Replace(string(body), `"prior"`, `"edited"`, 1))); err != nil {
+		t.Fatalf("ordinary conversation may be summarized: %v", err)
+	}
 	post([]byte(strings.Replace(string(body), `"name":"functions"`, `"name":"other"`, 1)), 400)
 	post(body, http.StatusBadGateway)
 	if answers.Load() != 0 || attaches.Load() != 2 {
@@ -179,7 +181,15 @@ func TestAeonParkedTurnRoundTrip(t *testing.T) {
 		t.Fatalf("lost suffix at second park: %s", secondPark)
 	}
 	lastBody := []byte(fmt.Sprintf(`{"previous_response_id":%q,"input":[{"type":"function_call_output","call_id":%q,"output":"ok"}]}`, gjson.GetBytes(secondPark, "id").String(), gjson.GetBytes(secondPark, "output.1.call_id").String()))
-	completed := post(lastBody, 200)
+	replay := func(parked []byte) []byte {
+		var items []string
+		for _, item := range gjson.GetBytes(parked, "output").Array() {
+			items = append(items, item.Raw)
+		}
+		return []byte(strings.Replace(string(lastBody), `"input":[`, `"input":["Résumé",`+strings.Join(items, ",")+",", 1))
+	}
+	post(replay(park), 400)
+	completed := post(replay(secondPark), 200)
 	if gjson.GetBytes(completed, "usage.total_tokens").Int() != 52 {
 		t.Fatalf("lost or duplicate usage on reattach: %s", completed)
 	}

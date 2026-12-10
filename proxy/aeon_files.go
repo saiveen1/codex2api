@@ -499,34 +499,29 @@ func (s *aeonFileStore) resolve(owner int64, body []byte) ([]byte, error) {
 		return nil, err
 	}
 
-	// Images stay encoded on the ASB wire; text files do not. All rewritten
-	// attachments still have to fit the shared request-body budget.
-	var imageBytes int
-	for i, f := range stored {
-		if refs[i].image != strings.HasPrefix(f.media, "image/") {
-			return nil, errors.New("aeon: use input_image for uploaded images and input_file for uploaded text or source code")
-		}
-		if refs[i].image {
-			imageBytes += len(f.media) + len("data:;base64,") + base64.StdEncoding.EncodedLen(len(f.data))
-			if imageBytes > aeonInputMaxWire {
-				return nil, errAeonFileExpansion
-			}
-		}
-	}
+	// Account for each expansion before allocating the encoded image. Image
+	// fitting happens after all inline and uploaded parts have been assembled.
 	parts := make([][]byte, len(refs))
 	end, outputSize := 0, len(body)
 	for i, ref := range refs {
+		f := stored[i]
+		if ref.image != strings.HasPrefix(f.media, "image/") {
+			return nil, errors.New("aeon: use input_image for uploaded images and input_file for uploaded text or source code")
+		}
 		start := ref.part.Index
 		partEnd := start + len(ref.part.Raw)
 		if start < end || partEnd > len(body) || string(body[start:partEnd]) != ref.part.Raw {
 			return nil, errors.New("aeon: could not locate attachment in input JSON")
 		}
-		parts[i] = ref.inline(stored[i])
+		if outputSize-len(ref.part.Raw)+base64.StdEncoding.EncodedLen(len(f.data)) > security.MaxRequestBodySize {
+			return nil, errAeonFileExpansion
+		}
+		parts[i] = ref.inline(f)
 		outputSize += len(parts[i]) - len(ref.part.Raw)
+		if outputSize > security.MaxRequestBodySize {
+			return nil, errAeonFileExpansion
+		}
 		end = partEnd
-	}
-	if outputSize > security.MaxRequestBodySize {
-		return nil, errAeonFileExpansion
 	}
 	out := make([]byte, 0, outputSize)
 	end = 0

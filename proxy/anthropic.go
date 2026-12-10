@@ -396,14 +396,14 @@ func shouldUseCodexPriorityForAnthropicSpeed(speed string) bool {
 // TranslateAnthropicToCodexWithModels 将 Anthropic Messages 请求转换为 Codex Responses 格式
 // 返回: (codex 请求体, 原始 Anthropic model 名, error)
 func TranslateAnthropicToCodexWithModels(rawJSON []byte, modelMappingJSON string, supportedModels []string) ([]byte, string, error) {
-	return translateAnthropicToResponses(rawJSON, modelMappingJSON, supportedModels, false, nil)
+	return translateAnthropicToResponses(rawJSON, modelMappingJSON, supportedModels, false, nil, false)
 }
 
 // translateAnthropicToCodexForRoute 与 TranslateAnthropicToCodexWithModels 相同，
 // 但模型解析使用请求级的 servedDirectly 判定（见 resolveAnthropicModelForRoute），
 // 使翻译体里的 model 与选号时的路由模型一致。
 func translateAnthropicToCodexForRoute(rawJSON []byte, modelMappingJSON string, supportedModels []string, servedDirectly func(string) bool) ([]byte, string, error) {
-	return translateAnthropicToResponses(rawJSON, modelMappingJSON, supportedModels, false, servedDirectly)
+	return translateAnthropicToResponses(rawJSON, modelMappingJSON, supportedModels, false, servedDirectly, false)
 }
 
 // TranslateAnthropicToResponsesForGrok converts Messages into a canonical
@@ -411,10 +411,10 @@ func translateAnthropicToCodexForRoute(rawJSON []byte, modelMappingJSON string, 
 // Responses can represent. The existing Codex converter intentionally omits
 // these controls because the Codex endpoint rejects them.
 func TranslateAnthropicToResponsesForGrok(rawJSON []byte, modelMappingJSON string, supportedModels []string) ([]byte, string, error) {
-	return translateAnthropicToResponses(rawJSON, modelMappingJSON, supportedModels, true, nil)
+	return translateAnthropicToResponses(rawJSON, modelMappingJSON, supportedModels, true, nil, false)
 }
 
-func translateAnthropicToResponses(rawJSON []byte, modelMappingJSON string, supportedModels []string, preserveControls bool, servedDirectly func(string) bool) ([]byte, string, error) {
+func translateAnthropicToResponses(rawJSON []byte, modelMappingJSON string, supportedModels []string, preserveControls bool, servedDirectly func(string) bool, parkedResultsOnly bool) ([]byte, string, error) {
 	var req anthropicRequest
 	if err := json.Unmarshal(rawJSON, &req); err != nil {
 		return nil, "", fmt.Errorf("parse anthropic request: %w", err)
@@ -432,7 +432,7 @@ func translateAnthropicToResponses(rawJSON []byte, modelMappingJSON string, supp
 		}
 		req.Tools = tools
 	}
-	if err := validateAnthropicToolReferences(req.Messages); err != nil {
+	if err := validateAnthropicToolReferences(req.Messages, parkedResultsOnly); err != nil {
 		return nil, originalModel, err
 	}
 
@@ -598,7 +598,7 @@ func anthropicOutputFormatToResponses(config *anthropicOutputConfig) (map[string
 // validateAnthropicToolReferences rejects request semantics that cannot be
 // represented safely in Responses. A detached tool_result must not be silently
 // converted into ordinary user text because doing so changes tool causality.
-func validateAnthropicToolReferences(messages []anthropicMessage) error {
+func validateAnthropicToolReferences(messages []anthropicMessage, parkedResultsOnly bool) error {
 	known := make(map[string]struct{})
 	for messageIndex, message := range messages {
 		blocks := parseAnthropicContent(message.Content)
@@ -615,7 +615,8 @@ func validateAnthropicToolReferences(messages []anthropicMessage) error {
 				if id == "" {
 					return fmt.Errorf("messages[%d].content[%d] tool_result requires tool_use_id", messageIndex, blockIndex)
 				}
-				if _, ok := known[id]; !ok {
+				// ASB verifies a result-only request against its parked batch.
+				if _, ok := known[id]; !ok && !parkedResultsOnly {
 					return fmt.Errorf("messages[%d].content[%d] orphan tool_result for tool_use_id %q", messageIndex, blockIndex, id)
 				}
 			}
@@ -2025,6 +2026,11 @@ func anthropicServerToolUseBlock(item gjson.Result, callID string, queries []str
 
 // buildAnthropicResponseFromCompleted 从 response.completed 事件构建完整的 Anthropic 响应
 func buildAnthropicResponseFromCompleted(completedData []byte, model string) *anthropicResponse {
+	return buildAnthropicCompletedMessage(completedData, model, sanitizeToolInputJSON)
+}
+
+// A parked ASB call must expose the same arguments that its continuation verifies.
+func buildAnthropicCompletedMessage(completedData []byte, model string, formatToolInput func(string, string) string) *anthropicResponse {
 	responseID := "msg_" + uuid.New().String()[:24]
 
 	resp := &anthropicResponse{
@@ -2112,9 +2118,10 @@ func buildAnthropicResponseFromCompleted(completedData []byte, model string) *an
 				}
 				callID = anthropicCustomToolID(id, item.Get("namespace").String())
 			}
-			if cleaned := sanitizeToolInputJSON(name, args); cleaned != "" {
-				args = cleaned
-			} else {
+			if formatToolInput != nil {
+				args = formatToolInput(name, args)
+			}
+			if args == "" {
 				args = "{}"
 			}
 			content = append(content, anthropicContentBlock{

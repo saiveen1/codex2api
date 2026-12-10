@@ -31,7 +31,7 @@ type parkedSnapshot struct {
 	Instructions                                               aeonDigest
 	Completed                                                  map[aeonDigest]bool
 	Tools                                                      map[string]toolSnapshot
-	History, Last                                              prefixSnapshot
+	History, Last, Policy                                      prefixSnapshot
 	Calls                                                      []callSnapshot
 	Seen                                                       map[string]bool
 	UsageSeen                                                  map[aeonDigest]bool
@@ -87,6 +87,7 @@ func (s *strictSnapshot) restore() *aeonStrictSchema {
 }
 func snapshotPark(p *aeonParked) parkedSnapshot {
 	v := parkedSnapshot{Ephemeral: p.ephemeral, Owner: p.owner, Account: p.account, Thread: p.thread, Turn: p.turn, Model: p.model, Effort: p.effort, Requested: p.requestedServiceTier, Actual: p.actualServiceTier, Credential: p.credential, Instructions: p.instructions, Completed: p.completedTurns, Seen: p.seenRequests, Expires: p.expires, History: prefixSnapshot{p.history.count, p.history.sum}, Last: prefixSnapshot{p.lastOutput.count, p.lastOutput.sum}}
+	v.Policy = prefixSnapshot{p.policyHistory.count, p.policyHistory.sum}
 	if p.readRetry != nil {
 		v.ReadRetry = &readRetrySnapshot{prefixSnapshot{p.readRetry.count, p.readRetry.sum}, p.unpublishedUsage, p.expires, p.repliesStarted, true}
 		// Older readers must discard this handle instead of submitting its calls.
@@ -141,6 +142,7 @@ func (v parkedSnapshot) expiry() time.Time {
 
 func (v parkedSnapshot) restore() *aeonParked {
 	p := &aeonParked{ephemeral: v.Ephemeral, owner: v.Owner, account: v.Account, thread: v.Thread, turn: v.Turn, model: v.Model, effort: v.Effort, requestedServiceTier: v.Requested, actualServiceTier: v.Actual, credential: v.Credential, instructions: v.Instructions, completedTurns: v.Completed, seenRequests: v.Seen, usageSeen: v.UsageSeen, expires: v.expiry(), history: aeonHistoryDigest{v.History.Count, v.History.Digest}, lastOutput: aeonHistoryDigest{v.Last.Count, v.Last.Digest}}
+	p.policyHistory = aeonHistoryDigest{v.Policy.Count, v.Policy.Digest}
 	if retry := v.ReadRetry; retry != nil {
 		p.readRetry = &aeonHistoryDigest{retry.Outputs.Count, retry.Outputs.Digest}
 		p.unpublishedUsage = retry.Usage

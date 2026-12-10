@@ -114,25 +114,25 @@ func (p aeonTextPrefix) suffix(id string, full []byte, snapshot bool) ([]byte, e
 }
 
 type aeonParked struct {
-	owner, account              int64
-	thread, turn, model, effort string
-	requestedServiceTier        string
-	actualServiceTier           string
-	credential                  string // one-way fingerprint, never the token
-	instructions                aeonDigest
-	ephemeral                   bool // Prewarm supplied the live thread ID
-	completedTurns              map[aeonDigest]bool
-	kinds                       map[string]aeonToolKind
-	history, lastOutput         aeonHistoryDigest
-	readRetry                   *aeonHistoryDigest // binds a retry to the validated batch
-	repliesStarted              int                // prefix handed to transport, including uncertain deliveries
-	unpublishedUsage            map[string]any
-	calls                       []aeonPendingCall
-	seenRequests                map[string]bool
-	late                        *aeonReceipt
-	usageSeen                   map[aeonDigest]bool
-	seenText                    map[aeonDigest]aeonTextPrefix
-	expires                     time.Time
+	owner, account                     int64
+	thread, turn, model, effort        string
+	requestedServiceTier               string
+	actualServiceTier                  string
+	credential                         string // one-way fingerprint, never the token
+	instructions                       aeonDigest
+	ephemeral                          bool // Prewarm supplied the live thread ID
+	completedTurns                     map[aeonDigest]bool
+	kinds                              map[string]aeonToolKind
+	history, lastOutput, policyHistory aeonHistoryDigest
+	readRetry                          *aeonHistoryDigest // binds a retry to the validated batch
+	repliesStarted                     int                // prefix handed to transport, including uncertain deliveries
+	unpublishedUsage                   map[string]any
+	calls                              []aeonPendingCall
+	seenRequests                       map[string]bool
+	late                               *aeonReceipt
+	usageSeen                          map[aeonDigest]bool
+	seenText                           map[aeonDigest]aeonTextPrefix
+	expires                            time.Time
 }
 
 type aeonAnswer struct {
@@ -491,45 +491,16 @@ func aeonOutputKind(t string) bool {
 	return t == "function_call_output" || t == "custom_tool_call_output"
 }
 
-// Validate all images in the submitted batch together so image/pixel budgets
-// cannot be reset by splitting a tool result across calls. No remote fetch.
-type aeonAnswerImages struct {
-	parts []json.RawMessage
-	slots []map[string]any
-}
-
-func (images *aeonAnswerImages) validate() error {
-	if len(images.parts) == 0 {
-		return nil
-	}
-	body, err := json.Marshal(map[string]any{"input": images.parts})
-	if err != nil {
-		return err
-	}
-	values, err := aeonInputValues(body)
-	if err != nil {
-		return err
-	}
-	if len(values) != len(images.slots) {
-		return errors.New("invalid validated ASB tool images")
-	}
-	for i, v := range values {
-		item, _ := v.(map[string]any)
-		outer, _ := item["image"].(map[string]any)
-		inner, _ := outer["image"].(map[string]any)
-		url, _ := inner["url"].(string)
-		if !strings.HasPrefix(url, "data:image/") {
-			return errors.New("invalid validated ASB tool image")
-		}
-		images.slots[i]["imageUrl"] = url
-	}
-	return nil
-}
-
-func aeonAnswerValues(output gjson.Result, images *aeonAnswerImages) ([]any, error) {
+// Count decoded images across the batch. Each answer is sent in a separate RPC.
+func aeonAnswerValues(output gjson.Result, images *aeonInputBuilder) ([]any, error) {
 	// Text uses the request body limit, while media is validated across all
 	// answers below using the ordinary ASB image limits.
-	text := func(s string) any { return map[string]any{"inputText": map[string]any{"text": s}} }
+	textBytes := 0
+	var urls []map[string]any
+	text := func(s string) any {
+		textBytes += len(s)
+		return map[string]any{"inputText": map[string]any{"text": s}}
+	}
 	if output.Type == gjson.String {
 		return []any{text(output.String())}, nil
 	}
@@ -556,19 +527,22 @@ func aeonAnswerValues(output gjson.Result, images *aeonAnswerImages) ([]any, err
 			}
 			out = append(out, text(part.Get("text").String()))
 		case "input_image":
-			if len(images.parts) >= aeonInputMaxImages {
-				return nil, errors.New("too many ASB tool output images")
-			}
 			if !aeonOnlyFields(part, "type", "image_url", "file_id", "detail") {
 				return nil, errors.New("unsupported ASB tool image fields")
 			}
-			image := map[string]any{}
-			images.parts = append(images.parts, json.RawMessage(part.Raw))
-			images.slots = append(images.slots, image)
+			url, err := images.imageURL(part)
+			if err != nil {
+				return nil, err
+			}
+			image := map[string]any{"imageUrl": url}
+			urls = append(urls, image)
 			out = append(out, map[string]any{"inputImage": image})
 		default:
 			return nil, fmt.Errorf("unsupported ASB tool output content type: %.64s", typ)
 		}
+	}
+	if err := aeonFitImageValues(out, urls, "imageUrl", textBytes); err != nil {
+		return nil, err
 	}
 	return out, nil
 }
@@ -675,6 +649,11 @@ func aeonLookupContinuationForTier(owner int64, body []byte, claimAccount int64,
 	if value := root.Get("reasoning.effort"); value.Type != gjson.Null && aeonNormalizeEffort(value.Str) != p.effort {
 		return nil, errors.New("ASB tool continuation cannot change the effort of an already admitted turn")
 	}
+	// Chat and Messages flatten a single assistant turn into several Responses
+	// items. Keep that original boundary in both the claim and delivery key.
+	if n := root.Get(aeonAssistantItemsField).Int(); n > 0 && n != int64(p.lastOutput.count) {
+		return nil, errAeonContinuation
+	}
 	cut := len(items) - len(p.calls)
 	if cut > 0 && !aeonMatchesReplayPrefix(items[:cut], p) {
 		return nil, errors.New("ASB continuation history does not match the parked turn")
@@ -685,7 +664,7 @@ func aeonLookupContinuationForTier(owner int64, body []byte, claimAccount int64,
 	}
 	r := &aeonResume{park: p.withToolInventory(plan, root.Get("tools").Exists())}
 	byID := make(map[string]aeonAnswer, len(p.calls))
-	var images aeonAnswerImages
+	var images aeonInputBuilder
 	for _, it := range items[cut:] {
 		typ := it.Get("type").String()
 		callID := it.Get("call_id")
@@ -711,9 +690,6 @@ func aeonLookupContinuationForTier(owner int64, body []byte, claimAccount int64,
 			return nil, errAeonContinuation
 		}
 		r.answers = append(r.answers, a)
-	}
-	if err := images.validate(); err != nil {
-		return nil, err
 	}
 	aeonParkStore.Lock()
 	defer aeonParkStore.Unlock()
