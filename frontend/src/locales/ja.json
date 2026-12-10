@@ -1361,6 +1361,7 @@
     "usageRange7d": "7日間",
     "usageRange30d": "30日間",
     "usageRange90d": "90日間",
+    "usageChannelLabel": "チャネル",
     "usageRangeAll": "すべて",
     "usageViewLogs": "ログを表示",
     "usageTrend": "コスト推移",

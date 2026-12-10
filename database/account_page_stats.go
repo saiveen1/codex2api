@@ -2,6 +2,7 @@ package database
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"sort"
 	"strings"
@@ -183,6 +184,33 @@ func (db *DB) attachSuccessModelCounts(ctx context.Context, result map[int64]*Ac
 // Match the billing-tier precedence used by usage log filters and hourly stats.
 const accountFastTierPredicate = `LOWER(COALESCE(NULLIF(billing_service_tier, ''), service_tier, '')) IN ('fast', 'priority', 'ultrafast')`
 
+// Empty legacy usage rows predate the channel column and belonged to Codex.
+const accountUsageChannelSQL = "COALESCE(NULLIF(usage_logs.channel, ''), 'codex')"
+
+func collectAccountChannelUsage(rows *sql.Rows, result map[int64]*AccountTimeRangeUsage) error {
+	for rows.Next() {
+		var id int64
+		var channel string
+		var usage AccountChannelUsage
+		var fast float64
+		if err := rows.Scan(&id, &channel, &usage.Requests, &usage.Tokens, &usage.AccountBilled, &usage.UserBilled, &fast); err != nil {
+			return err
+		}
+		total := result[id]
+		if total == nil {
+			total = &AccountTimeRangeUsage{AccountID: id, ByChannel: make(map[string]AccountChannelUsage)}
+			result[id] = total
+		}
+		total.ByChannel[channel] = usage
+		total.Requests += usage.Requests
+		total.Tokens += usage.Tokens
+		total.AccountBilled += usage.AccountBilled
+		total.UserBilled += usage.UserBilled
+		total.FastBilled += fast
+	}
+	return rows.Err()
+}
+
 // GetAccountUsageWindowsByIDs computes the list-page usage fields without a
 // global seven-day GROUP BY.
 func (db *DB) GetAccountUsageWindowsByIDs(ctx context.Context, ids []int64, shortSince, longSince time.Time) (map[int64]*AccountTimeRangeUsage, map[int64]*AccountTimeRangeUsage, error) {
@@ -241,24 +269,20 @@ func (db *DB) GetAccountUsageSinceByIDs(ctx context.Context, ids []int64, since 
 	}
 	args := []interface{}{db.timeArg(since)}
 	idFilter := db.appendAccountIDFilter(&args, ids)
-	query := fmt.Sprintf(`SELECT account_id,
-		COUNT(*), COALESCE(SUM(total_tokens), 0), COALESCE(SUM(account_billed), 0), COALESCE(SUM(user_billed), 0)
+	query := fmt.Sprintf(`SELECT account_id, `+accountUsageChannelSQL+`,
+		COUNT(*), COALESCE(SUM(total_tokens), 0), COALESCE(SUM(account_billed), 0), COALESCE(SUM(user_billed), 0), 0
 		FROM usage_logs
 		WHERE created_at >= $1 AND status_code <> 499 AND %s AND %s AND %s
-		GROUP BY account_id`, db.nonRetryUsageLogPredicate(), db.currentAccountUsageGenerationPredicate(), idFilter)
+		GROUP BY account_id, `+accountUsageChannelSQL, db.nonRetryUsageLogPredicate(), db.currentAccountUsageGenerationPredicate(), idFilter)
 	rows, err := db.conn.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	for rows.Next() {
-		usage := &AccountTimeRangeUsage{}
-		if err := rows.Scan(&usage.AccountID, &usage.Requests, &usage.Tokens, &usage.AccountBilled, &usage.UserBilled); err != nil {
-			return nil, err
-		}
-		result[usage.AccountID] = usage
+	if err := collectAccountChannelUsage(rows, result); err != nil {
+		return nil, err
 	}
-	return result, rows.Err()
+	return result, nil
 }
 
 // GetAccountModelCountsSinceByIDs 按模型拆分指定账号在 since 之后的请求数、成功数与平均首字时长。
@@ -356,7 +380,7 @@ func (db *DB) getAccountUsageSinceWindowsChunk(ctx context.Context, ids []int64,
 	WITH usage_windows(account_id, since_at) AS (
 		VALUES %s
 	)
-	SELECT usage_windows.account_id,
+	SELECT usage_windows.account_id, `+accountUsageChannelSQL+`,
 		COUNT(*),
 		COALESCE(SUM(usage_logs.total_tokens), 0),
 		COALESCE(SUM(usage_logs.account_billed), 0),
@@ -370,7 +394,7 @@ func (db *DB) getAccountUsageSinceWindowsChunk(ctx context.Context, ids []int64,
 		AND %s
 		AND %s
 		AND %s
-	GROUP BY usage_windows.account_id
+	GROUP BY usage_windows.account_id, `+accountUsageChannelSQL+`
 	`, strings.Join(values, ","), accountFastTierPredicate, db.nonRetryUsageLogPredicate(), db.currentAccountUsageGenerationPredicate(), db.endUserUsageLogPredicate())
 
 	rows, err := db.conn.QueryContext(ctx, query, args...)
@@ -379,14 +403,7 @@ func (db *DB) getAccountUsageSinceWindowsChunk(ctx context.Context, ids []int64,
 	}
 	defer rows.Close()
 
-	for rows.Next() {
-		usage := &AccountTimeRangeUsage{}
-		if err := rows.Scan(&usage.AccountID, &usage.Requests, &usage.Tokens, &usage.AccountBilled, &usage.UserBilled, &usage.FastBilled); err != nil {
-			return err
-		}
-		result[usage.AccountID] = usage
-	}
-	return rows.Err()
+	return collectAccountChannelUsage(rows, result)
 }
 
 func positiveUniqueIDs(ids []int64) []int64 {

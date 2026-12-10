@@ -1347,8 +1347,9 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(Array.isArray(target) ? { ids: target } : { selector: target }),
     }),
-  getAccountUsage: (id: number, days?: number) => {
+  getAccountUsage: (id: number, days?: number, channel?: 'codex' | 'aeon' | '') => {
     const search = new URLSearchParams()
+    if (channel) search.set('channel', channel)
     if (typeof days === 'number') search.set('days', String(days))
     const qs = search.toString()
     return request<AccountUsageDetail>(`/accounts/${id}/usage${qs ? `?${qs}` : ''}`)

@@ -6302,6 +6302,10 @@ func (db *DB) GetChartAggregation(ctx context.Context, start, end time.Time, buc
 
 // GetAccountUsageStats 查询单个账号的用量统计和模型分布。days<=0 表示全量。
 func (db *DB) GetAccountUsageStats(ctx context.Context, accountID int64, days int) (*AccountUsageDetail, error) {
+	return db.GetAccountUsageStatsByChannel(ctx, accountID, days, "")
+}
+
+func (db *DB) GetAccountUsageStatsByChannel(ctx context.Context, accountID int64, days int, channel string) (*AccountUsageDetail, error) {
 	periodDays := days
 	if periodDays > 3650 {
 		periodDays = 3650
@@ -6330,6 +6334,10 @@ func (db *DB) GetAccountUsageStats(ctx context.Context, accountID int64, days in
 	if allTime {
 		timeWhere = "created_at < $2"
 		queryArgs = []interface{}{accountID, db.timeArg(periodEnd)}
+	}
+	if channel != "" {
+		queryArgs = append(queryArgs, channel)
+		timeWhere += fmt.Sprintf(" AND "+accountUsageChannelSQL+" = $%d", len(queryArgs))
 	}
 	rows, err := db.conn.QueryContext(ctx, `SELECT created_at,
 		COALESCE(NULLIF(effective_model, ''), NULLIF(model, ''), 'unknown'),
@@ -7256,8 +7264,17 @@ type AccountRequestCount struct {
 	SuccessModelCounts map[string]int64
 }
 
+// AccountChannelUsage holds the gateway usage attributed to one logged channel.
+type AccountChannelUsage struct {
+	Requests      int64   `json:"requests"`
+	Tokens        int64   `json:"tokens"`
+	AccountBilled float64 `json:"account_billed"`
+	UserBilled    float64 `json:"user_billed"`
+}
+
 // AccountTimeRangeUsage 每个账号在指定时间窗口内的真实请求/token 统计。
 type AccountTimeRangeUsage struct {
+	ByChannel     map[string]AccountChannelUsage `json:",omitempty"`
 	AccountID     int64
 	Requests      int64
 	Tokens        int64

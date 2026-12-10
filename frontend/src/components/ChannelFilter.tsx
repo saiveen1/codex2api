@@ -10,8 +10,11 @@ export type UsageChannel = "" | "codex" | "grok" | "antigravity" | "claude" | "k
 
 const USAGE_CHANNEL_KEY = "codex2api:usage:channel";
 
-export function useUsageChannel(): [UsageChannel, (next: UsageChannel) => void] {
+export function useUsageChannel(initialChannel?: () => string | null): [UsageChannel, (next: UsageChannel) => void] {
   const [channel, setChannel] = useState<UsageChannel>(() => {
+    const initial = initialChannel?.();
+    if (initial === "all") return "";
+    if (initial === "aeon" || initial === "codex") return initial;
     try {
       const raw = window.localStorage.getItem(USAGE_CHANNEL_KEY);
       if (raw === "codex" || raw === "grok" || raw === "antigravity" || raw === "claude" || raw === "kiro" || raw === "opencode" || raw === "aeon") return raw;

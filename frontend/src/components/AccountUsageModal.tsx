@@ -46,6 +46,7 @@ const WHAM_DAILY_USAGE_ENDPOINT =
   'https://chatgpt.com/backend-api/wham/analytics/daily-workspace-usage-counts'
 
 type UsagePage = 'overview' | 'detail' | 'quality' | 'official'
+type AccountUsageChannel = '' | 'codex' | 'aeon'
 type UsageRangeKey = '7' | '30' | '90' | 'all'
 type ModelMetricKey = 'requests' | 'tokens' | 'cost'
 type QualityTone = 'neutral' | 'success' | 'warning' | 'danger'
@@ -71,6 +72,7 @@ interface Props {
   showCreditSettings?: boolean
   // 打开时直接停在指定 tab（列表里点「官方结算」成本就该落在官方统计上，
   // 而不是让用户开完概览再自己切一次）。
+  splitCodexUsage?: boolean
   initialPage?: UsagePage
   // Reread the cumulative page stats rather than publishing this tab's range subtotal.
   onOfficialUsageRefreshed?: () => void
@@ -79,7 +81,7 @@ interface Props {
   officialUsage?: boolean
 }
 
-export default function AccountUsageModal({ account, onClose, onCreditsReset, showCreditSettings = true, initialPage, onOfficialUsageRefreshed, officialUsage }: Props) {
+export default function AccountUsageModal({ account, onClose, onCreditsReset, showCreditSettings = true, splitCodexUsage = false, initialPage, onOfficialUsageRefreshed, officialUsage }: Props) {
   const { t } = useTranslation()
   const navigate = useNavigate()
   const [data, setData] = useState<AccountUsageDetail | null>(null)
@@ -88,6 +90,7 @@ export default function AccountUsageModal({ account, onClose, onCreditsReset, sh
   const [error, setError] = useState<string | null>(null)
   const [page, setPage] = useState<UsagePage>(initialPage ?? 'overview')
   const [range, setRange] = useState<UsageRangeKey>('30')
+  const [channel, setChannel] = useState<AccountUsageChannel>('')
   const requestSeq = useRef(0)
 
   // 官方结算统计只有 ChatGPT OAuth 账号能查（wham 端点属于 ChatGPT 后端）。
@@ -105,7 +108,7 @@ export default function AccountUsageModal({ account, onClose, onCreditsReset, sh
     setLoading(true)
     setError(null)
     try {
-      const result = await api.getAccountUsage(account.id, usageRangeToDays(range))
+      const result = await api.getAccountUsage(account.id, usageRangeToDays(range), channel)
       if (requestSeq.current !== seq) return
       setData(result)
       setDataRange(range)
@@ -117,7 +120,7 @@ export default function AccountUsageModal({ account, onClose, onCreditsReset, sh
         setLoading(false)
       }
     }
-  }, [account.id, range])
+  }, [account.id, range, channel])
 
   useEffect(() => { void load() }, [load])
 
@@ -128,6 +131,7 @@ export default function AccountUsageModal({ account, onClose, onCreditsReset, sh
 
   const handleViewLogs = () => {
     const params = new URLSearchParams({ account_id: String(account.id) })
+    if (splitCodexUsage && page !== 'official') params.set('channel', channel || 'all')
     if (range === '7' || range === '30') {
       params.set('range', `${range}d`)
     } else if (range === '90' || range === 'all') {
@@ -201,6 +205,14 @@ export default function AccountUsageModal({ account, onClose, onCreditsReset, sh
           refreshError={error}
           onPageChange={setPage}
           onRangeChange={setRange}
+          channel={channel}
+          onChannelChange={splitCodexUsage ? (next) => {
+            if (next !== channel) {
+              setLoading(true)
+              setData(null)
+              setChannel(next)
+            }
+          } : undefined}
           onViewLogs={handleViewLogs}
           showOfficialUsage={showOfficialUsage}
           onOfficialUsageRefreshed={onOfficialUsageRefreshed}
@@ -236,6 +248,8 @@ function UsageStatsContent({
   refreshError,
   onPageChange,
   onRangeChange,
+  channel,
+  onChannelChange,
   onViewLogs,
   showOfficialUsage,
   onOfficialUsageRefreshed,
@@ -250,6 +264,8 @@ function UsageStatsContent({
   refreshError: string | null
   onPageChange: (page: UsagePage) => void
   onRangeChange: (range: UsageRangeKey) => void
+  channel: AccountUsageChannel
+  onChannelChange?: (value: AccountUsageChannel) => void
   onViewLogs: () => void
   showOfficialUsage: boolean
   onOfficialUsageRefreshed?: () => void
@@ -353,6 +369,18 @@ function UsageStatsContent({
               />
             ))}
           </div>
+          {onChannelChange && page !== 'official' && (
+            <div className="flex items-center gap-2">
+              <span className="text-xs font-semibold text-muted-foreground">{t('accounts.usageChannelLabel')}</span>
+              <div className="flex rounded-lg border bg-muted/40 p-1">
+                {(['', 'codex', 'aeon'] as const).map(value => (
+                  <RangeButton key={value} active={channel === value}
+                    label={value === 'codex' ? 'Codex OAuth' : value === 'aeon' ? 'ASB' : t('accounts.usageRangeAll')}
+                    onClick={() => onChannelChange(value)} />
+                ))}
+              </div>
+            </div>
+          )}
           {/* 官方统计与其他 tab 的数据源不同(上游账单 vs 本地 usage_logs),
               把来源端点标出来,免得两套口径对不上时无从查起。 */}
           {page === 'official' && (

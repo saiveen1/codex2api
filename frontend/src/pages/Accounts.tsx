@@ -3139,15 +3139,15 @@ export default function Accounts() {
           ? stats.official_usage_synced
           : account.official_usage_synced;
       const usage5hDetail =
-        !account.usage_5h_detail && stats.usage_5h_detail
+        !account.usage_5h_detail?.by_channel && stats.usage_5h_detail
           ? stats.usage_5h_detail
           : account.usage_5h_detail;
       const usage7dDetail =
-        !account.usage_7d_detail && stats.usage_7d_detail
+        !account.usage_7d_detail?.by_channel && stats.usage_7d_detail
           ? stats.usage_7d_detail
           : account.usage_7d_detail;
       const usageTodayDetail =
-        !account.usage_today_detail && stats.usage_today_detail
+        !account.usage_today_detail?.by_channel && stats.usage_today_detail
           ? stats.usage_today_detail
           : account.usage_today_detail;
       // page-stats 对本页每个账号都有条目；合并结果没变时保留行对象，
@@ -9662,6 +9662,7 @@ export default function Accounts() {
           {usageAccount && (
             <AccountUsageModal
               account={usageAccount}
+              splitCodexUsage={isCodexOfficialAccount(usageAccount)}
               // key 让不同入口切换时重建弹窗,否则 initialPage 只在首次挂载生效,
               // 先开概览再点官方成本会停在旧 tab。
               key={`${usageAccount.id}-${usageInitialPage}`}
@@ -14850,6 +14851,25 @@ function hasUsageWindowDetail(detail?: AccountRow["usage_5h_detail"]): boolean {
 
 type UsageDetail = NonNullable<AccountRow["usage_5h_detail"]>;
 
+function ChannelUsageLines({ detail, costOnly = false }: { detail?: UsageDetail; costOnly?: boolean }) {
+  const channels = detail?.by_channel;
+  if (!channels?.aeon) return null;
+  return (
+    <span className="flex flex-col items-start text-[11px] tabular-nums text-muted-foreground">
+      {(["codex", "aeon"] as const).map((channel) => {
+        const usage = channels[channel];
+        return (
+          <span key={channel}>
+            {channel === "aeon" ? "ASB" : "Codex OAuth"} ·{" "}
+            {!costOnly && `${formatCompactUsageNumber(usage?.requests ?? 0)} req / ${formatCompactUsageNumber(usage?.tokens ?? 0)} tok · `}
+            ${(usage?.account_billed ?? 0).toFixed(4)}
+          </span>
+        );
+      })}
+    </span>
+  );
+}
+
 function WindowBreakdown({ detail }: { detail: UsageDetail }) {
   const { t } = useTranslation();
   const req = t("accounts.usageReqUnit");
@@ -14862,6 +14882,7 @@ function WindowBreakdown({ detail }: { detail: UsageDetail }) {
       <div className="mt-1 space-y-0.5 border-l pl-2 [overflow-wrap:anywhere]">
         <div>{detail.requests.toLocaleString()} {req} / {detail.tokens.toLocaleString()} {tok}</div>
         {detail.account_billed != null && <div>{t("accounts.accountBilledLabel")}: ${detail.account_billed.toFixed(4)}</div>}
+        <ChannelUsageLines detail={detail} />
         {detail.fast_billed != null && detail.fast_billed > 0 && <div>{t("accounts.windowFastBilled", { amount: detail.fast_billed.toFixed(4) })}</div>}
         {detail.user_billed != null && <div>{t("accounts.userBilledLabel")}: ${detail.user_billed.toFixed(4)}</div>}
       </div>
@@ -14992,6 +15013,7 @@ function TodayStatsCell({ account }: { account: AccountRow }) {
           </span>
         )}
       </div>
+      <ChannelUsageLines detail={detail} />
     </div>
   );
 
@@ -15407,12 +15429,14 @@ function BilledCell({
             <span className="account-billed-window whitespace-nowrap">
               <span className="account-billed-window__label">5h: </span>
               <span className="account-billed-window__value">{visibleH5}</span>
+              <ChannelUsageLines detail={account.usage_5h_detail} costOnly />
             </span>
           )}
           {d7 !== null && (
             <span className="account-billed-window whitespace-nowrap">
               <span className="account-billed-window__label">{longLabel}: </span>
               <span className="account-billed-window__value">{d7}</span>
+              <ChannelUsageLines detail={account.usage_7d_detail} costOnly />
             </span>
           )}
         </span>

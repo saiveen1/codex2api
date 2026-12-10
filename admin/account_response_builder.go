@@ -552,6 +552,7 @@ func buildAccountUsageWindow(usage *database.AccountTimeRangeUsage) *accountUsag
 		AccountBilled: usage.AccountBilled,
 		UserBilled:    usage.UserBilled,
 		FastBilled:    usage.FastBilled,
+		ByChannel:     usage.ByChannel,
 	}
 }
 

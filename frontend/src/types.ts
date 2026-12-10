@@ -385,6 +385,7 @@ export interface StatsResponse {
 }
 
 export interface AccountUsageWindow {
+  by_channel?: Partial<Record<UpstreamChannel | 'aeon', { requests: number; tokens: number; account_billed: number; user_billed: number }>>
   requests: number
   tokens: number
   account_billed?: number

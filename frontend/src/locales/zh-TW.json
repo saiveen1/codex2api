@@ -1616,6 +1616,7 @@
     "usageRange7d": "7天",
     "usageRange30d": "30天",
     "usageRange90d": "90天",
+    "usageChannelLabel": "渠道",
     "usageRangeAll": "全部",
     "usageViewLogs": "檢視日誌",
     "usageTrend": "費用趨勢",

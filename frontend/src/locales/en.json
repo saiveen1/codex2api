@@ -1413,6 +1413,7 @@
     "usageRange7d": "7d",
     "usageRange30d": "30d",
     "usageRange90d": "90d",
+    "usageChannelLabel": "Channel",
     "usageRangeAll": "All",
     "usageViewLogs": "View Logs",
     "usageTrend": "Cost Trend",

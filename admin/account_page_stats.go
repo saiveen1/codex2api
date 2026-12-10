@@ -88,12 +88,9 @@ func (h *Handler) GetAccountPageStats(c *gin.Context) {
 			Usage7dDetail: buildAccountUsageWindow(usage7d[id]),
 		}
 		if todayErr == nil {
-			todayWindow := &accountUsageWindow{}
-			if value := usageToday[id]; value != nil {
-				todayWindow.Requests = value.Requests
-				todayWindow.Tokens = value.Tokens
-				todayWindow.AccountBilled = value.AccountBilled
-				todayWindow.UserBilled = value.UserBilled
+			todayWindow := buildAccountUsageWindow(usageToday[id])
+			if todayWindow == nil {
+				todayWindow = &accountUsageWindow{}
 			}
 			if models := todayModels[id]; len(models) > 0 {
 				todayWindow.ModelCounts = make(map[string]int64, len(models))

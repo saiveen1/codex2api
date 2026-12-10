@@ -3,9 +3,56 @@ package database
 import (
 	"context"
 	"path/filepath"
+	"reflect"
 	"testing"
 	"time"
 )
+
+func TestAccountUsageChannelsShareOneAccount(t *testing.T) {
+	db, err := New("sqlite", filepath.Join(t.TempDir(), "usage.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	ctx := t.Context()
+	id, err := db.InsertAccountWithCredentials(ctx, "channel-usage", nil, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	for i, channel := range []string{"", "codex", "aeon", "grok"} {
+		if _, err := db.conn.ExecContext(ctx, `INSERT INTO usage_logs
+			(account_id, channel, model, status_code, total_tokens, account_billed, user_billed, created_at)
+			VALUES ($1,$2,$3,200,$4,$4,$4,$5)`, id, channel, "same-model", i+1, db.timeArg(now)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		channel          string
+		requests, tokens int64
+	}{{"", 4, 10}, {"codex", 2, 3}, {"aeon", 1, 3}} {
+		d, err := db.GetAccountUsageStatsByChannel(ctx, id, 30, tc.channel)
+		if err != nil || d.TotalRequests != tc.requests || d.TotalTokens != tc.tokens || d.TotalAccountBilled != float64(tc.tokens) || d.TotalUserBilled != float64(tc.tokens) || d.Today.Requests != tc.requests || len(d.Models) != 1 || d.Models[0].Tokens != tc.tokens {
+			t.Fatalf("channel %q: detail=%+v err=%v", tc.channel, d, err)
+		}
+	}
+	since := now.Add(-time.Hour)
+	today, err := db.GetAccountUsageSinceByIDs(ctx, []int64{id}, since)
+	if err != nil {
+		t.Fatal(err)
+	}
+	window, err := db.GetAccountUsageSinceWindows(ctx, map[int64]time.Time{id: since})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]AccountChannelUsage{"codex": {2, 3, 3, 3}, "aeon": {1, 3, 3, 3}, "grok": {1, 4, 4, 4}}
+	for _, rows := range []map[int64]*AccountTimeRangeUsage{today, window} {
+		row := rows[id]
+		if row == nil || row.Requests != 4 || row.Tokens != 10 || row.AccountBilled != 10 || !reflect.DeepEqual(row.ByChannel, want) {
+			t.Fatalf("unexpected channel totals: %+v", row)
+		}
+	}
+}
 
 func TestAccountUsageWindowsFastBilledMatchesAccountCost(t *testing.T) {
 	db, err := New("sqlite", filepath.Join(t.TempDir(), "account-usage.db"))
@@ -61,7 +108,7 @@ func TestAccountUsageWindowsFastBilledMatchesAccountCost(t *testing.T) {
 	wantLong := AccountTimeRangeUsage{AccountID: id, Requests: 5, Tokens: 50, AccountBilled: 15.75, UserBilled: 250, FastBilled: 11.75}
 	check := func(label string, rows map[int64]*AccountTimeRangeUsage, want AccountTimeRangeUsage, scoped bool) {
 		t.Helper()
-		if got := rows[id]; got == nil || *got != want {
+		if got := rows[id]; !reflect.DeepEqual(got, &want) {
 			t.Errorf("%s = %+v, want %+v", label, got, want)
 		}
 		if scoped && len(rows) != 1 {
@@ -78,7 +125,9 @@ func TestAccountUsageWindowsFastBilledMatchesAccountCost(t *testing.T) {
 		if err != nil {
 			t.Fatalf("GetAccountUsageSinceWindows: %v", err)
 		}
-		check(window.name+" per account", got, window.want, true)
+		want := window.want
+		want.ByChannel = map[string]AccountChannelUsage{UpstreamChannelCodex: {want.Requests, want.Tokens, want.AccountBilled, want.UserBilled}}
+		check(window.name+" per account", got, want, true)
 	}
 
 	short, long, err := db.GetAccountUsageWindowsByIDs(ctx, []int64{id}, shortSince, longSince)

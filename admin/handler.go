@@ -2080,14 +2080,15 @@ type modelCooldownResponse struct {
 }
 
 type accountUsageWindow struct {
-	Requests             int64              `json:"requests"`
-	Tokens               int64              `json:"tokens"`
-	AccountBilled        float64            `json:"account_billed"`
-	FastBilled           float64            `json:"fast_billed,omitempty"`
-	UserBilled           float64            `json:"user_billed"`
-	ModelCounts          map[string]int64   `json:"model_counts,omitempty"`
-	ModelSuccessCounts   map[string]int64   `json:"model_success_counts,omitempty"`
-	ModelAvgFirstTokenMs map[string]float64 `json:"model_avg_first_token_ms,omitempty"`
+	ByChannel            map[string]database.AccountChannelUsage `json:"by_channel,omitempty"`
+	Requests             int64                                   `json:"requests"`
+	Tokens               int64                                   `json:"tokens"`
+	AccountBilled        float64                                 `json:"account_billed"`
+	FastBilled           float64                                 `json:"fast_billed,omitempty"`
+	UserBilled           float64                                 `json:"user_billed"`
+	ModelCounts          map[string]int64                        `json:"model_counts,omitempty"`
+	ModelSuccessCounts   map[string]int64                        `json:"model_success_counts,omitempty"`
+	ModelAvgFirstTokenMs map[string]float64                      `json:"model_avg_first_token_ms,omitempty"`
 }
 
 func accountEmailDomain(email string) string {
@@ -6877,7 +6878,12 @@ func (h *Handler) GetAccountUsage(c *gin.Context) {
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 10*time.Second)
 	defer cancel()
 
-	detail, err := h.db.GetAccountUsageStats(ctx, id, days)
+	channel := c.Query("channel")
+	if channel != "" && channel != database.UpstreamChannelCodex && channel != database.UpstreamChannelAeon {
+		writeError(c, http.StatusBadRequest, "channel 参数无效")
+		return
+	}
+	detail, err := h.db.GetAccountUsageStatsByChannel(ctx, id, days, channel)
 	if err != nil {
 		writeInternalError(c, err)
 		return

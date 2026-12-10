@@ -1414,7 +1414,7 @@ export default function Usage() {
     [t],
   )
   const [showAnalysis, setShowAnalysis] = useState(getInitialAnalysisVisibility)
-  const [channel, setChannel] = useUsageChannel()
+  const [channel, setChannel] = useUsageChannel(() => getInitialUsageSearchParams().get('channel'))
   const [insightsChart, setInsightsChart] = useState<ChartAggregation | null>(null)
   const [insightsChartLoading, setInsightsChartLoading] = useState(false)
   const insightsChartAbort = useRef<AbortController | null>(null)
