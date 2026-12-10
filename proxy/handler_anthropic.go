@@ -2074,21 +2074,46 @@ func prepareAeonMessages(rawBody []byte, model string) ([]byte, error) {
 			return nil, fmt.Errorf("ASB Messages does not support %s", field)
 		}
 	}
-	if choice := root.Get("tool_choice"); choice.Type != gjson.Null && (!aeonOnlyFields(choice, "type", "disable_parallel_tool_use") || choice.Get("type").String() != "auto" || choice.Get("disable_parallel_tool_use").Bool()) {
-		return nil, errors.New("ASB Messages supports only automatic tool choice with parallel tool use allowed")
+	for _, field := range []string{"model", "messages", "stream", "tools", "tool_choice"} {
+		if _, err := aeonUniqueFileField(root, field); err != nil {
+			return nil, fmt.Errorf("duplicate ASB Messages field: %s", field)
+		}
 	}
+	stream := root.Get("stream")
+	if stream.Type != gjson.Null && stream.Type != gjson.True && stream.Type != gjson.False {
+		return nil, errors.New("ASB Messages stream must be a boolean")
+	}
+	var toolChoice string
+	var disableParallel bool
+	if choice := root.Get("tool_choice"); choice.Type != gjson.Null {
+		typ, typeErr := aeonUniqueFileField(choice, "type")
+		disable, disableErr := aeonUniqueFileField(choice, "disable_parallel_tool_use")
+		if !aeonOnlyFields(choice, "type", "disable_parallel_tool_use") || typeErr != nil || disableErr != nil || typ.Type != gjson.String || (typ.Str != "auto" && typ.Str != "none") || (disable.Exists() && disable.Type != gjson.True && disable.Type != gjson.False) {
+			return nil, errors.New("ASB Messages supports only auto or none tool choice")
+		}
+		toolChoice, disableParallel = typ.Str, disable.Type == gjson.True
+	}
+	strictSchemas := make(map[int]string)
 	if tools := root.Get("tools"); tools.Type != gjson.Null {
 		if !tools.IsArray() || tools.Get("#").Int() > maxTools {
 			return nil, errors.New("invalid or oversized ASB Messages tools")
 		}
-		for _, tool := range tools.Array() {
+		for i, tool := range tools.Array() {
 			switch tool.Get("type").String() {
 			case "", "custom":
 			default:
 				return nil, errors.New("ASB Messages supports only client tools")
 			}
-			if !aeonOnlyFields(tool, "type", "name", "description", "input_schema", "cache_control") || !tool.Get("input_schema").IsObject() {
+			schema, schemaErr := aeonUniqueFileField(tool, "input_schema")
+			strict, strictErr := aeonUniqueFileField(tool, "strict")
+			if !aeonOnlyFields(tool, "type", "name", "description", "input_schema", "cache_control", "strict") || schemaErr != nil || !schema.IsObject() {
 				return nil, errors.New("ASB Messages client tools require an input_schema object and no hosted tool settings")
+			}
+			if strictErr != nil || strict.Type != gjson.Null && strict.Type != gjson.True && strict.Type != gjson.False {
+				return nil, errors.New("ASB Messages strict must be a boolean")
+			}
+			if strict.Type == gjson.True {
+				strictSchemas[i] = schema.Raw
 			}
 		}
 	}
@@ -2106,6 +2131,7 @@ func prepareAeonMessages(rawBody []byte, model string) ([]byte, error) {
 	type resultOverride struct {
 		parts    []any
 		hasImage bool
+		failed   bool
 	}
 	results := make(map[string]resultOverride)
 	trailingResults, trailingUserContent := 0, false
@@ -2131,14 +2157,15 @@ func prepareAeonMessages(rawBody []byte, model string) ([]byte, error) {
 					return nil, errors.New("invalid ASB Messages tool_use block")
 				}
 			case "tool_result":
-				if role != "user" || !aeonOnlyFields(block, "type", "tool_use_id", "content", "is_error", "cache_control") || block.Get("is_error").Bool() {
-					return nil, errors.New("invalid ASB Messages tool_result block; is_error is unsupported")
+				failed, failedErr := aeonUniqueFileField(block, "is_error")
+				if role != "user" || !aeonOnlyFields(block, "type", "tool_use_id", "content", "is_error", "cache_control") || failedErr != nil || (failed.Exists() && failed.Type != gjson.True && failed.Type != gjson.False) {
+					return nil, errors.New("invalid ASB Messages tool_result block; is_error must be a boolean")
 				}
 				id := toCodexCallID(block.Get("tool_use_id").String())
 				if _, exists := results[id]; exists {
 					return nil, errors.New("duplicate ASB Messages tool result")
 				}
-				var result resultOverride
+				result := resultOverride{failed: failed.Type == gjson.True}
 				if value := block.Get("content"); value.IsArray() {
 					for _, part := range value.Array() {
 						if err := validateAeonMessagesMedia(part, true); err != nil {
@@ -2175,6 +2202,35 @@ func prepareAeonMessages(rawBody []byte, model string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	body, err = sjson.SetBytes(body, "stream", stream.Type == gjson.True)
+	if err != nil {
+		return nil, err
+	}
+	effort, err := aeonRequestReasoningEffort(root.Get("output_config.effort"))
+	if err != nil {
+		return nil, err
+	}
+	// Do not force the shared translator's Codex default or its aliases on ASB.
+	body, _ = sjson.DeleteBytes(body, "reasoning")
+	if effort != "" {
+		body, _ = sjson.SetBytes(body, "reasoning.effort", effort)
+	}
+	if toolChoice != "" {
+		body, _ = sjson.SetBytes(body, "tool_choice", toolChoice)
+	}
+	if disableParallel {
+		body, _ = sjson.SetBytes(body, "parallel_tool_calls", false)
+	}
+	for i, schema := range strictSchemas {
+		path := fmt.Sprintf("tools.%d.", i)
+		// Restore the exact schema: the Codex translator may sanitize keywords
+		// or round numbers before the ASB strict validator sees them.
+		body, err = sjson.SetRawBytes(body, path+"parameters", []byte(schema))
+		if err != nil {
+			return nil, err
+		}
+		body, _ = sjson.SetBytes(body, path+"strict", true)
+	}
 	plan, err := aeonPlanTools(body)
 	if err != nil {
 		return nil, err
@@ -2200,10 +2256,18 @@ func prepareAeonMessages(rawBody []byte, model string) ([]byte, error) {
 				}
 			}
 		}
-		if result, ok := results[id]; aeonOutputKind(typ) && ok && result.parts != nil {
-			raw, err = sjson.SetBytes(raw, "output", result.parts)
-			if err != nil {
-				return nil, err
+		if result, ok := results[id]; aeonOutputKind(typ) && ok {
+			if result.failed {
+				raw, err = sjson.SetBytes(raw, "status", "incomplete")
+				if err != nil {
+					return nil, err
+				}
+			}
+			if result.parts != nil {
+				raw, err = sjson.SetBytes(raw, "output", result.parts)
+				if err != nil {
+					return nil, err
+				}
 			}
 			if result.hasImage {
 				// The shared translator moved these images into the next synthetic
@@ -2254,11 +2318,11 @@ func (h *Handler) serveAeonMessages(c *gin.Context, rawBody []byte, model string
 		sendAnthropicError(c, http.StatusUnauthorized, "authentication_error", "ASB Messages requires an authenticated API key")
 		return
 	}
-	effectiveModel := aeonResolveModel(nil, model)
-	if mapped, ok := resolveConfiguredModelMapping(model, h.store.GetModelMapping(), AeonVisibleModelIDs); ok {
-		effectiveModel = aeonResolveModel(nil, mapped)
+	if !aeonValidRequestModel(model) {
+		sendAnthropicError(c, http.StatusBadRequest, ErrorTypeInvalidRequest, "Invalid ASB model")
+		return
 	}
-	rememberDaybreakRequest(c, rawBody)
+	effectiveModel := model
 	if status, message := h.enforceAPIKeyLimits(c, effectiveModel); status != 0 {
 		sendAnthropicError(c, status, mapHTTPStatusToAnthropicError(status), message)
 		return
@@ -2269,10 +2333,18 @@ func (h *Handler) serveAeonMessages(c *gin.Context, rawBody []byte, model string
 		sendAnthropicError(c, http.StatusBadRequest, ErrorTypeInvalidRequest, err.Error())
 		return
 	}
-	continuationAccount, err := aeonContinuationAccount(apiKeyID, body)
+	resume, err := aeonLookupContinuation(apiKeyID, body, 0, "")
 	if err != nil {
 		sendAnthropicError(c, http.StatusBadRequest, ErrorTypeInvalidRequest, err.Error())
 		return
+	}
+	var continuationAccount int64
+	if resume != nil {
+		if err := aeonValidateInheritedToolControls(body, len(resume.park.kinds)); err != nil {
+			sendAnthropicError(c, http.StatusBadRequest, ErrorTypeInvalidRequest, err.Error())
+			return
+		}
+		continuationAccount = resume.park.account
 	}
 	releaseKey, ok := h.acquireAPIKeyConcurrency(c)
 	if !ok {
@@ -2335,21 +2407,20 @@ func (h *Handler) serveAeonMessages(c *gin.Context, rawBody []byte, model string
 	}
 	start := time.Now()
 	usageLog := &database.UsageLogInput{
-		AccountID: account.ID(), Model: model, EffectiveModel: effectiveModel,
+		AccountID: account.ID(), Channel: database.UpstreamChannelAeon, Model: model, EffectiveModel: effectiveModel,
 		Endpoint: "/v1/messages", InboundEndpoint: "/v1/messages", UpstreamEndpoint: account.AeonConfig().GRPCURL,
-		StatusCode: http.StatusOK, Stream: isStream, AttemptIndex: 1,
+		StatusCode: http.StatusOK, Stream: isStream, AttemptIndex: 1, ReasoningEffort: gjson.GetBytes(body, "reasoning.effort").String(),
 	}
+	var firstToken aeonFirstToken
 	defer func() {
+		usageLog.FirstTokenMs = firstToken.milliseconds()
 		usageLog.DurationMs = int(time.Since(start).Milliseconds())
 		h.logUsageForRequest(c, usageLog)
 	}()
 	upstreamCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	tier := h.aeonRequestedServiceTier(c, account, rawBody)
-	resp, err := executeAeonResponsesRequestForTier(withAeonOwner(upstreamCtx, apiKeyID), account, body, proxyURL, tier, func() {
-		usageLog.FirstTokenMs = int(time.Since(start).Milliseconds())
-		noteUpstreamFirstToken(c)
-	})
+	resp, err := executeAeonResponsesRequestForTier(withAeonOwner(upstreamCtx, apiKeyID), account, body, proxyURL, tier, func() { firstToken.mark(start) })
 	if err != nil {
 		usageLog.StatusCode = http.StatusBadGateway
 		usageLog.UpstreamErrorKind = classifyTransportFailure(err)
@@ -2358,7 +2429,7 @@ func (h *Handler) serveAeonMessages(c *gin.Context, rawBody []byte, model string
 		return
 	}
 	defer resp.Body.Close()
-	recordAeonUsageTiers(c, usageLog, resp)
+	defer recordAeonUsageTiers(c, usageLog, resp)
 	markPinnedUpstreamResponse(c, resp)
 	if resp.StatusCode != http.StatusOK {
 		errBody, _ := readUpstreamErrorBody(ctx, resp.Body)
@@ -2369,34 +2440,53 @@ func (h *Handler) serveAeonMessages(c *gin.Context, rawBody []byte, model string
 		return
 	}
 
-	var streamWriter *streamFlushWriter
-	if isStream {
-		flusher, ok := c.Writer.(http.Flusher)
-		if !ok {
-			usageLog.StatusCode = http.StatusInternalServerError
-			usageLog.ErrorMessage = "Streaming not supported"
+	projector := NewResponsesProjector()
+	guardCoord := NewGuardTerminationCoordinator(requestGuard, cancel, resp.Body)
+	if !isStream {
+		completed, err := aeonCompletedJSONEvent(ctx, resp)
+		if err != nil {
+			usageLog.StatusCode, usageLog.ErrorMessage = http.StatusBadGateway, "Invalid ASB response"
 			sendAnthropicError(c, usageLog.StatusCode, "api_error", usageLog.ErrorMessage)
 			return
 		}
-		setSSEStreamHeaders(c, "text/event-stream; charset=utf-8")
-		streamWriter = newStreamFlushWriter(c.Writer, flusher)
+		if err := ObserveEvent(requestGuard, projector, gjson.GetBytes(completed, "type").String(), completed); err != nil || requestGuard.IsTripped() {
+			_ = guardCoord.HandleTripped(requestGuard.TrippedReason(), nil)
+			usageLog.StatusCode, usageLog.UpstreamErrorKind = http.StatusBadGateway, outputguard.TriggeredCode
+			_ = SendDownstreamGuardTerminalHTTP(c, nil, nil, "anthropic", requestGuard.TrippedReason())
+			return
+		}
+		applyAeonResponseUsage(usageLog, extractUsageFromResult(gjson.GetBytes(completed, "response.usage")))
+		if _, err := ExtractToolCallsFromOutputValidated(completed); err != nil {
+			usageLog.StatusCode, usageLog.ErrorMessage = http.StatusBadGateway, "Invalid ASB tool output"
+			sendAnthropicError(c, usageLog.StatusCode, "api_error", usageLog.ErrorMessage)
+			return
+		}
+		c.JSON(http.StatusOK, buildAnthropicResponseFromCompleted(completed, model))
+		return
 	}
+
+	flusher, ok := c.Writer.(http.Flusher)
+	if !ok {
+		usageLog.StatusCode = http.StatusInternalServerError
+		usageLog.ErrorMessage = "Streaming not supported"
+		sendAnthropicError(c, usageLog.StatusCode, "api_error", usageLog.ErrorMessage)
+		return
+	}
+	setSSEStreamHeaders(c, "text/event-stream; charset=utf-8")
+	streamWriter := h.newStreamFlushWriter(c, c.Writer, flusher)
+	streamWriter.policy = StreamFlushPolicyImmediate
 	translator := newAnthropicStreamTranslator(model)
-	accumulator := newAnthropicResponseAccumulator(model)
-	projector := selectNativeProjectorWithScope("messages", false, true, "a0")
-	guardCoord := NewGuardTerminationCoordinator(requestGuard, cancel, resp.Body)
-	var completed []byte
+	var completed bool
 	var writeErr error
 	var failure []byte
 	readErr := ReadSSEStreamWithEvent(resp.Body, func(event string, data []byte) bool {
 		event = normalizedUpstreamSSEEventType(event, data)
 		if err := ObserveEvent(requestGuard, projector, event, data); err != nil || requestGuard.IsTripped() {
-			_ = guardCoord.HandleTripped(requestGuard.TrippedReason(), func() {
-				if streamWriter != nil {
-					streamWriter.DiscardBuffered()
-				}
-			})
+			_ = guardCoord.HandleTripped(requestGuard.TrippedReason(), streamWriter.DiscardBuffered)
 			return false
+		}
+		if event == "response.failed" || event == "error" || isResponsesSuccessTerminalEvent(event) {
+			applyAeonResponseUsage(usageLog, extractUsageFromResult(gjson.GetBytes(data, "response.usage")))
 		}
 		if event == "response.failed" || event == "error" {
 			failure = terminalUpstreamErrorPayload(data)
@@ -2407,53 +2497,33 @@ func (h *Handler) serveAeonMessages(c *gin.Context, rawBody []byte, model string
 			failure = malformedToolArgumentsFailurePayload(translator.toolInputError)
 			return false
 		}
-		if isResponsesSuccessTerminalEvent(event) {
-			completed = append([]byte(nil), data...)
-		}
-		if streamWriter == nil {
-			accumulator.apply(events)
-		} else {
-			for _, translated := range events {
-				if writeErr = streamWriter.WriteString(anthropicEventToSSE(translated)); writeErr != nil {
-					return false
-				}
+		completed = isResponsesSuccessTerminalEvent(event)
+		for _, translated := range events {
+			if writeErr = streamWriter.WriteString(anthropicEventToSSE(translated)); writeErr != nil {
+				return false
 			}
 		}
-		return !isResponsesTerminalEvent(event)
+		return !completed
 	})
-	if completed != nil {
-		if usage := extractUsageFromResult(gjson.GetBytes(completed, "response.usage")); usage != nil {
-			usageLog.PromptTokens, usageLog.CompletionTokens, usageLog.TotalTokens = usage.PromptTokens, usage.CompletionTokens, usage.TotalTokens
-			usageLog.InputTokens, usageLog.OutputTokens = usage.InputTokens, usage.OutputTokens
-			usageLog.ReasoningTokens, usageLog.CachedTokens = usage.ReasoningTokens, usage.CachedTokens
-			usageLog.ImageInputTokens, usageLog.ImageOutputTokens, usageLog.CachedImageInputTokens = usage.ImageInputTokens, usage.ImageOutputTokens, usage.CachedImageInputTokens
-			applyUsageCacheWritesToLog(usageLog, usage)
-		}
-		if streamWriter != nil && writeErr == nil {
-			writeErr = streamWriter.Flush()
-		}
+	if completed && writeErr == nil {
+		writeErr = streamWriter.Finalize()
 	}
-	outcome := classifyStreamOutcome(ctx.Err(), readErr, writeErr, completed != nil)
-	outcome = OverlayGuardOutcome(outcome, requestGuard)
-	if len(failure) > 0 && !outcome.guardTripped {
-		outcome = classifyResponseFailedOutcome(failure)
-	}
+	outcome := OverlayGuardOutcome(classifyAeonStreamOutcome(ctx.Err(), readErr, writeErr, completed, failure), requestGuard)
 	usageLog.StatusCode, usageLog.UpstreamErrorKind = outcome.logStatusCode, outcome.failureKind
 	usageLog.ErrorMessage = usageLogFailureMessage(outcome.logStatusCode, outcome.failureMessage)
 	if outcome.guardTripped {
 		_ = SendDownstreamGuardTerminalHTTP(c, nil, nil, "anthropic", requestGuard.TrippedReason())
-	} else if outcome.logStatusCode == http.StatusOK {
-		if !isStream {
-			c.JSON(http.StatusOK, accumulator.build(completed))
-		}
-	} else if ctx.Err() == nil && writeErr == nil {
-		status := safeAeonHTTPStatus(outcome.logStatusCode)
-		kind := mapHTTPStatusToAnthropicError(status)
-		if isStream && c.Writer.Written() {
-			_ = writeAnthropicStreamErrorEvent(streamWriter, kind, clientMessage(c, outcome.failureMessage))
-		} else {
-			c.Header("Content-Type", "application/json; charset=utf-8")
-			sendAnthropicError(c, status, kind, outcome.failureMessage)
+	} else if outcome.logStatusCode != http.StatusOK {
+		streamWriter.DiscardBuffered()
+		if ctx.Err() == nil && writeErr == nil {
+			status := aeonStreamHTTPStatus(outcome.logStatusCode)
+			kind := mapHTTPStatusToAnthropicError(status)
+			if c.Writer.Written() {
+				_ = writeAnthropicStreamErrorEvent(newStreamFlushWriter(c.Writer, flusher), kind, clientMessage(c, outcome.failureMessage))
+			} else {
+				c.Header("Content-Type", "application/json; charset=utf-8")
+				sendAnthropicError(c, status, kind, outcome.failureMessage)
+			}
 		}
 	}
 }

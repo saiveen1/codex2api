@@ -207,7 +207,7 @@ func TestAeonMessagesToolContinuation(t *testing.T) {
 			fmt.Fprint(w, `{"turn":{"id":"turn-x"}}`)
 		case aeonMethodRespond:
 			values := request.Get("result.dynamicToolCallResponse.contentItems.values")
-			if request.Get("threadId").String() != "messages-tool-thread" || request.Get("requestId").String() != "request-x" || values.Get("0.inputText.text").String() != "client-result" || values.Get("1.inputImage.imageUrl").String() != "data:image/png;base64,"+imageData {
+			if request.Get("threadId").String() != "messages-tool-thread" || request.Get("requestId").String() != "request-x" || request.Get("result.dynamicToolCallResponse.success").Type != gjson.False || values.Get("0.inputText.text").String() != "client-result" || values.Get("1.inputImage.imageUrl").String() != "data:image/png;base64,"+imageData {
 				t.Errorf("bad same-turn tool answer: %s", body)
 			}
 			fmt.Fprint(w, `{}`)
@@ -233,13 +233,21 @@ func TestAeonMessagesToolContinuation(t *testing.T) {
 		t.Fatalf("expected an Anthropic tool_use: %d %s", first.Code, first.Body)
 	}
 	addAeonMessagesTestAccount(t, db, store, other.URL, group, true)
-	follow := prefix + `,{"role":"assistant","content":[` + call.Raw + `]},{"role":"user","content":[` + fmt.Sprintf(`{"type":"tool_result","tool_use_id":%q,"content":[{"type":"text","text":"client-result"},{"type":"image","source":{"type":"base64","media_type":"image/png","data":%q}}]}`, call.Get("id").String(), imageData) + `]}],"stream":true}`
+	follow := prefix + `,{"role":"assistant","content":[` + call.Raw + `]},{"role":"user","content":[` + fmt.Sprintf(`{"type":"tool_result","tool_use_id":%q,"is_error":true,"content":[{"type":"text","text":"client-result"},{"type":"image","source":{"type":"base64","media_type":"image/png","data":%q}}]}`, call.Get("id").String(), imageData) + `]}],"stream":true}`
 	if r := postAeonMessagesTest(router, aeonMessagesOtherKey, follow); r.Code != http.StatusBadRequest || answers.Load() != 0 {
 		t.Fatalf("tool reply crossed key boundary: %d %s", r.Code, r.Body)
 	}
 	mixed := strings.Replace(follow, `]}],"stream":true}`, `,{"type":"text","text":"new prompt"}]}],"stream":true}`, 1)
 	if r := postAeonMessagesTest(router, aeonMessagesTestKey, mixed); r.Code != http.StatusBadRequest || answers.Load() != 0 {
 		t.Fatalf("mixed continuation silently dropped user content: %d %s", r.Code, r.Body)
+	}
+	badFlag := strings.Replace(follow, `"is_error":true`, `"is_error":"true"`, 1)
+	if r := postAeonMessagesTest(router, aeonMessagesTestKey, badFlag); r.Code != http.StatusBadRequest || answers.Load() != 0 {
+		t.Fatalf("non-boolean tool error flag was accepted: %d %s", r.Code, r.Body)
+	}
+	disabled := strings.Replace(follow, `"tools":[{"name":"lookup","input_schema":{"type":"object"}}]`, `"tool_choice":{"type":"none","disable_parallel_tool_use":true}`, 1)
+	if r := postAeonMessagesTest(router, aeonMessagesTestKey, disabled); r.Code != http.StatusBadRequest || answers.Load() != 0 {
+		t.Fatalf("inherited client tools silently ignored tool controls: %d %s", r.Code, r.Body)
 	}
 	if r := postAeonMessagesTest(router, aeonMessagesTestKey, follow); r.Code != http.StatusOK || !strings.Contains(r.Body.String(), `"text":"finished"`) || !strings.Contains(r.Body.String(), "event: message_stop") {
 		t.Fatalf("failed tool continuation: %d %s", r.Code, r.Body)

@@ -74,7 +74,7 @@ func TestAeonChatHTTP(t *testing.T) {
 			if mode == "tool" || mode == "undeclared" {
 				name := "lookup"
 				if mode == "undeclared" {
-					name = "not_declared"
+					name = "not_declared_private_marker"
 				}
 				fmt.Fprintf(w, `{"result":{"serverRequest":{"itemToolCall":{"id":{"string":"lookup-rpc"},"params":{"turnId":%q,"tool":%q,"arguments":{"x":1}}}}}}`+"\n", task, name)
 				w.(http.Flusher).Flush()
@@ -246,8 +246,8 @@ func TestAeonChatHTTP(t *testing.T) {
 	if rec := chat(owner, strings.Replace(plain, `"stream":false`, `"temperature":0.4`, 1)); rec.Code != http.StatusBadRequest || gjson.Get(rec.Body.String(), "error.code").String() != "unsupported_parameter" {
 		t.Fatalf("unsupported control should not be simulated: %d %s", rec.Code, rec.Body)
 	}
-	if rec := chat(owner, `{"model":"gpt-6.2-sol","stream":true,"messages":[{"role":"user","content":"undeclared"}]}`); rec.Code != http.StatusBadGateway || !strings.Contains(rec.Body.String(), "unsupported or malformed server request") || strings.Contains(rec.Body.String(), "[DONE]") || adds.Load() != 4 || attaches.Load() != 5 || !selected.IsAvailable() {
-		t.Fatalf("undeclared tool must fail without fallback, replay or cooldown: %d %s", rec.Code, rec.Body)
+	if rec := chat(owner, `{"model":"gpt-6.2-sol","stream":true,"messages":[{"role":"user","content":"undeclared"}]}`); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"content":"undeclared-answer"`) || strings.Count(rec.Body.String(), `"error":`) != 1 || strings.Contains(rec.Body.String(), "not_declared_private_marker") || strings.Contains(rec.Body.String(), "unsupported or malformed server request") || strings.Contains(rec.Body.String(), "[DONE]") || adds.Load() != 4 || attaches.Load() != 5 || !selected.IsAvailable() {
+		t.Fatalf("committed stream must end in one redacted error without replay or cooldown: %d %s", rec.Code, rec.Body)
 	}
 	if rec := chat(owner, plain); rec.Code != http.StatusTooManyRequests || adds.Load() != 4 || attaches.Load() != 5 {
 		t.Fatalf("weekly quota must stop ASB dispatch: %d %s", rec.Code, rec.Body)

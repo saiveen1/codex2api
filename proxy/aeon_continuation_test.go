@@ -70,7 +70,8 @@ func TestAeonParkedTurnRoundTrip(t *testing.T) {
 			i := answers.Add(1)
 			id := req.Get("requestId").String()
 			value := req.Get("result.dynamicToolCallResponse.contentItems.values.0.inputText.text").String()
-			if req.Get("threadId").String() != "H" || !req.Get("result.dynamicToolCallResponse.success").Bool() || i == 1 && (id != "9007199254740993" || value != "a") || i == 2 && (id != "r2" || value != "b") {
+			success := req.Get("result.dynamicToolCallResponse.success")
+			if req.Get("threadId").String() != "H" || !success.Exists() || success.Bool() != (i != 1) || i == 1 && (id != "9007199254740993" || value != "a") || i == 2 && (id != "r2" || value != "b") {
 				t.Errorf("unexpected reply: %s", req.Raw)
 			}
 			if i == 2 && req.Get("result.dynamicToolCallResponse.contentItems.values.1.inputImage.imageUrl").String() != pngURL {
@@ -106,7 +107,7 @@ func TestAeonParkedTurnRoundTrip(t *testing.T) {
 	if id1 == id2 {
 		t.Fatal("upstream reused ID escaped to client")
 	}
-	outputs := fmt.Sprintf(`{"type":"function_call_output","call_id":%q,"output":[{"type":"input_text","text":"b"},{"type":"input_image","image_url":%q}]},{"type":"custom_tool_call_output","call_id":%q,"output":"a"}`, id2, pngURL, id1)
+	outputs := fmt.Sprintf(`{"type":"function_call_output","call_id":%q,"output":[{"type":"input_text","text":"b"},{"type":"input_image","image_url":%q}]},{"type":"custom_tool_call_output","call_id":%q,"status":"incomplete","output":"a"}`, id2, pngURL, id1)
 	bare := []byte(`{"input":[` + outputs + `]}`)
 	if id, err := aeonContinuationAccount(73, bare); err != nil || id != acc.DBID {
 		t.Fatalf("affinity = %d %v", id, err)
@@ -341,29 +342,41 @@ func TestAeonCompletedChatCheckout(t *testing.T) {
 			t.Fatal("accepted mismatched account identity")
 		}
 	}
-	var wins atomic.Int32
+	expiry := p.expires
+	claimed := make(chan *aeonParkSlot, 16)
 	var wg sync.WaitGroup
-	for i := 0; i < 16; i++ {
+	for i := 0; i < cap(claimed); i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if _, err := aeonLookupContinuation(7, body, 8, "test"); err == nil {
-				wins.Add(1)
+			if r, err := aeonLookupContinuation(7, body, 8, "test"); err == nil {
+				claimed <- r.slot
 			}
 		}()
 	}
 	wg.Wait()
-	if wins.Load() != 1 {
-		t.Fatalf("successful chat checkouts = %d", wins.Load())
+	if len(claimed) != 1 {
+		t.Fatalf("successful chat checkouts = %d", len(claimed))
 	}
-	if err := aeonSaveChat(key, p); err != nil {
-		t.Fatal(err)
+	slot := <-claimed
+	if slot == nil {
+		t.Fatal("chat checkout did not reserve a slot")
 	}
+	if _, err := aeonContinuationAccount(7, body); err == nil {
+		t.Fatal("checked-out chat was visible to affinity lookup")
+	}
+	slot.release()
+	r, err := aeonLookupContinuation(7, body, 8, "test")
+	if err != nil || r.park != p || !r.park.expires.Equal(expiry) {
+		t.Fatalf("release lost the conversation or refreshed its TTL: %v", err)
+	}
+	// Expiry while checked out must not be extended by a pre-send failure.
 	aeonChatStore.Lock()
 	p.expires = time.Now().Add(-time.Second)
 	aeonChatStore.Unlock()
+	r.slot.release()
 	if _, err := aeonContinuationAccount(7, body); err == nil {
-		t.Fatal("accepted expired chat")
+		t.Fatal("restored expired chat")
 	}
 }
 

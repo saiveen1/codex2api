@@ -163,12 +163,17 @@ func TestAeonResponsesRequestEndToEnd(t *testing.T) {
 		t.Fatalf("读取响应体失败: %v", readErr)
 	}
 	sse := string(raw)
+	if got := strings.Count(sse, "event: response.output_text.delta"); got != 2 {
+		t.Fatalf("SSE delta count = %d, want 2: %s", got, sse)
+	}
 
 	// 关键帧必须在
 	for _, want := range []string{
 		"event: response.created",
 		"event: response.output_text.delta",
-		`"delta":"你好，大肥鱼"`,
+		`"delta":"你好"`,
+		`"delta":"，大肥鱼"`,
+		`"text":"你好，大肥鱼"`,
 		"event: response.completed",
 		`"input_tokens":11`,
 		`"cached_tokens":3`,

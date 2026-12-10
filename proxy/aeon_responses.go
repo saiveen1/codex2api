@@ -8,6 +8,7 @@ package proxy
 // 完全同形——后面的解析、记账、重试、冷却全部原样复用，不需要碰下游管道。
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/json"
@@ -143,42 +144,28 @@ func aeonResponsesJSON(result *AeonResponsesResult, responseID string, requestBo
 	if result.ActualServiceTier != "" {
 		payload["service_tier"] = result.ActualServiceTier
 	}
+	result.noteStorage(payload)
 	out, _ := json.Marshal(payload)
 	return out
 }
 
-// aeonResponsesSSE 构造流式 Responses SSE 体。
-//
-// 只发下游真正会消费的几帧：created → output_item.added →
-// output_text.delta（整段一次） → output_text.done →
-// output_item.done → completed。
-func aeonResponsesSSE(result *AeonResponsesResult, responseID string, requestBody []byte) []byte {
-	created := time.Now().Unix()
+// aeonResponsesSSE also exercises terminal-only streams (e.g. a tool request).
+func aeonResponsesSSE(result *AeonResponsesResult, responseID string, _ []byte) []byte {
 	var sb strings.Builder
-	sequence := 0
-	emit := func(event string, payload map[string]any) {
-		payload["sequence_number"] = sequence
-		sequence++
-		raw, err := json.Marshal(payload)
-		if err != nil {
-			return
-		}
-		if event != "" {
-			sb.WriteString("event: ")
-			sb.WriteString(event)
-			sb.WriteString("\n")
-		}
-		sb.WriteString("data: ")
-		sb.Write(raw)
-		sb.WriteString("\n\n")
+	s := aeonLiveStream{id: responseID, w: &sb}
+	if s.finish(result) != nil {
+		return nil
 	}
+	return []byte(sb.String())
+}
 
-	base := map[string]any{"id": responseID, "object": "response", "created_at": created, "model": result.Model}
-
-	emit("response.created", map[string]any{
-		"type": "response.created", "response": mergeAeonMap(base, map[string]any{"status": "in_progress", "output": []any{}}),
-	})
-	items := aeonOutputItems(result, responseID, requestBody)
+func (s *aeonLiveStream) finish(result *AeonResponsesResult) error {
+	s.start(result)
+	if s.body != nil {
+		s.body.actual.Store(result.ActualServiceTier)
+	}
+	emit := s.emit
+	items := aeonOutputItems(result, s.id, nil)
 	for i, item := range items {
 		obj := item.(map[string]any)
 		id := obj["id"]
@@ -190,10 +177,14 @@ func aeonResponsesSSE(result *AeonResponsesResult, responseID string, requestBod
 		}
 		started := mergeAeonMap(obj, map[string]any{"status": "in_progress"})
 		if obj["type"] == "message" {
-			started["content"] = []any{}
-			emitItem("response.output_item.added", map[string]any{"item": started})
-			emitItem("response.content_part.added", map[string]any{"content_index": 0, "part": map[string]any{"type": "output_text", "text": "", "annotations": []any{}}})
-			emitItem("response.output_text.delta", map[string]any{"content_index": 0, "delta": result.Text})
+			if len(result.Text) < s.textBytes {
+				return fmt.Errorf("ASB final text disagrees with streamed text")
+			}
+			if s.textBytes < len(result.Text) {
+				if err := s.delta(result, result.Text[s.textBytes:]); err != nil {
+					return err
+				}
+			}
 			emitItem("response.output_text.done", map[string]any{"content_index": 0, "text": result.Text})
 			emitItem("response.content_part.done", map[string]any{"content_index": 0, "part": obj["content"].([]any)[0]})
 		} else {
@@ -208,7 +199,7 @@ func aeonResponsesSSE(result *AeonResponsesResult, responseID string, requestBod
 		}
 		emitItem("response.output_item.done", map[string]any{"item": obj})
 	}
-	completed := mergeAeonMap(base, map[string]any{
+	completed := mergeAeonMap(s.base, map[string]any{
 		"status": "completed",
 		"output": items,
 	})
@@ -218,9 +209,20 @@ func aeonResponsesSSE(result *AeonResponsesResult, responseID string, requestBod
 	if result.ActualServiceTier != "" {
 		completed["service_tier"] = result.ActualServiceTier
 	}
+	result.noteStorage(completed)
 	emit("response.completed", map[string]any{"type": "response.completed", "response": completed})
-	sb.WriteString("data: [DONE]\n\n")
-	return []byte(sb.String())
+	if s.err != nil {
+		return s.err
+	}
+	_, err := io.WriteString(s.w, "data: [DONE]\n\n")
+	return err
+}
+
+func (r *AeonResponsesResult) noteStorage(fields map[string]any) {
+	if r.chatStoreFull {
+		fields["store"] = false
+		fields["metadata"] = map[string]string{"asb_continuation": "not_saved_capacity"}
+	}
 }
 
 func mergeAeonMap(a, b map[string]any) map[string]any {
@@ -234,12 +236,6 @@ func mergeAeonMap(a, b map[string]any) map[string]any {
 	return out
 }
 
-// aeonStreamingBody 把静态 SSE 字节包成 http.Response 的 Body。
-// 下游按行读 SSE，一次性写完即可，不需要真流式。
-func aeonStreamingBody(payload []byte) io.ReadCloser {
-	return io.NopCloser(strings.NewReader(string(payload)))
-}
-
 func aeonBadRequest(err error) (*http.Response, error) {
 	return aeonErrorResponse(&AeonRPCError{Method: "/Request", HTTPStatus: http.StatusBadRequest, Message: err.Error()})
 }
@@ -248,7 +244,7 @@ func aeonBadRequest(err error) (*http.Response, error) {
 func aeonErrorResponse(err error) (*http.Response, error) {
 	status := http.StatusBadGateway
 	code := ErrorCodeUpstreamError
-	msg := err.Error()
+	msg := "ASB upstream request failed" // transport errors may contain a private endpoint or query credentials
 
 	var rpcErr *AeonRPCError
 	if ok := asAeonRPCError(err, &rpcErr); ok {
@@ -343,6 +339,13 @@ func executeAeonResponsesRequestForTier(ctx context.Context, account *auth.Accou
 	}
 	owner, _ := ctx.Value(aeonOwnerKey{}).(int64)
 	root := gjson.ParseBytes(requestBody)
+	if err := aeonValidateResponsesReasoning(root); err != nil {
+		return aeonBadRequest(err)
+	}
+	effort := aeonNormalizeEffort(root.Get("reasoning.effort").Str)
+	if effort == "" {
+		effort = "medium"
+	}
 	stream := root.Get("stream").Bool()
 	model := aeonResolveModel(account, root.Get("model").String())
 	credential := aeonStandbyKey(cfg, "", nil)
@@ -365,6 +368,9 @@ func executeAeonResponsesRequestForTier(ctx context.Context, account *auth.Accou
 		model = resume.park.model
 		kinds = resume.park.kinds
 		values = resume.values
+		if !resume.chat && resume.park.effort != "" {
+			effort = resume.park.effort
+		}
 		if !resume.chat || requestedTier == "" {
 			requestedTier = resume.park.requestedServiceTier
 		}
@@ -387,91 +393,123 @@ func executeAeonResponsesRequestForTier(ctx context.Context, account *auth.Accou
 		}
 		dynamicTools = plan.values
 	}
-	defer slot.release()
 	responseID := "resp_aeon_" + randomAeonID()
-	client, err := aeonHTTPClient(cfg)
-	if err != nil {
-		return aeonErrorResponse(err)
-	}
-	defer client.CloseIdleConnections()
-	result, err := executeAeonTurn(ctx, client, cfg, model, requestedTier, values, dynamicTools, kinds, resume, onText)
-	if err != nil {
-		return aeonErrorResponse(err)
-	}
-	storeChat := len(result.ToolCalls) == 0 && owner != 0 && account.DBID > 0 && root.Get("store").Type != gjson.False
-	if len(result.ToolCalls) > 0 || storeChat {
-		p := &aeonParked{owner: owner, account: account.DBID, credential: credential, thread: strings.Clone(result.ThreadID), turn: strings.Clone(result.TurnID), model: strings.Clone(model), kinds: kinds, completedTurns: result.previousTurns,
-			requestedServiceTier: requestedTier, actualServiceTier: result.ActualServiceTier}
-		if resume != nil {
-			p.tools, p.additional = resume.park.tools, resume.park.additional
-		} else {
-			p.tools = aeonDigestJSON(root.Get("tools").Raw, false)
-			p.additional = aeonAdditionalDigest(root.Get("input"))
-		}
-		if storeChat {
-			responseID = aeonChatPrefix + randomAeonID()
-			if err := aeonSaveChat(responseID, p); err != nil {
+	canStoreChat := owner != 0 && account.DBID > 0 && root.Get("store").Type != gjson.False
+	if canStoreChat {
+		responseID = aeonChatPrefix + randomAeonID()
+		if resume == nil && len(kinds) == 0 {
+			slot, err = aeonReserveNewChat(owner, responseID)
+			if err != nil {
 				return aeonErrorResponse(err)
 			}
-		} else {
-			p.seenText, p.seenRequests = result.seenText, result.seenRequests
-			if resume != nil && !resume.chat {
-				p.instructions = resume.park.instructions
-				p.history = resume.park.history
-				for _, digest := range resume.outputHashes {
-					p.history.add(digest)
+		}
+	}
+	ctx = withAeonEffort(ctx, effort)
+	run := func(ctx context.Context, live *aeonLiveStream) (*http.Response, error) {
+		defer slot.release()
+		client, err := aeonHTTPClient(cfg)
+		if err != nil {
+			return aeonErrorResponse(err)
+		}
+		defer client.CloseIdleConnections()
+		result, err := executeAeonTurn(ctx, client, cfg, model, requestedTier, values, dynamicTools, kinds, resume, onText)
+		if err != nil {
+			return aeonErrorResponse(err)
+		}
+		// Validate all remaining wire frames before publishing a claimable ID.
+		var deliver func() error
+		if live != nil {
+			deliver, err = live.prepareTerminal(result)
+			if err != nil {
+				return aeonErrorResponse(err)
+			}
+		}
+		storeChat := len(result.ToolCalls) == 0 && canStoreChat
+		if len(result.ToolCalls) > 0 || storeChat {
+			p := &aeonParked{owner: owner, account: account.DBID, credential: credential, thread: strings.Clone(result.ThreadID), turn: strings.Clone(result.TurnID), model: strings.Clone(model), kinds: kinds, completedTurns: result.previousTurns,
+				effort: effort, requestedServiceTier: requestedTier, actualServiceTier: result.ActualServiceTier}
+			if resume != nil {
+				p.tools, p.additional = resume.park.tools, resume.park.additional
+			} else {
+				p.tools = aeonDigestJSON(root.Get("tools").Raw, false)
+				p.additional = aeonAdditionalDigest(root.Get("input"))
+			}
+			if storeChat {
+				if err := slot.saveChat(responseID, p); err != nil {
+					rpc, full := err.(*AeonRPCError)
+					if !full || rpc.Method != "/ChatCapacity" {
+						return aeonErrorResponse(err)
+					}
+					// A previously admitted tool turn has already done the work.
+					// Never discard its answer or suggest retrying a consumed call.
+					result.chatStoreFull = true
+					if live != nil {
+						var encodeErr error
+						deliver, encodeErr = live.prepareTerminal(result)
+						if encodeErr != nil {
+							return aeonErrorResponse(encodeErr)
+						}
+					}
 				}
 			} else {
-				p.instructions = aeonDigestJSON(root.Get("instructions").Raw, false)
-				input := root.Get("input")
-				if input.IsArray() {
-					input.ForEach(func(_, it gjson.Result) bool {
-						p.history.add(aeonDigestJSON(it.Raw, true))
-						return true
-					})
-				} else if input.Exists() {
-					p.history.add(aeonDigestJSON(input.Raw, true))
+				p.seenText, p.seenRequests = result.seenText, result.seenRequests
+				if resume != nil && !resume.chat {
+					p.instructions = resume.park.instructions
+					p.history = resume.park.history
+					for _, digest := range resume.outputHashes {
+						p.history.add(digest)
+					}
+				} else {
+					p.instructions = aeonDigestJSON(root.Get("instructions").Raw, false)
+					input := root.Get("input")
+					if input.IsArray() {
+						input.ForEach(func(_, it gjson.Result) bool {
+							p.history.add(aeonDigestJSON(it.Raw, true))
+							return true
+						})
+					} else if input.Exists() {
+						p.history.add(aeonDigestJSON(input.Raw, true))
+					}
+				}
+				for _, it := range aeonOutputItems(result, responseID, requestBody) {
+					raw, _ := json.Marshal(it)
+					digest := aeonDigestJSON(string(raw), true)
+					p.history.add(digest)
+					p.lastOutput.add(digest)
+				}
+				for _, c := range result.ToolCalls {
+					p.calls = append(p.calls, aeonPendingCall{id: c.CallID, request: c.RequestID, custom: c.Custom})
+				}
+				if err := slot.park(responseID, p); err != nil {
+					return aeonErrorResponse(err)
 				}
 			}
-			for _, it := range aeonOutputItems(result, responseID, requestBody) {
-				raw, _ := json.Marshal(it)
-				digest := aeonDigestJSON(string(raw), true)
-				p.history.add(digest)
-				p.lastOutput.add(digest)
-			}
-			for _, c := range result.ToolCalls {
-				p.calls = append(p.calls, aeonPendingCall{id: c.CallID, request: c.RequestID, custom: c.Custom})
-			}
-			if err := slot.park(responseID, p); err != nil {
-				return aeonErrorResponse(err)
-			}
 		}
-	}
 
-	var body []byte
-	contentType := "application/json"
+		if live != nil {
+			return nil, deliver()
+		}
+		body := aeonResponsesJSON(result, responseID, requestBody)
+		header := make(http.Header, 3)
+		header.Set("Content-Type", "application/json")
+		header.Set("X-Aeon-Thread-Id", result.ThreadID)
+		if result.ActualServiceTier != "" {
+			header.Set(aeonActualTierHeader, result.ActualServiceTier)
+		}
+		if result.TurnID != "" {
+			header.Set("X-Aeon-Turn-Id", result.TurnID)
+		}
+
+		return &http.Response{
+			StatusCode:    http.StatusOK,
+			Status:        "200 OK",
+			Header:        header,
+			Body:          io.NopCloser(bytes.NewReader(body)),
+			ContentLength: int64(len(body)),
+		}, nil
+	}
 	if stream {
-		body = aeonResponsesSSE(result, responseID, requestBody)
-		contentType = "text/event-stream"
-	} else {
-		body = aeonResponsesJSON(result, responseID, requestBody)
+		return aeonRunStream(ctx, responseID, requestedTier, run)
 	}
-
-	header := make(http.Header, 3)
-	header.Set("Content-Type", contentType)
-	header.Set("X-Aeon-Thread-Id", result.ThreadID)
-	if result.ActualServiceTier != "" {
-		header.Set(aeonActualTierHeader, result.ActualServiceTier)
-	}
-	if result.TurnID != "" {
-		header.Set("X-Aeon-Turn-Id", result.TurnID)
-	}
-
-	return &http.Response{
-		StatusCode:    http.StatusOK,
-		Status:        "200 OK",
-		Header:        header,
-		Body:          aeonStreamingBody(body),
-		ContentLength: int64(len(body)),
-	}, nil
+	return run(ctx, nil)
 }

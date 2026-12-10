@@ -33,6 +33,7 @@ const aeonClientToolPrefix = "client_"
 type aeonToolKind struct {
 	name, namespace string
 	custom          bool
+	strict          *aeonStrictSchema
 }
 
 // Registration and decoding share this table; never resolve a missing scoped
@@ -132,8 +133,19 @@ func (p *aeonToolPlan) leaf(t gjson.Result, ns, wireNS string) (any, error) {
 	default:
 		return nil, fmt.Errorf("unsupported ASB tool type: %.64s", typ)
 	}
-	if strict := spec.Get("strict"); strict.Exists() && strict.Type != gjson.False && strict.Type != gjson.Null {
-		return nil, fmt.Errorf("ASB cannot enforce strict tool schemas")
+	strict, err := aeonUniqueFileField(spec, "strict")
+	if err != nil || strict.Type != gjson.False && strict.Type != gjson.True && strict.Type != gjson.Null {
+		return nil, fmt.Errorf("invalid ASB strict flag")
+	}
+	var strictSchema *aeonStrictSchema
+	if strict.Type == gjson.True {
+		if typ != "function" && typ != "" {
+			return nil, fmt.Errorf("ASB can enforce strict schemas only for function tools")
+		}
+		strictSchema, err = aeonCompileStrict(schema)
+		if err != nil {
+			return nil, err
+		}
 	}
 	if format := spec.Get("format"); format.Exists() && (!custom || !aeonOnlyFields(format, "type") || format.Get("type").String() != "text") {
 		return nil, fmt.Errorf("ASB custom tools support only text format")
@@ -162,7 +174,7 @@ func (p *aeonToolPlan) leaf(t gjson.Result, ns, wireNS string) (any, error) {
 	if p.count > 128 {
 		return nil, fmt.Errorf("too many ASB tools")
 	}
-	p.kinds[strings.Clone(aeonToolKey(wireNS, wire))] = aeonToolKind{name: strings.Clone(name), namespace: strings.Clone(ns), custom: custom}
+	p.kinds[strings.Clone(aeonToolKey(wireNS, wire))] = aeonToolKind{name: strings.Clone(name), namespace: strings.Clone(ns), custom: custom, strict: strictSchema}
 	fn := map[string]any{"name": wire, "inputSchema": inputSchema}
 	if description != "" {
 		fn["description"] = description
@@ -369,18 +381,12 @@ func aeonPlanTools(body []byte) (*aeonToolPlan, error) {
 	if size > 256<<10 {
 		return nil, fmt.Errorf("oversized ASB tools declaration")
 	}
-	if tools.Exists() {
+	if tools.Type != gjson.Null {
 		// The plan escapes this call; own only the bounded declaration, not
 		// the full request backing the read-only view.
 		if err := p.addList(gjson.Parse(strings.Clone(tools.Raw)), true); err != nil {
 			return nil, err
 		}
-	}
-	if choice := root.Get("tool_choice"); choice.Exists() && (choice.Type != gjson.String || choice.String() != "auto") {
-		if p.hasHostedSearch || aeonHostedSearchType(choice.String()) || aeonHostedSearchType(choice.Get("type").String()) {
-			return nil, fmt.Errorf("ASB does not provide hosted web search and supports only auto tool_choice")
-		}
-		return nil, fmt.Errorf("ASB supports only auto tool_choice")
 	}
 	var err error
 	if input := root.Get("input"); input.IsArray() {
@@ -400,8 +406,18 @@ func aeonPlanTools(body []byte) (*aeonToolPlan, error) {
 	if err != nil {
 		return nil, err
 	}
-	if v := root.Get("parallel_tool_calls"); v.Exists() && v.Type != gjson.True && !(v.Type == gjson.False && p.hasHostedSearch && p.count == 0) {
-		return nil, fmt.Errorf("ASB cannot disable parallel tool calls")
+	if choice := root.Get("tool_choice"); choice.Type != gjson.Null {
+		switch {
+		case choice.Type == gjson.String && choice.Str == "auto":
+		case choice.Type == gjson.String && choice.Str == "none" && p.count == 0:
+		case p.hasHostedSearch || aeonHostedSearchType(choice.String()) || aeonHostedSearchType(choice.Get("type").String()):
+			return nil, fmt.Errorf("ASB does not provide hosted web search and supports only auto tool_choice with tools")
+		default:
+			return nil, fmt.Errorf("ASB supports only auto tool_choice with tools; none requires no client tools")
+		}
+	}
+	if v := root.Get("parallel_tool_calls"); v.Type != gjson.Null && v.Type != gjson.True && !(v.Type == gjson.False && p.count == 0) {
+		return nil, fmt.Errorf("ASB cannot disable parallel tool calls with client tools")
 	}
 	return p, nil
 }
@@ -483,6 +499,10 @@ func aeonParseToolCall(tc gjson.Result, kinds map[string]aeonToolKind) (aeonTool
 		if !gjson.Valid(args) || !gjson.Parse(args).IsObject() {
 			return aeonToolCallItem{}, false
 		}
+	}
+	if kind.strict != nil && !kind.strict.matches(args) {
+		// Never expose an executable call whose arguments violate the promised schema.
+		return aeonToolCallItem{}, false
 	}
 	if kind.custom {
 		wrapped := gjson.Parse(args)

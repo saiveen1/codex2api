@@ -89,6 +89,11 @@ func aeonWireServiceTier(tier string) string {
 
 func aeonUsageTiers(resp *http.Response) usageServiceTiers {
 	actual := resp.Header.Get(aeonActualTierHeader)
+	if body, ok := resp.Body.(*aeonStreamBody); ok {
+		if final, ok := body.actual.Load().(string); ok {
+			actual = final
+		}
+	}
 	requested := resp.Header.Get(aeonRequestedTierHeader)
 	tiers := resolveUsageServiceTiers(actual, requested)
 	// Unlike the legacy Codex display fallback, ASB only displays what the

@@ -110,6 +110,26 @@ func TestAeonToolCallStreamsFunctionCall(t *testing.T) {
 	}
 }
 
+func TestAeonToolControlsRespectRegisteredTools(t *testing.T) {
+	for _, tc := range []struct {
+		body string
+		ok   bool
+	}{
+		{`{"tool_choice":"none","parallel_tool_calls":false}`, true},
+		{`{"tools":[],"tool_choice":"none","parallel_tool_calls":false}`, true},
+		{`{"tools":[{"type":"web_search"}],"tool_choice":"none"}`, true},
+		{`{"tools":[{"type":"function","name":"x"}],"tool_choice":"none"}`, false},
+		{`{"input":[{"type":"additional_tools","tool":{"name":"x"}}],"parallel_tool_calls":false}`, false},
+		{`{"tool_choice":"auto","parallel_tool_calls":"false"}`, false},
+		{`{"tools":[{"type":"function","name":"x","strict":false,"strict":true}]}`, false},
+		{`{"tools":[{"type":"custom","name":"x","strict":true}]}`, false},
+	} {
+		if err := validateAeonToolRequest([]byte(tc.body)); (err == nil) != tc.ok {
+			t.Errorf("validate %s: err=%v, want success=%v", tc.body, err, tc.ok)
+		}
+	}
+}
+
 func TestAeonAdditionalToolDeclarations(t *testing.T) {
 	const fn = `{"name":"read","input_schema":{"type":"object"}}`
 	for _, decl := range []string{

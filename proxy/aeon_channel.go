@@ -8,11 +8,16 @@ package proxy
 // 名字却永远调度不到（恒 503）。
 
 import (
+	"context"
+	"errors"
 	"net/http"
 	"strings"
+	"sync/atomic"
+	"time"
 
 	"github.com/codex2api/auth"
 	"github.com/codex2api/database"
+	"github.com/codex2api/security"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
 )
@@ -42,6 +47,72 @@ func rejectAeonEndpoint(c *gin.Context) bool {
 
 const aeonSearchSourcesInclude = "web_search_call.action.sources"
 
+// The executor's first-text callback may run on its streaming goroutine.
+type aeonFirstToken struct {
+	elapsed atomic.Int64
+}
+
+func (t *aeonFirstToken) mark(start time.Time) {
+	t.elapsed.CompareAndSwap(0, time.Since(start).Nanoseconds())
+}
+
+func (t *aeonFirstToken) milliseconds() int {
+	return int(time.Duration(t.elapsed.Load()).Milliseconds())
+}
+
+func applyAeonResponseUsage(entry *database.UsageLogInput, usage *UsageInfo) {
+	if usage == nil {
+		return
+	}
+	entry.PromptTokens, entry.CompletionTokens, entry.TotalTokens = usage.PromptTokens, usage.CompletionTokens, usage.TotalTokens
+	entry.InputTokens, entry.OutputTokens, entry.ReasoningTokens, entry.CachedTokens = usage.InputTokens, usage.OutputTokens, usage.ReasoningTokens, usage.CachedTokens
+	entry.ImageInputTokens, entry.ImageOutputTokens, entry.CachedImageInputTokens = usage.ImageInputTokens, usage.ImageOutputTokens, usage.CachedImageInputTokens
+	applyUsageCacheWritesToLog(entry, usage)
+}
+
+func aeonCompletedJSONEvent(ctx context.Context, resp *http.Response) ([]byte, error) {
+	body, err := readAllLimitedWithContinuousRetryKeepalive(ctx, resp.Body, maxUpstreamResponseBodyBytes)
+	if err != nil {
+		return nil, err
+	}
+	if !gjson.ValidBytes(body) || !gjson.GetBytes(body, "output").IsArray() {
+		return nil, errors.New("invalid ASB response JSON")
+	}
+	var prefix string
+	switch gjson.GetBytes(body, "status").String() {
+	case "completed":
+		prefix = `{"type":"response.completed","response":`
+	case "incomplete":
+		prefix = `{"type":"response.incomplete","response":`
+	default:
+		return nil, errors.New("invalid ASB response status")
+	}
+	return append(append([]byte(prefix), body...), '}'), nil
+}
+
+const aeonStreamFailureMessage = "ASB upstream stream failed"
+
+func classifyAeonStreamOutcome(ctxErr, readErr, writeErr error, completed bool, failure []byte) streamOutcome {
+	// A terminal frame with a downstream write error was not delivered.
+	outcome := classifyStreamOutcome(ctxErr, readErr, writeErr, completed && writeErr == nil)
+	if len(failure) > 0 && ctxErr == nil && writeErr == nil {
+		outcome = classifyResponseFailedOutcome(failure)
+	}
+	// Never publish or log upstream diagnostic text: it can contain private
+	// request data, URLs, and credential-bearing transport details.
+	if outcome.logStatusCode != http.StatusOK {
+		outcome.failureMessage = aeonStreamFailureMessage
+	}
+	return outcome
+}
+
+func aeonStreamHTTPStatus(status int) int {
+	if status == logStatusUpstreamStreamBreak {
+		return http.StatusBadGateway
+	}
+	return safeAeonHTTPStatus(status)
+}
+
 func rejectUnsupportedAeonInput(c *gin.Context, body []byte) bool {
 	if !isAeonRequest(c) {
 		return false
@@ -52,7 +123,11 @@ func rejectUnsupportedAeonInput(c *gin.Context, body []byte) bool {
 		return true
 	}
 	root := gjson.ParseBytes(body)
-	for _, field := range []string{"conversation", "background", "context_management"} {
+	if err := aeonValidateResponsesReasoning(root); err != nil {
+		writeOpenAICodedError(c, http.StatusBadRequest, "unsupported_parameter", err.Error())
+		return true
+	}
+	for _, field := range []string{"conversation", "background", "context_management", "access_programs"} {
 		v := root.Get(field)
 		if v.Exists() && v.Type != gjson.Null && v.Type != gjson.False && v.String() != "" {
 			writeOpenAICodedError(c, http.StatusBadRequest, "unsupported_parameter", "ASB does not support "+field)
@@ -80,8 +155,48 @@ func rejectUnsupportedAeonInput(c *gin.Context, body []byte) bool {
 	return false
 }
 
+func aeonRequestReasoningEffort(effort gjson.Result) (string, error) {
+	if effort.Type == gjson.Null {
+		return "", nil
+	}
+	if effort.Type == gjson.String {
+		if normalized := aeonNormalizeEffort(effort.Str); normalized != "" {
+			return normalized, nil
+		}
+	}
+	return "", errors.New("invalid ASB reasoning effort")
+}
+
+func aeonValidateResponsesReasoning(root gjson.Result) error {
+	if alias, err := aeonUniqueFileField(root, "reasoning_effort"); err != nil || alias.Type != gjson.Null {
+		return errors.New("ASB Responses expects reasoning.effort, not reasoning_effort")
+	}
+	reasoning, err := aeonUniqueFileField(root, "reasoning")
+	if err != nil || reasoning.Type != gjson.Null && !reasoning.IsObject() {
+		return errors.New("ASB reasoning must be an object")
+	}
+	effort, err := aeonUniqueFileField(reasoning, "effort")
+	if err != nil {
+		return errors.New("duplicate ASB reasoning.effort")
+	}
+	_, err = aeonRequestReasoningEffort(effort)
+	return err
+}
+
 // The resumed thread can inherit dynamic tools not present in this request.
-// Check its owned registration before accepting a request to disable parallel calls.
+func aeonValidateInheritedToolControls(body []byte, count int) error {
+	if count == 0 {
+		return nil
+	}
+	if gjson.GetBytes(body, "tool_choice").String() == "none" {
+		return errors.New("ASB cannot disable tools on a thread with client tools")
+	}
+	if gjson.GetBytes(body, "parallel_tool_calls").Type == gjson.False {
+		return errors.New("ASB cannot disable parallel tool calls on a thread with client tools")
+	}
+	return nil
+}
+
 func aeonHTTPContinuationAccount(c *gin.Context, owner int64, body []byte) (int64, bool) {
 	r, err := aeonLookupContinuation(owner, body, 0, "")
 	if err != nil {
@@ -91,15 +206,15 @@ func aeonHTTPContinuationAccount(c *gin.Context, owner int64, body []byte) (int6
 	if r == nil {
 		return 0, false
 	}
-	if gjson.GetBytes(body, "parallel_tool_calls").Type == gjson.False && len(r.park.kinds) != 0 {
-		writeOpenAICodedError(c, http.StatusBadRequest, "unsupported_parameter", "ASB cannot disable parallel tool calls on a thread with client tools")
+	if err := aeonValidateInheritedToolControls(body, len(r.park.kinds)); err != nil {
+		writeOpenAICodedError(c, http.StatusBadRequest, "unsupported_parameter", err.Error())
 		return 0, true
 	}
 	return r.park.account, false
 }
 
-// AeonVisibleModelIDs 是 Aeon 通道默认对外暴露的模型集合。
-// 账号显式配置了 models 列表时以账号列表为准，这里只是缺省值。
+// AeonVisibleModelIDs is the default catalog for ASB accounts without an
+// explicit model list.
 var AeonVisibleModelIDs = []string{
 	"gpt-6.2-sol",
 	"gpt-6.2-astra",
@@ -109,6 +224,27 @@ var AeonVisibleModelIDs = []string{
 	"gpt-6-luna",
 	"gpt-6-astra",
 	"gpt-5.6-luna",
+}
+
+func aeonValidRequestModel(model string) bool {
+	return model != "" && len(model) <= 64 && !strings.HasPrefix(model, "aeon/") && security.ValidateModelName(model) == nil
+}
+
+func aeonAccountModelIDs(cfg auth.AeonAccountConfig) []string {
+	if cfg.AccessToken == "" {
+		return nil
+	}
+	if len(cfg.Models) == 0 {
+		return AeonVisibleModelIDs
+	}
+	ids := make([]string, 0, len(cfg.Models))
+	for _, model := range cfg.Models {
+		id := strings.TrimPrefix(strings.TrimSpace(model), "aeon/")
+		if aeonValidRequestModel(id) {
+			ids = append(ids, id)
+		}
+	}
+	return ids
 }
 
 // aeonResolveModel 把下游模型名收敛成上游真实模型 ID。
@@ -127,40 +263,23 @@ func aeonResolveModel(account *auth.Account, model string) string {
 
 // aeonAccountSupportsModel 判断该 Aeon 账号能否服务指定模型。
 func aeonAccountSupportsModel(account *auth.Account, model string) bool {
-	if !account.CanUseAeon() {
-		return false
-	}
-	cfg := account.AeonConfig()
-	if cfg.AccessToken == "" {
+	if account == nil || !account.CanUseAeon() {
 		return false
 	}
 	target := aeonResolveModel(account, model)
-	if target == "" {
-		return false
-	}
-	// 账号显式声明模型列表时，只服务列表内的模型。
-	if len(cfg.Models) > 0 {
-		for _, m := range cfg.Models {
-			if strings.EqualFold(strings.TrimSpace(m), target) {
-				return true
-			}
-		}
-		return false
-	}
-	// 未声明列表：放行默认集合，同时允许账号自定义 default_model。
-	for _, m := range AeonVisibleModelIDs {
-		if strings.EqualFold(m, target) {
+	for _, id := range aeonAccountModelIDs(account.AeonConfig()) {
+		if strings.EqualFold(id, target) {
 			return true
 		}
 	}
-	return strings.EqualFold(cfg.DefaultModel, target)
+	return false
 }
 
 // aeonChannelAccountFilterWithGate 是 aeon 渠道 Key 的账号过滤器。
 func aeonChannelAccountFilterWithGate(model string, gate modelRateLimitGate) auth.AccountFilter {
 	model = strings.TrimSpace(model)
 	return func(account *auth.Account) bool {
-		if !account.CanUseAeon() {
+		if account == nil || !account.CanUseAeon() {
 			return false
 		}
 		routedModel := aeonResolveModel(account, model)

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 	"sync"
 	"time"
@@ -23,13 +24,12 @@ func withAeonOwner(ctx context.Context, owner int64) context.Context {
 }
 
 const (
-	aeonChatPrefix        = "resp_aeon_chat_"
-	aeonMaxChatTurns      = 256
-	aeonParkTTL           = 10 * time.Minute
-	aeonParkCapacity      = 256
-	aeonChatCachePerOwner = 16 // eviction policy for completed chat IDs, not request admission
-	aeonMaxChainItems     = 512
-	aeonMaxChainCalls     = 128
+	aeonChatPrefix    = "resp_aeon_chat_"
+	aeonMaxChatTurns  = 256
+	aeonParkTTL       = 10 * time.Minute
+	aeonParkCapacity  = 256 // per store, including checked-out slots
+	aeonMaxChainItems = 512
+	aeonMaxChainCalls = 128
 )
 
 var errAeonContinuation = errors.New("unknown, expired, consumed or mismatched ASB continuation")
@@ -89,7 +89,7 @@ func (p aeonTextPrefix) suffix(id string, full []byte, snapshot bool) ([]byte, e
 
 type aeonParked struct {
 	owner, account                  int64
-	thread, turn, model             string
+	thread, turn, model, effort     string
 	requestedServiceTier            string
 	actualServiceTier               string
 	credential                      string // one-way fingerprint, never the token
@@ -106,6 +106,7 @@ type aeonParked struct {
 type aeonAnswer struct {
 	id     string
 	custom bool
+	failed bool
 	values []any
 }
 type aeonResume struct {
@@ -117,13 +118,17 @@ type aeonResume struct {
 	values       []any // validated new message, never stored in the cache
 }
 
-// Kept separate so a stream of ordinary chats cannot evict pending tool calls.
-var aeonChatStore = struct {
-	sync.Mutex
-	entries map[string]*aeonParked
-}{entries: make(map[string]*aeonParked)}
+// Kept separate so ordinary chats cannot exhaust pending tool capacity.
+var (
+	aeonChatStore = newAeonContinuationStore()
+	aeonParkStore = newAeonContinuationStore()
+)
 
 func aeonSaveChat(id string, p *aeonParked) error {
+	return (*aeonParkSlot)(nil).saveChat(id, p)
+}
+
+func (s *aeonParkSlot) saveChat(id string, p *aeonParked) error {
 	if p.owner == 0 || p.account <= 0 {
 		return errors.New("ASB conversation requires a key owner and stable account")
 	}
@@ -136,34 +141,7 @@ func aeonSaveChat(id string, p *aeonParked) error {
 	}
 	turns[sha256.Sum256([]byte(p.turn))] = true
 	p.completedTurns = turns
-	aeonChatStore.Lock()
-	defer aeonChatStore.Unlock()
-	now := time.Now()
-	var oldest, oldestOwned string
-	owned := 0
-	for key, existing := range aeonChatStore.entries {
-		if !now.Before(existing.expires) {
-			delete(aeonChatStore.entries, key)
-			continue
-		}
-		if existing.owner == p.owner {
-			owned++
-			if oldestOwned == "" || existing.expires.Before(aeonChatStore.entries[oldestOwned].expires) {
-				oldestOwned = key
-			}
-		}
-		if oldest == "" || existing.expires.Before(aeonChatStore.entries[oldest].expires) {
-			oldest = key
-		}
-	}
-	if owned >= aeonChatCachePerOwner {
-		delete(aeonChatStore.entries, oldestOwned)
-	} else if len(aeonChatStore.entries) >= aeonParkCapacity {
-		delete(aeonChatStore.entries, oldest)
-	}
-	p.expires = now.Add(aeonParkTTL)
-	aeonChatStore.entries[id] = p
-	return nil
+	return aeonChatStore.save(s, id, p, "/ChatCapacity", "ASB conversation storage is full")
 }
 
 func aeonAdditionalDigest(input gjson.Result) aeonDigest {
@@ -241,23 +219,53 @@ func aeonLookupChat(owner int64, root gjson.Result, body []byte, account int64, 
 	if aeonChatStore.entries[key] != p || !time.Now().Before(p.expires) {
 		return nil, errAeonContinuation
 	}
-	delete(aeonChatStore.entries, key)
+	r.slot = aeonChatStore.checkoutLocked(key, p)
 	return r, nil
 }
 
-// A checked-out parked entry becomes one reservation, not a second slot.
-// The caller owns it until release or conversion to the next parked entry.
+// A checked-out entry becomes one reservation, not a second slot.
+// The caller owns it until release or conversion to the next entry.
 type aeonParkSlot struct {
+	store   *aeonContinuationStore
 	owner   int64
 	key     string
-	restore *aeonParked // cleared immediately before handing the first reply to HTTP
+	restore *aeonParked // cleared immediately before handing the first mutating RPC to HTTP
 }
 
-var aeonParkStore = struct {
+type aeonContinuationStore struct {
 	sync.Mutex
 	entries map[string]*aeonParked
-	slots   map[*aeonParkSlot]bool
-}{entries: make(map[string]*aeonParked), slots: make(map[*aeonParkSlot]bool)}
+	slots   map[string]*aeonParkSlot
+}
+
+func newAeonContinuationStore() *aeonContinuationStore {
+	return &aeonContinuationStore{entries: make(map[string]*aeonParked), slots: make(map[string]*aeonParkSlot)}
+}
+
+// Reserve only when a new turn is known to need a completed-chat handle.
+// Tool declarations never reserve capacity before a tool is actually requested.
+func aeonReserveNewChat(owner int64, id string) (*aeonParkSlot, error) {
+	store := aeonChatStore
+	store.Lock()
+	defer store.Unlock()
+	store.pruneLocked(time.Now())
+	if len(store.entries)+len(store.slots) >= aeonParkCapacity {
+		return nil, &AeonRPCError{Method: "/ChatCapacity", HTTPStatus: http.StatusTooManyRequests, Message: "ASB conversation storage is full"}
+	}
+	if store.entries[id] != nil || store.slots[id] != nil {
+		return nil, errors.New("duplicate ASB conversation ID")
+	}
+	s := &aeonParkSlot{store: store, owner: owner, key: id}
+	store.slots[id] = s
+	return s, nil
+}
+
+func (store *aeonContinuationStore) checkoutLocked(key string, p *aeonParked) *aeonParkSlot {
+	s := &aeonParkSlot{store: store, owner: p.owner, key: key, restore: p}
+	delete(store.entries, key)
+	store.slots[key] = s
+	return s
+}
 
 func (s *aeonParkSlot) beginReply() { s.restore = nil }
 
@@ -265,23 +273,47 @@ func (s *aeonParkSlot) release() {
 	if s == nil {
 		return
 	}
-	aeonParkStore.Lock()
-	defer aeonParkStore.Unlock()
-	if !aeonParkStore.slots[s] {
+	store := s.store
+	store.Lock()
+	defer store.Unlock()
+	if store.slots[s.key] != s {
 		return
 	}
-	delete(aeonParkStore.slots, s)
+	delete(store.slots, s.key)
 	if s.restore != nil && time.Now().Before(s.restore.expires) {
-		aeonParkStore.entries[s.key] = s.restore // preserve the original expiry
+		store.entries[s.key] = s.restore // preserve the original expiry
 	}
 }
 
-func aeonPruneLocked(now time.Time) {
-	for id, p := range aeonParkStore.entries {
+func (store *aeonContinuationStore) pruneLocked(now time.Time) {
+	for id, p := range store.entries {
 		if !now.Before(p.expires) {
-			delete(aeonParkStore.entries, id)
+			delete(store.entries, id)
 		}
 	}
+}
+
+func (store *aeonContinuationStore) save(s *aeonParkSlot, id string, p *aeonParked, method, fullMessage string) error {
+	store.Lock()
+	defer store.Unlock()
+	now := time.Now()
+	store.pruneLocked(now)
+	if store.entries[id] != nil || (store.slots[id] != nil && store.slots[id] != s) || (s != nil && s.owner != p.owner) {
+		return errors.New("invalid ASB continuation reservation")
+	}
+	if s != nil && s.store == store {
+		if store.slots[s.key] != s {
+			return errors.New("invalid ASB continuation reservation")
+		}
+		delete(store.slots, s.key)
+	} else if len(store.entries)+len(store.slots) >= aeonParkCapacity {
+		// Crossing between tool and chat stores doesn't reserve room in the
+		// destination. Never evict live IDs to admit a new entry.
+		return &AeonRPCError{Method: method, HTTPStatus: http.StatusTooManyRequests, Message: fullMessage}
+	}
+	p.expires = now.Add(aeonParkTTL)
+	store.entries[id] = p
+	return nil
 }
 
 func (s *aeonParkSlot) park(id string, p *aeonParked) error {
@@ -291,20 +323,7 @@ func (s *aeonParkSlot) park(id string, p *aeonParked) error {
 	if len(p.seenRequests) > aeonMaxChainCalls || len(p.seenText) > aeonMaxChainItems || len(p.thread) > 256 || len(p.turn) > 256 || len(p.model) > 256 {
 		return errors.New("ASB tool continuation exceeded its limit")
 	}
-	aeonParkStore.Lock()
-	defer aeonParkStore.Unlock()
-	now := time.Now()
-	aeonPruneLocked(now)
-	if aeonParkStore.entries[id] != nil || (s != nil && (s.owner != p.owner || !aeonParkStore.slots[s])) {
-		return errors.New("invalid ASB tool continuation reservation")
-	}
-	if s == nil && len(aeonParkStore.entries)+len(aeonParkStore.slots) >= aeonParkCapacity {
-		return &AeonRPCError{Method: "/ToolCapacity", HTTPStatus: 429, Message: "ASB pending tool continuation storage is full"}
-	}
-	delete(aeonParkStore.slots, s)
-	p.expires = now.Add(aeonParkTTL)
-	aeonParkStore.entries[id] = p
-	return nil
+	return aeonParkStore.save(s, id, p, "/ToolCapacity", "ASB pending tool continuation storage is full")
 }
 
 func aeonOutputKind(t string) bool {
@@ -347,9 +366,8 @@ func (images *aeonAnswerImages) validate() error {
 }
 
 func aeonAnswerValues(output gjson.Result, images *aeonAnswerImages) ([]any, error) {
-	if len(output.Raw) > 1<<20 {
-		return nil, errors.New("ASB tool output exceeds 1 MiB")
-	}
+	// Text uses the request body limit, while media is validated across all
+	// answers below using the ordinary ASB image limits.
 	text := func(s string) any { return map[string]any{"inputText": map[string]any{"text": s}} }
 	if output.Type == gjson.String {
 		return []any{text(output.String())}, nil
@@ -418,10 +436,18 @@ func aeonLookupContinuationForTier(owner int64, body []byte, claimAccount int64,
 	if input.IsArray() && input.Get("#").Int() > maxResponsesInputItems {
 		return nil, errors.New("too many ASB input items")
 	}
+	var items []gjson.Result
 	if prev.Type == gjson.String && strings.HasPrefix(prev.String(), aeonChatPrefix) {
-		return aeonLookupChat(owner, root, body, claimAccount, credential)
+		// A streamed response can announce its ID before it knows whether it
+		// ends in text or tool calls. The tail selects the store, not the ID alone.
+		if input.IsArray() {
+			items = input.Array()
+		}
+		if len(items) == 0 || !aeonOutputKind(items[len(items)-1].Get("type").String()) {
+			return aeonLookupChat(owner, root, body, claimAccount, credential)
+		}
 	}
-	if aeonIsNewTranscript(body) {
+	if prev.Type == gjson.Null && aeonIsNewTranscript(body) {
 		return nil, nil
 	}
 	wanted := prev.Exists() && prev.Type != gjson.Null
@@ -437,8 +463,7 @@ func aeonLookupContinuationForTier(owner int64, body []byte, claimAccount int64,
 	if !wanted {
 		return nil, nil
 	}
-	var items []gjson.Result
-	if input.IsArray() {
+	if items == nil && input.IsArray() {
 		items = input.Array()
 	}
 	if owner == 0 || len(items) == 0 || !aeonOutputKind(items[len(items)-1].Get("type").String()) {
@@ -453,7 +478,7 @@ func aeonLookupContinuationForTier(owner int64, body []byte, claimAccount int64,
 		return nil, errAeonContinuation
 	}
 	aeonParkStore.Lock()
-	aeonPruneLocked(time.Now())
+	aeonParkStore.pruneLocked(time.Now())
 	key := prev.String()
 	p := aeonParkStore.entries[key]
 	if key == "" {
@@ -489,6 +514,9 @@ func aeonLookupContinuationForTier(owner int64, body []byte, claimAccount int64,
 	if requestedTier != "" && aeonWireServiceTier(requestedTier) != aeonWireServiceTier(p.requestedServiceTier) {
 		return nil, errors.New("ASB tool continuation cannot change the service tier of an already admitted turn")
 	}
+	if value := root.Get("reasoning.effort"); value.Type != gjson.Null && aeonNormalizeEffort(value.Str) != p.effort {
+		return nil, errors.New("ASB tool continuation cannot change the effort of an already admitted turn")
+	}
 	cut := len(items) - len(p.calls)
 	if cut > 0 {
 		if cut != p.history.count && cut != p.lastOutput.count {
@@ -504,27 +532,24 @@ func aeonLookupContinuationForTier(owner int64, body []byte, claimAccount int64,
 	}
 	r := &aeonResume{park: p}
 	byID := make(map[string]aeonAnswer, len(p.calls))
-	size := 0
 	var images aeonAnswerImages
 	for _, it := range items[cut:] {
 		typ := it.Get("type").String()
-		id := it.Get("call_id").String()
-		if !aeonOutputKind(typ) || id == "" || byID[id].id != "" {
+		callID := it.Get("call_id")
+		id := callID.String()
+		if !aeonOutputKind(typ) || callID.Type != gjson.String || id == "" || byID[id].id != "" {
 			return nil, errAeonContinuation
 		}
-		if status := it.Get("status"); status.Exists() && status.String() != "completed" {
-			return nil, errors.New("ASB requires completed tool outputs")
+		status := it.Get("status")
+		failed := status.Type == gjson.String && status.Str == "incomplete"
+		if status.Exists() && status.String() != "completed" && !failed {
+			return nil, errors.New("ASB requires completed or incomplete tool outputs")
 		}
-		output := it.Get("output")
-		size += len(output.Raw)
-		if size > 2<<20 {
-			return nil, errors.New("ASB tool outputs exceed 2 MiB")
-		}
-		values, err := aeonAnswerValues(output, &images)
+		values, err := aeonAnswerValues(it.Get("output"), &images)
 		if err != nil {
 			return nil, err
 		}
-		byID[id] = aeonAnswer{id: id, custom: typ == "custom_tool_call_output", values: values}
+		byID[id] = aeonAnswer{id: id, custom: typ == "custom_tool_call_output", failed: failed, values: values}
 		r.outputHashes = append(r.outputHashes, aeonDigestJSON(it.Raw, true))
 	}
 	for _, c := range p.calls {
@@ -543,9 +568,7 @@ func aeonLookupContinuationForTier(owner int64, body []byte, claimAccount int64,
 		return nil, errAeonContinuation
 	}
 	if claimAccount != 0 {
-		r.slot = &aeonParkSlot{owner: owner, key: key, restore: p}
-		delete(aeonParkStore.entries, key)
-		aeonParkStore.slots[r.slot] = true
+		r.slot = aeonParkStore.checkoutLocked(key, p)
 	}
 	return r, nil
 }

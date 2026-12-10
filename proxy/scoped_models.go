@@ -238,10 +238,8 @@ func (h *Handler) buildScopedModelCatalog(ctx context.Context, row *database.API
 		}
 		visible++
 		if diagnosis.Channel == database.UpstreamChannelAeon {
-			for _, id := range AeonVisibleModelIDs {
-				if aeonAccountSupportsModel(account, id) {
-					addScopedModel(records, id, modelBackingCodex, time.Time{}, false)
-				}
+			for _, id := range aeonAccountModelIDs(account.AeonConfig()) {
+				addScopedModel(records, id, modelBackingCodex, time.Time{}, false)
 			}
 			continue
 		}
@@ -378,7 +376,7 @@ func (h *Handler) buildScopedModelCatalog(ctx context.Context, row *database.API
 	// surface. Global/OpenAI aliases and synthesized effort aliases belong to
 	// other providers and would make Cockpit's catalog diverge again.
 	channel := row.Limits.ResolveUpstreamChannel()
-	if channel != database.UpstreamChannelAntigravity && channel != database.UpstreamChannelClaude {
+	if channel != database.UpstreamChannelAntigravity && channel != database.UpstreamChannelClaude && channel != database.UpstreamChannelAeon {
 		// Global exact aliases are visible only when their concrete target is
 		// routeable in this key's account snapshot. Wildcards are patterns, not
 		// model IDs, and therefore never appear in /v1/models.

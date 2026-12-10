@@ -4238,6 +4238,15 @@ func (h *Handler) Responses(c *gin.Context) {
 	var aeonAccountID int64
 	ingressBody := rawBody
 	if isAeonRequest(c) {
+		if rejectDuplicateJSONField(c, rawBody, "model") || rejectDuplicateJSONField(c, rawBody, "stream") {
+			return
+		}
+		if effort := gjson.GetBytes(rawBody, "reasoning.effort"); effort.Type == gjson.String {
+			normalized, _ := aeonRequestReasoningEffort(effort) // Validated above.
+			if normalized != effort.Str {
+				rawBody, _ = sjson.SetBytes(rawBody, "reasoning.effort", normalized)
+			}
+		}
 		owner := requestAPIKeyID(c)
 		rawBody, err = resolveAeonFileIDs(owner, rawBody)
 		if err != nil {
@@ -4333,8 +4342,9 @@ func (h *Handler) Responses(c *gin.Context) {
 	rules := api.ResponsesAPIValidationRulesForModel(mappedModel)
 	switch upstreamChannel {
 	case database.UpstreamChannelAeon:
-		rules["model"] = append(rules["model"], api.ModelValidator(AeonVisibleModelIDs))
-		delete(rules, "service_tier") // ASB normalizes tier aliases and accepts explicit null.
+		// ASB uses the same account model declarations as /models.
+		delete(rules, "service_tier")     // ASB normalizes tier aliases and accepts explicit null.
+		delete(rules, "reasoning.effort") // Already validated by the ASB ingress.
 	case database.UpstreamChannelGrok:
 		// grok 渠道 Key 的模型由 Grok 上游校验，跳过网关侧模型白名单。
 	case database.UpstreamChannelAntigravity:
@@ -4359,6 +4369,10 @@ func (h *Handler) Responses(c *gin.Context) {
 	}
 
 	model := strings.TrimSpace(gjson.GetBytes(rawBody, "model").String())
+	if useAeon && !aeonValidRequestModel(gjson.GetBytes(rawBody, "model").String()) {
+		writeOpenAICodedError(c, http.StatusBadRequest, "invalid_request", "Invalid ASB model")
+		return
+	}
 	logModel := requestModel
 	if logModel == "" {
 		logModel = model
@@ -4398,6 +4412,10 @@ func (h *Handler) Responses(c *gin.Context) {
 	isStream := gjson.GetBytes(rawBody, "stream").Bool()
 	pin := pinnedAccountDispatchForRequest(c)
 	continuousRetryPolicy := pin.continuousRetryPolicy(continuousRetryPolicyForCall(nil))
+	if useAeon {
+		// An ASB turn is never replayed or staged for speculative retries.
+		continuousRetryPolicy = database.ContinuousRetryPolicy{}
+	}
 	rememberContinuousRetryPolicyForRequest(c, continuousRetryPolicy)
 	sessionIdentity := resolveTracedCodexRequestSession(c, rawBody, rawBody)
 	apiKeyID := requestAPIKeyID(c)
@@ -4450,6 +4468,9 @@ func (h *Handler) Responses(c *gin.Context) {
 	}
 	prepareDone := time.Now()
 	effectiveModel := effectiveRequestModel(codexBody, model)
+	if useAeon {
+		effectiveModel = model
+	}
 	logEffectiveModel := usageEffectiveModelForMapping(logModel, effectiveModel, mappingApplied)
 	if h.enforceAPIKeyLimitsAndReply(c, effectiveModel) {
 		return
@@ -4738,8 +4759,8 @@ func (h *Handler) Responses(c *gin.Context) {
 			c.JSON(http.StatusServiceUnavailable, gin.H{"error": gin.H{"message": proxyHint, "type": ErrorTypeServerError}})
 			return
 		}
-		// Pinned requests never read session affinity, so they do not write it.
-		if pin == nil && !retainedHTTPFallback && !continuousRetryBuffersAttempts(continuousRetryPolicy) {
+		// Pinned requests and ASB do not write ordinary Codex session affinity.
+		if !useAeon && pin == nil && !retainedHTTPFallback && !continuousRetryBuffersAttempts(continuousRetryPolicy) {
 			if !bindContinuousRetrySessionAffinityWithGuard(c.Request.Context(), h.store, affinityKey, account, proxyURL, affinityGuard) {
 				h.store.Release(account)
 				return
@@ -4795,7 +4816,13 @@ func (h *Handler) Responses(c *gin.Context) {
 			if lastUpstreamCancel != nil {
 				lastUpstreamCancel()
 			}
-			upstreamCtx, upstreamCancel := newDrainableUpstreamContext(c.Request.Context(), upstreamDrainTimeout)
+			var upstreamCtx context.Context
+			var upstreamCancel context.CancelFunc
+			if useAeon {
+				upstreamCtx, upstreamCancel = context.WithCancel(c.Request.Context())
+			} else {
+				upstreamCtx, upstreamCancel = newDrainableUpstreamContext(c.Request.Context(), upstreamDrainTimeout)
+			}
 			readCtx := upstreamResponseReadContext(c.Request.Context(), upstreamCtx, continuousRetryPolicy)
 			lastUpstreamCancel = upstreamCancel
 			ttftGuard := (*firstTokenTimeoutGuard)(nil)
@@ -4822,6 +4849,14 @@ func (h *Handler) Responses(c *gin.Context) {
 			var mappedModel string
 			var accountMappingApplied bool
 			if useAeon {
+				if err := ConsumeAPIKeyModelRequestQuota(c.Request.Context(), attemptEffectiveModel); err != nil {
+					stopTTFTGuard()
+					h.store.Release(account)
+					if !sendAPIKeyModelRequestQuotaError(c, err) && c.Request.Context().Err() == nil {
+						writeOpenAICodedError(c, http.StatusServiceUnavailable, "quota_unavailable", "Unable to check the ASB model request quota")
+					}
+					return
+				}
 				upstreamEndpoint = account.AeonConfig().GRPCURL
 				upstreamBody = rawBody
 				serviceTier = h.aeonRequestedServiceTier(c, account, rawBody)
@@ -5256,6 +5291,9 @@ func (h *Handler) Responses(c *gin.Context) {
 				}
 				streamAttempt = h.newContinuousRetryStreamAttempt(continuousRetryBuffersAttempts(continuousRetryPolicy), c.Writer, flusher)
 				streamWriter := h.newAttemptStreamFlushWriter(c, streamAttempt, c.Writer, flusher)
+				if useAeon {
+					streamWriter.policy = StreamFlushPolicyImmediate
+				}
 				streamWriter.diag = streamDiag
 				clientGone := false
 				var pendingFirstTokenEvents bytes.Buffer
@@ -5278,14 +5316,24 @@ func (h *Handler) Responses(c *gin.Context) {
 						return false
 					}
 					streamDiag.markUpstreamFrame()
-					if account.IsGrokAPI() || continuousRetryBuffersAttempts(continuousRetryPolicy) {
-						compactionDigests.addPayload(data)
-					} else {
-						h.recordCompactionProvenanceFromPayload(context.Background(), account, data)
-					}
 					parsed := gjson.ParseBytes(data)
 					eventType := normalizedUpstreamSSEEventType(sseEvent, data)
-					ApplyCodexUsageEventFrame(h.store, account, eventType, parsed, time.Now())
+					if useAeon && (eventType == "response.failed" || eventType == "error") {
+						usage = extractUsageFromResult(parsed.Get("response.usage"))
+						terminalFailurePayload = terminalUpstreamErrorPayload(data)
+						gotTerminal, abortedForHTTPError = true, !c.Writer.Written()
+						pendingFirstTokenEvents.Reset()
+						streamWriter.DiscardBuffered()
+						return false
+					}
+					if !useAeon {
+						if account.IsGrokAPI() || continuousRetryBuffersAttempts(continuousRetryPolicy) {
+							compactionDigests.addPayload(data)
+						} else {
+							h.recordCompactionProvenanceFromPayload(context.Background(), account, data)
+						}
+						ApplyCodexUsageEventFrame(h.store, account, eventType, parsed, time.Now())
+					}
 					ttftGuard.MarkProgress(eventType)
 					isFirstToken := isLooseFirstTokenResult(parsed)
 					if isFirstToken {
@@ -5394,7 +5442,13 @@ func (h *Handler) Responses(c *gin.Context) {
 				})
 				// 仅在真的写过 body 时才做收尾 flush:flusher.Flush 会先提交 HTTP 200 header,
 				// 零写入时提前 flush 会让循环外的 c.JSON(4xx) 失效(status 已定型为 200)。
-				if writeErr == nil && wroteAnyBody {
+				if useAeon {
+					if writeErr == nil && gotTerminal && len(terminalFailurePayload) == 0 && !reqGuard.IsTripped() {
+						writeErr = streamWriter.Finalize()
+					} else {
+						streamWriter.DiscardBuffered()
+					}
+				} else if writeErr == nil && wroteAnyBody {
 					writeErr = streamWriter.Flush()
 				}
 				// 已写正文后的上游断流：合成 response.failed 终态（code=
@@ -5407,7 +5461,11 @@ func (h *Handler) Responses(c *gin.Context) {
 					if modelAt > delivered {
 						streamBreakIdentity.model = ""
 					}
-					if err := writeResponsesStreamBreakEventWithIdentity(streamWriter, streamBreakIdentity); err != nil {
+					breakWriter := streamWriter
+					if useAeon {
+						breakWriter = newStreamFlushWriter(c.Writer, flusher)
+					}
+					if err := writeResponsesStreamBreakEventWithIdentity(breakWriter, streamBreakIdentity); err != nil {
 						log.Printf("写入合成 response.failed 断流事件失败 (OpenAI Responses relay): %v", err)
 					}
 				}
@@ -5464,11 +5522,15 @@ func (h *Handler) Responses(c *gin.Context) {
 			}
 			outcome = annotateStreamBreakDiagnostics(outcome, streamDiag)
 			ttftGuard.Stop()
-			if outcome.verifyAccountAuth {
+			if !useAeon && outcome.verifyAccountAuth {
 				h.store.VerifyAccountAuthAsync(account)
 			}
 			var responseFailedDecision codex429Decision
-			if len(terminalFailurePayload) > 0 && !outcome.terminalLocal {
+			if useAeon && !outcome.guardTripped {
+				if !isFirstTokenTimeoutOutcome(outcome) {
+					outcome = classifyAeonStreamOutcome(c.Request.Context().Err(), readErr, writeErr, gotTerminal, terminalFailurePayload)
+				}
+			} else if !useAeon && len(terminalFailurePayload) > 0 && !outcome.terminalLocal {
 				outcome = classifyResponseFailedOutcome(terminalFailurePayload)
 				if withContinuousRetryDeadlinePending(c.Request.Context(), func() {
 					responseFailedDecision = h.applyResponseFailedCooldown(account, terminalFailurePayload, resp, attemptEffectiveModel)
@@ -5564,6 +5626,8 @@ func (h *Handler) Responses(c *gin.Context) {
 						},
 					})
 				}
+			} else if useAeon && isStream && len(terminalFailurePayload) != 0 && c.Writer.Written() && c.Request.Context().Err() == nil && writeErr == nil {
+				writeCommittedResponsesRetryError(c, outcome.failureMessage)
 			} else if isStream && outcome.terminalLocal {
 				writeContinuousRetryLocalResponsesError(c)
 			} else if isStream && abortedForHTTPError && !downstreamWrote {
@@ -5612,7 +5676,7 @@ func (h *Handler) Responses(c *gin.Context) {
 			}
 			if outcome.logStatusCode != http.StatusOK {
 				log.Printf("OpenAI Responses 流异常结束 (account %d, status %d): %s，已转发约 %d 字符", account.ID(), outcome.logStatusCode, outcome.failureMessage, deltaCharCount)
-				if deltaCharCount > 0 {
+				if deltaCharCount > 0 && (!useAeon || usage == nil) {
 					estOutputTokens := deltaCharCount / 3
 					if estOutputTokens < 1 {
 						estOutputTokens = 1
@@ -5669,6 +5733,11 @@ func (h *Handler) Responses(c *gin.Context) {
 			h.logUsageForRequest(c, logInput)
 
 			resp.Body.Close()
+			if useAeon {
+				// ASB outcomes do not establish ordinary Codex account health.
+				h.store.Release(account)
+				return
+			}
 			if outcome.penalize {
 				recyclePooledClient(account, proxyURL)
 				h.reportStreamOutcomeFailure(account, outcome, time.Duration(totalDuration)*time.Millisecond)
@@ -7663,27 +7732,33 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 		}
 		validator := api.NewValidator(rawBody)
 		rules := api.ChatCompletionValidationRules()
-		delete(rules, "service_tier") // ASB normalizes tier aliases and accepts explicit null.
+		delete(rules, "service_tier")     // ASB normalizes tier aliases and accepts explicit null.
+		delete(rules, "reasoning_effort") // Use the same validator as ASB Responses.
 		if !validator.ValidateRequest(rules).Valid {
 			api.SendError(c, validator.ToAPIError())
 			return
 		}
 		root := gjson.ParseBytes(rawBody)
-		logModel := strings.TrimSpace(root.Get("model").String())
-		model := aeonResolveModel(nil, logModel)
-		if logModel == "" || strings.TrimPrefix(logModel, "aeon/") == "" || security.ValidateModelName(model) != nil {
+		model := root.Get("model").String()
+		logModel := model
+		if !aeonValidRequestModel(model) {
 			writeOpenAICodedError(c, http.StatusBadRequest, "invalid_request", "Invalid ASB model")
 			return
 		}
-		for _, field := range []string{"model", "stream", "store", "tools", "tool_choice", "parallel_tool_calls", "response_format", "stream_options", "include", "service_tier", "serviceTier", "speed"} {
+		for _, field := range []string{"model", "stream", "store", "tools", "tool_choice", "parallel_tool_calls", "response_format", "stream_options", "include", "reasoning_effort", "service_tier", "serviceTier", "speed"} {
 			if rejectDuplicateJSONField(c, rawBody, field) {
 				return
 			}
 		}
+		effort, err := aeonRequestReasoningEffort(root.Get("reasoning_effort"))
+		if err != nil {
+			writeOpenAICodedError(c, http.StatusBadRequest, "unsupported_parameter", err.Error())
+			return
+		}
 		var unsupported bool
 		root.ForEach(func(key, value gjson.Result) bool {
 			switch key.String() {
-			case "model", "messages", "stream", "tools", "tool_choice", "parallel_tool_calls", "n", "service_tier", "serviceTier", "speed":
+			case "model", "messages", "stream", "tools", "tool_choice", "parallel_tool_calls", "n", "reasoning_effort", "service_tier", "serviceTier", "speed":
 				return true
 			case "include":
 				// Only forward the hosted search extension; do not expose other Responses includes in Chat.
@@ -7796,6 +7871,9 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 		messages = gjson.GetBytes(attachmentBody, "input").Array()
 		isStream := root.Get("stream").Bool()
 		asb := map[string]any{"model": model, "stream": isStream, "store": false}
+		if effort != "" {
+			asb["reasoning"] = map[string]any{"effort": effort}
+		}
 		for _, field := range []string{"tool_choice", "parallel_tool_calls", "include"} {
 			if v := root.Get(field); v.Type != gjson.Null {
 				asb[field] = json.RawMessage(v.Raw)
@@ -8004,8 +8082,11 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 		entry := database.UsageLogInput{
 			AccountID: account.ID(), Channel: database.UpstreamChannelAeon, Endpoint: endpoint, InboundEndpoint: endpoint,
 			UpstreamEndpoint: account.AeonConfig().GRPCURL, Model: logModel, EffectiveModel: model, Stream: isStream, AttemptIndex: 1,
+			ReasoningEffort: effort,
 		}
+		var firstToken aeonFirstToken
 		defer func() {
+			entry.FirstTokenMs = firstToken.milliseconds()
 			entry.DurationMs = int(time.Since(start).Milliseconds())
 			h.logUsageForRequest(c, &entry)
 		}()
@@ -8024,7 +8105,8 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 			fail(http.StatusServiceUnavailable, "proxy_unavailable", err.Error())
 			return
 		}
-		ctx := withAeonOwner(c.Request.Context(), owner)
+		ctx, cancel := context.WithCancel(withAeonOwner(c.Request.Context(), owner))
+		defer cancel()
 		if err := ConsumeAPIKeyModelRequestQuota(ctx, model); err != nil {
 			if sendAPIKeyModelRequestQuotaError(c, err) {
 				entry.StatusCode = c.Writer.Status()
@@ -8036,16 +8118,13 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 		}
 		// One executor call; no Codex transport fallback, retry or cooldown.
 		tier := h.aeonRequestedServiceTier(c, account, rawBody)
-		resp, err := executeAeonResponsesRequestForTier(ctx, account, upstreamBody, proxyURL, tier, func() {
-			entry.FirstTokenMs = int(time.Since(start).Milliseconds())
-			noteUpstreamFirstToken(c)
-		})
+		resp, err := executeAeonResponsesRequestForTier(ctx, account, upstreamBody, proxyURL, tier, func() { firstToken.mark(start) })
 		if err != nil {
 			fail(http.StatusBadGateway, ErrorCodeUpstreamError, "ASB request failed")
 			return
 		}
 		defer resp.Body.Close()
-		recordAeonUsageTiers(c, &entry, resp)
+		defer recordAeonUsageTiers(c, &entry, resp)
 		markPinnedUpstreamResponse(c, resp)
 		if resp.StatusCode != http.StatusOK {
 			body, err := readUpstreamErrorBody(ctx, resp.Body)
@@ -8065,33 +8144,49 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 		if isStream {
 			setSSEStreamHeaders(c, "text/event-stream")
 			writer := h.newStreamFlushWriter(c, c.Writer, c.Writer)
+			writer.policy = StreamFlushPolicyImmediate
+			guardCoord := NewGuardTerminationCoordinator(reqGuard, cancel, resp.Body)
 			translator := NewStreamTranslator(chunkID, logModel, created)
 			includeUsage := root.Get("stream_options.include_usage").Bool()
 			var completed bool
+			var failure []byte
 			var writeErr error
 			readErr := ReadSSEStreamWithEvent(resp.Body, func(event string, data []byte) bool {
-				if err := ObserveEvent(reqGuard, projector, event, data); err != nil {
+				event = normalizedUpstreamSSEEventType(event, data)
+				if err := ObserveEvent(reqGuard, projector, event, data); err != nil || reqGuard.IsTripped() {
+					_ = guardCoord.HandleTripped(reqGuard.TrippedReason(), writer.DiscardBuffered)
 					return false
 				}
 				parsed := gjson.ParseBytes(data)
+				if event == "response.failed" || event == "error" || isResponsesSuccessTerminalEvent(event) {
+					usage = extractUsageFromResult(parsed.Get("response.usage"))
+				}
+				if event == "response.failed" || event == "error" {
+					failure = terminalUpstreamErrorPayload(data)
+					return false
+				}
 				translation := translator.TranslateParsedResult(parsed)
 				if translation.Failed {
+					failure = malformedToolArgumentsFailurePayload(translator.ToolArgumentsError())
 					return false
 				}
 				chunk := translation.Chunk
 				if event == "response.output_item.added" && parsed.Get("item.type").String() == "function_call" && parsed.Get("item.namespace").Exists() {
 					chunk, _ = sjson.SetBytes(chunk, "choices.0.delta.tool_calls.0.namespace", parsed.Get("item.namespace").String())
 				}
-				if translation.Terminal {
-					usage = extractUsageFromResult(parsed.Get("response.usage"))
+				actualTier := parsed.Get("response.service_tier").String()
+				if translation.Terminal && len(chunk) > 0 {
 					chunk, _ = sjson.DeleteBytes(chunk, "usage")
+					if actualTier != "" {
+						chunk, _ = sjson.SetBytes(chunk, "service_tier", actualTier)
+					}
 				}
 				if len(chunk) > 0 {
 					writeErr = writer.WriteSSEData(chunk)
 				}
 				if translation.Terminal {
 					if writeErr == nil && includeUsage && usage != nil {
-						usageChunk, _ := json.Marshal(openAIStreamChunk{ID: chunkID, Object: "chat.completion.chunk", Model: logModel, Created: created, Choices: []streamChoice{}, Usage: usage})
+						usageChunk, _ := json.Marshal(openAIStreamChunk{ID: chunkID, Object: "chat.completion.chunk", Model: logModel, Created: created, Choices: []streamChoice{}, Usage: usage, ServiceTier: actualTier})
 						writeErr = writer.WriteSSEData(usageChunk)
 					}
 					if writeErr == nil {
@@ -8101,28 +8196,43 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 				}
 				return !completed && writeErr == nil
 			})
-			if reqGuard.IsTripped() {
-				writer.DiscardBuffered()
-				entry.StatusCode, entry.UpstreamErrorKind = http.StatusBadGateway, outputguard.TriggeredCode
-				_ = SendDownstreamGuardTerminalHTTP(c, nil, nil, "chat", reqGuard.TrippedReason())
-				return
-			}
 			if writeErr == nil && completed {
-				writeErr = writer.Flush()
+				writeErr = writer.Finalize()
 			}
-			if writeErr != nil || readErr != nil || !completed {
+			outcome := OverlayGuardOutcome(classifyAeonStreamOutcome(c.Request.Context().Err(), readErr, writeErr, completed, failure), reqGuard)
+			entry.StatusCode, entry.UpstreamErrorKind = outcome.logStatusCode, outcome.failureKind
+			entry.ErrorMessage = usageLogFailureMessage(outcome.logStatusCode, outcome.failureMessage)
+			applyAeonResponseUsage(&entry, usage)
+			if outcome.guardTripped {
+				_ = SendDownstreamGuardTerminalHTTP(c, nil, nil, "chat", reqGuard.TrippedReason())
+			} else if outcome.logStatusCode != http.StatusOK {
 				writer.DiscardBuffered()
-				fail(http.StatusBadGateway, ErrorCodeUpstreamStreamBreak, "No complete ASB Chat stream received")
-				return
+				if c.Request.Context().Err() == nil && writeErr == nil {
+					if c.Writer.Written() {
+						if len(failure) != 0 {
+							writeCommittedChatRetryError(c, outcome.failureMessage)
+						} else {
+							_ = writeChatCompletionsStreamBreakEvent(newStreamFlushWriter(c.Writer, c.Writer))
+						}
+					} else {
+						c.Header("Content-Type", "application/json; charset=utf-8")
+						code := ErrorCodeUpstreamError
+						if outcome.logStatusCode == logStatusUpstreamStreamBreak {
+							code = ErrorCodeUpstreamStreamBreak
+						}
+						writeOpenAICodedError(c, aeonStreamHTTPStatus(outcome.logStatusCode), code, outcome.failureMessage)
+					}
+				}
 			}
+			return
 		} else {
-			body, err := io.ReadAll(resp.Body)
-			if err != nil || !gjson.ValidBytes(body) || gjson.GetBytes(body, "status").String() != "completed" {
+			terminal, err := aeonCompletedJSONEvent(ctx, resp)
+			if err != nil {
 				fail(http.StatusBadGateway, ErrorCodeUpstreamError, "Invalid ASB response")
 				return
 			}
-			terminal := append(append([]byte(`{"type":"response.completed","response":`), body...), '}')
-			if err := ObserveEvent(reqGuard, projector, "response.completed", terminal); err != nil {
+			parsed := gjson.ParseBytes(terminal)
+			if err := ObserveEvent(reqGuard, projector, parsed.Get("type").String(), terminal); err != nil {
 				entry.StatusCode, entry.UpstreamErrorKind = http.StatusBadGateway, outputguard.TriggeredCode
 				_ = SendDownstreamGuardTerminalHTTP(c, nil, nil, "chat", reqGuard.TrippedReason())
 				return
@@ -8133,20 +8243,18 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 				return
 			}
 			var text strings.Builder
-			response := gjson.ParseBytes(body)
+			response := parsed.Get("response")
 			for _, item := range response.Get("output").Array() {
 				if item.Get("type").String() == "message" {
 					text.WriteString(aeonExtractContentText(item.Get("content")))
 				}
 			}
 			usage = extractUsageFromResult(response.Get("usage"))
-			c.Data(http.StatusOK, "application/json", BuildCompactChatResponse(chunkID, logModel, response.Get("created_at").Int(), text.String(), "", toolCalls, usage, "", entry.ActualServiceTier))
+			finishReason := responsesIncompleteFinishReason(parsed.Get("type").String(), response.Get("incomplete_details.reason").String())
+			c.Data(http.StatusOK, "application/json", BuildCompactChatResponse(chunkID, logModel, response.Get("created_at").Int(), text.String(), "", toolCalls, usage, finishReason, response.Get("service_tier").String()))
 		}
 		entry.StatusCode = http.StatusOK
-		if usage != nil {
-			entry.PromptTokens, entry.CompletionTokens, entry.TotalTokens = usage.PromptTokens, usage.CompletionTokens, usage.TotalTokens
-			entry.InputTokens, entry.OutputTokens, entry.ReasoningTokens, entry.CachedTokens = usage.InputTokens, usage.OutputTokens, usage.ReasoningTokens, usage.CachedTokens
-		}
+		applyAeonResponseUsage(&entry, usage)
 		return
 	}
 
