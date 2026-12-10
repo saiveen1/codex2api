@@ -530,7 +530,6 @@ type AeonResponsesResult struct {
 	chatStoreFull     bool
 	late              *aeonReceipt
 	usageSeen         map[aeonDigest]bool
-	usageID           aeonDigest
 	// ToolCalls 是本次调用要求客户端执行的工具；非空时本轮以工具调用结束。
 	ToolCalls     []aeonToolCallItem
 	previousTurns map[aeonDigest]bool
@@ -621,7 +620,11 @@ func executeAeonTurnWithTimeouts(ctx context.Context, client *http.Client, cfg a
 		}
 		return len(previousTurns) < aeonMaxChatTurns
 	}
-	if chat {
+	if chat && resume.park.ephemeral {
+		// Ephemeral threads have no stored session to Resume. Attach authenticates
+		// the live thread before AddUserMessage; completedTurns filters old frames.
+		threadID = resume.park.thread
+	} else if chat {
 		method = aeonMethodResume
 		threadID = resume.park.thread
 		res, err := aeonCallUnary(ctx, client, cfg, method, map[string]any{"threadId": threadID, "wait": true, "sharedAccess": false})
@@ -826,6 +829,9 @@ func executeAeonTurnWithTimeouts(ctx context.Context, client *http.Client, cfg a
 	admitted, bound = true, turnID != ""
 	result := &AeonResponsesResult{Model: model, ThreadID: threadID, TurnID: turnID, StatusCode: http.StatusOK, ActualServiceTier: actualTier}
 	result.usageSeen = usageSeen
+	if resume != nil {
+		result.Usage = resume.interruptedUsage
+	}
 	result.previousTurns = previousTurns
 	result.seenRequests = make(map[string]bool)
 	result.seenText = make(map[aeonDigest]aeonTextPrefix)
@@ -1199,8 +1205,10 @@ scanLoop:
 			if usageSeen[digest] {
 				continue
 			}
-			result.usageID = digest
-			result.Usage = usage
+			if len(usageSeen) >= aeonMaxChainItems || !result.addUsage(usage) {
+				return nil, textError("ASB usage exceeded the gateway accounting limit")
+			}
+			usageSeen[digest] = true
 			if usageTail != nil {
 				return result, nil
 			}
@@ -1245,27 +1253,32 @@ scanLoop:
 		}
 		return result, nil
 	}
-	if err := stream.Err(); err != nil {
-		// A successful tool reply is irrevocable. Recover its response by
-		// attaching to the bound turn once, without reissuing any answers.
-		if resume != nil && !chat && len(resume.answers) > 0 && bound && lastSent < 0 &&
-			len(result.ToolCalls) == 0 && result.Usage == nil &&
-			len(result.seenRequests) == len(resume.park.seenRequests) && !errors.Is(err, bufio.ErrTooLong) {
-			onlyReplay := true
-			for _, item := range items {
-				if !item.hasPrior || item.highWater > 0 {
-					onlyReplay = false
-					break
-				}
-			}
-			if onlyReplay {
-				attachCancel()
-				_ = attachResp.Body.Close()
-				readOnly := *resume
-				readOnly.answers = nil
-				return executeAeonTurnWithTimeouts(ctx, client, cfg, model, requestedTier, nil, nil, kinds, &readOnly, onText, firstTimeout, idleTimeout)
+	err := stream.Err()
+	// A successful tool reply is irrevocable. Recover its response by
+	// attaching to the bound turn once, without reissuing any answers.
+	if resume != nil && !chat && len(resume.answers) > 0 && bound && lastSent < 0 &&
+		len(result.ToolCalls) == 0 &&
+		len(result.seenRequests) == len(resume.park.seenRequests) && !errors.Is(err, bufio.ErrTooLong) {
+		onlyReplay := true
+		for _, item := range items {
+			if !item.hasPrior || item.highWater > 0 {
+				onlyReplay = false
+				break
 			}
 		}
+		if onlyReplay {
+			attachCancel()
+			_ = attachResp.Body.Close()
+			readOnly := *resume
+			readOnly.answers = nil
+			park := *readOnly.park
+			park.usageSeen = usageSeen
+			readOnly.park = &park
+			readOnly.interruptedUsage = result.Usage
+			return executeAeonTurnWithTimeouts(ctx, client, cfg, model, requestedTier, nil, nil, kinds, &readOnly, onText, firstTimeout, idleTimeout)
+		}
+	}
+	if err != nil {
 		message := "ASB Attach stream read failed"
 		if errors.Is(err, bufio.ErrTooLong) {
 			message = fmt.Sprintf("ASB Attach frame exceeded the gateway budget (%d bytes)", frameBudget)

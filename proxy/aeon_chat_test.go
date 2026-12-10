@@ -81,6 +81,11 @@ func TestAeonChatHTTP(t *testing.T) {
 				<-r.Context().Done()
 				return
 			}
+			if mode == "plain" {
+				for i := 0; i < 2; i++ {
+					fmt.Fprintf(w, `{"result":{"notification":{"threadTokenUsageUpdated":{"params":{"turnId":%q,"tokenUsage":{"last":{"inputTokens":3,"outputTokens":2},"total":{"totalTokens":5}}}}}}}`+"\n", task)
+				}
+			}
 			fmt.Fprintf(w, `{"result":{"notification":{"threadTokenUsageUpdated":{"params":{"turnId":%q,"tokenUsage":{"last":{"inputTokens":11,"outputTokens":7,"totalTokens":18}}}}}}}`+"\n", task)
 			fmt.Fprintf(w, `{"result":{"notification":{"turnCompleted":{"params":{"turn":{"id":%q,"status":"TURN_STATUS_COMPLETED"}}}}}}`+"\n", task)
 		case aeonMethodAddMessage:
@@ -191,7 +196,7 @@ func TestAeonChatHTTP(t *testing.T) {
 		return request(key, "/v1/chat/completions", "application/json", strings.NewReader(body))
 	}
 	const plain = `{"model":"gpt-6.2-sol","messages":[{"role":"system","content":"keep roles"},{"role":"user","content":"plain"}],"stream":false}`
-	if rec := chat(owner, plain); rec.Code != http.StatusOK || gjson.Get(rec.Body.String(), "choices.0.message.content").String() != "plain-answer" || gjson.Get(rec.Body.String(), "usage.total_tokens").Int() != 18 {
+	if rec := chat(owner, plain); rec.Code != http.StatusOK || gjson.Get(rec.Body.String(), "choices.0.message.content").String() != "plain-answer" || gjson.Get(rec.Body.String(), "usage.total_tokens").Int() != 23 {
 		t.Fatalf("non-streaming Chat: %d %s", rec.Code, rec.Body)
 	}
 	stream := chat(owner, `{"model":"gpt-6.2-sol","messages":[{"role":"user","content":"stream"}],"stream":true,"stream_options":{"include_usage":true}}`)
@@ -226,6 +231,15 @@ func TestAeonChatHTTP(t *testing.T) {
 		t.Fatalf("non-streaming Chat tool call: %d %s", parked.Code, parked.Body)
 	}
 	continuation := fmt.Sprintf(`{"model":"gpt-6.2-sol","messages":[%s,%s,{"role":"tool","tool_call_id":%q,"content":[{"type":"text","text":"tool-result"},{"type":"image_url","image_url":{"url":%q}}]}],"tools":[%s]}`, user, message.Raw, call.Get("id").String(), imageURL, tool)
+	for _, changed := range []string{
+		strings.Replace(continuation, user, `{"role":"system","content":"changed"},`+user, 1),
+		strings.Replace(continuation, "tool-answer", "edited answer", 1),
+	} {
+		rec := chat(owner, changed)
+		if rec.Code != http.StatusBadRequest || answers.Load() != 0 || adds.Load() != 3 {
+			t.Fatalf("modified Chat history accepted: %d %s", rec.Code, rec.Body)
+		}
+	}
 	for _, key := range []string{other, owner} {
 		body := continuation
 		if key == other {
@@ -258,9 +272,16 @@ func TestAeonChatHTTP(t *testing.T) {
 	if err != nil || len(logs) != 4 {
 		t.Fatalf("expected four successful ASB usage rows; rows=%d err=%v", len(logs), err)
 	}
+	var counted int
 	for _, entry := range logs {
+		if entry.TotalTokens == 23 && entry.InputTokens == 14 && entry.OutputTokens == 9 {
+			counted++
+		}
 		if entry.AccountID != selected.ID() || entry.Endpoint != "/v1/chat/completions" || entry.InboundEndpoint != "/v1/chat/completions" || entry.ViaWebsocket {
 			t.Fatalf("unexpected ASB usage attribution: account=%d endpoint=%s inbound=%s ws=%v", entry.AccountID, entry.Endpoint, entry.InboundEndpoint, entry.ViaWebsocket)
 		}
+	}
+	if counted != 1 {
+		t.Fatal("expected one Chat usage row with both distinct receipts")
 	}
 }

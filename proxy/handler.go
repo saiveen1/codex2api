@@ -7926,7 +7926,6 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 		}
 		input := make([]any, 0, len(messages))
 		calls := make(map[string]string)
-		trailingOutputs, pendingBatchSize := 0, 0
 		for _, msg := range messages {
 			role, content := msg.Get("role").String(), msg.Get("content")
 			if role == "tool" {
@@ -7938,20 +7937,24 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 				}
 				delete(calls, id)
 				input = append(input, map[string]any{"type": typ + "_output", "call_id": id, "output": json.RawMessage(content.Raw)})
-				trailingOutputs++
 				continue
 			}
 			if len(calls) > 0 {
 				writeOpenAICodedError(c, http.StatusBadRequest, "invalid_tool_continuation", "ASB needs all tool outputs before the next message")
 				return
 			}
-			trailingOutputs, pendingBatchSize = 0, 0
 			toolCalls := msg.Get("tool_calls")
 			if msg.Get("tool_call_id").Type != gjson.Null || toolCalls.Type != gjson.Null && (role != "assistant" || !toolCalls.IsArray()) {
 				writeOpenAICodedError(c, http.StatusBadRequest, "invalid_request", "Invalid ASB Chat tool message")
 				return
 			}
-			if content.Type != gjson.Null {
+			if toolCalls.Get("#").Int() > 0 && content.Type == gjson.String {
+				// Chat projects ASB's output_text item as a plain string.
+				// Reconstruct that item so the shared history check sees the echo.
+				if content.Str != "" {
+					input = append(input, map[string]any{"type": "message", "role": role, "content": []any{map[string]any{"type": "output_text", "text": content.Str, "annotations": []any{}}}})
+				}
+			} else if content.Type != gjson.Null {
 				input = append(input, map[string]any{"type": "message", "role": role, "content": json.RawMessage(content.Raw)})
 			}
 			var chatCalls []openAIToolCall
@@ -7980,7 +7983,6 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 				}
 				chatCalls = append(chatCalls, parsed)
 				calls[id.String()] = typ
-				pendingBatchSize++
 			}
 			if len(chatCalls) > 0 {
 				items := convertMessagesToInputSlice([]openAIMessage{{Role: "assistant", ToolCalls: chatCalls}})
@@ -7995,13 +7997,6 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 		if len(calls) > 0 {
 			writeOpenAICodedError(c, http.StatusBadRequest, "invalid_tool_continuation", "ASB needs all outstanding tool outputs")
 			return
-		}
-		if trailingOutputs > 0 && trailingOutputs == pendingBatchSize {
-			// Chat clients echo the assistant/history but lack the Responses item
-			// IDs. Submit the terminal output batch using ASB's bare continuation
-			// form. Ownership, exact pending call IDs/types and the original
-			// credentials are validated by the continuation helpers, not the echo.
-			input = input[len(input)-trailingOutputs:]
 		}
 		asb["input"] = input
 		upstreamBody, err := json.Marshal(asb)

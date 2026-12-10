@@ -64,6 +64,10 @@ func TestAeonParkedTurnRoundTrip(t *testing.T) {
 			}
 			w.Header().Set("Content-Type", "application/x-ndjson")
 			w.(http.Flusher).Flush()
+			if n == 5 {
+				fmt.Fprintln(w, strings.Replace(receiptFrame, "110", "15", 1))
+				return // premature EOF after a fresh receipt
+			}
 			if n == 3 {
 				return
 			}
@@ -78,6 +82,8 @@ func TestAeonParkedTurnRoundTrip(t *testing.T) {
 			} else if n == 4 {
 				fmt.Fprintln(w, strings.Join([]string{receiptFrame, before, snapshot, strings.Replace(fn, `"r2"`, `"r3"`, 1)}, "\n"))
 			} else {
+				fmt.Fprintln(w, strings.Replace(receiptFrame, "110", "15", 1)) // replay
+				fmt.Fprintln(w, strings.Replace(receiptFrame, "110", "23", 1))
 				fmt.Fprintln(w, strings.Join([]string{before, strings.Replace(snapshot, "before+suffix", "before+suffix+last", 1), custom, fn, strings.Replace(after, `"turnId":"T"`, `"turnId":"old"`, 1), after, done}, "\n"))
 			}
 		case aeonMethodRespond:
@@ -168,11 +174,14 @@ func TestAeonParkedTurnRoundTrip(t *testing.T) {
 	}
 	lastBody := []byte(fmt.Sprintf(`{"previous_response_id":%q,"input":[{"type":"function_call_output","call_id":%q,"output":"ok"}]}`, gjson.GetBytes(secondPark, "id").String(), gjson.GetBytes(secondPark, "output.1.call_id").String()))
 	completed := post(lastBody, 200)
+	if gjson.GetBytes(completed, "usage.total_tokens").Int() != 52 {
+		t.Fatalf("lost or duplicate usage on reattach: %s", completed)
+	}
 	if gjson.GetBytes(completed, "output.0.content.0.text").String() != "+lastafter" || gjson.GetBytes(completed, "output.#").Int() != 1 {
 		t.Fatalf("stale frames escaped: %s", completed)
 	}
 	post(body, 400)
-	if answers.Load() != 3 || adds.Load() != 1 || attaches.Load() != 5 {
+	if answers.Load() != 3 || adds.Load() != 1 || attaches.Load() != 6 {
 		t.Fatalf("replayed RPC: replies=%d, adds=%d, attaches=%d", answers.Load(), adds.Load(), attaches.Load())
 	}
 }
@@ -279,8 +288,8 @@ func TestAeonCompletedChatResume(t *testing.T) {
 			io.WriteString(w, `{"thread":{"id":"H"}}`)
 		case aeonMethodAttach:
 			n := attaches.Add(1)
-			if req.Get("threadId").String() != "H" || resumes.Load() != n-1 {
-				t.Error("Attach did not follow Resume on the same thread")
+			if req.Get("threadId").String() != "H" || resumes.Load() != 0 {
+				t.Error("ephemeral chat must attach directly to the original thread")
 			}
 			w.Header().Set("Content-Type", "application/x-ndjson")
 			w.(http.Flusher).Flush()
@@ -364,7 +373,7 @@ func TestAeonCompletedChatResume(t *testing.T) {
 		t.Fatalf("store:false or stale turn: %s", third.Raw)
 	}
 	post(11, fmt.Sprintf(`{"input":"ask4","previous_response_id":%q}`, third.Get("id").String()), 400)
-	if adds.Load() != 3 || attaches.Load() != 3 || resumes.Load() != 2 {
+	if adds.Load() != 3 || attaches.Load() != 3 || resumes.Load() != 0 {
 		t.Fatalf("RPCs replayed: add=%d attach=%d resume=%d", adds.Load(), attaches.Load(), resumes.Load())
 	}
 }

@@ -292,7 +292,7 @@ func TestAeonFastContinuations(t *testing.T) {
 	}
 	post(prefix+`}`, 200, "fast", "fast")
 	post(prefix+`}`, 400, "", "")
-	if adds.Load() != 5 || resumes.Load() != 3 || replies.Load() != 1 || attaches.Load() != 6 {
+	if adds.Load() != 5 || resumes.Load() != 0 || replies.Load() != 1 || attaches.Load() != 6 {
 		t.Fatalf("continuation replayed or left its thread: add=%d resume=%d reply=%d attach=%d", adds.Load(), resumes.Load(), replies.Load(), attaches.Load())
 	}
 }

@@ -11,6 +11,7 @@ import (
 )
 
 type parkedSnapshot struct {
+	Ephemeral                                                  bool
 	Owner, Account                                             int64
 	Thread, Turn, Model, Effort, Requested, Actual, Credential string
 	Instructions                                               aeonDigest
@@ -71,7 +72,7 @@ func (s *strictSnapshot) restore() *aeonStrictSchema {
 	return v
 }
 func snapshotPark(p *aeonParked) parkedSnapshot {
-	v := parkedSnapshot{Owner: p.owner, Account: p.account, Thread: p.thread, Turn: p.turn, Model: p.model, Effort: p.effort, Requested: p.requestedServiceTier, Actual: p.actualServiceTier, Credential: p.credential, Instructions: p.instructions, Completed: p.completedTurns, Seen: p.seenRequests, Expires: p.expires, History: prefixSnapshot{p.history.count, p.history.sum}, Last: prefixSnapshot{p.lastOutput.count, p.lastOutput.sum}}
+	v := parkedSnapshot{Ephemeral: p.ephemeral, Owner: p.owner, Account: p.account, Thread: p.thread, Turn: p.turn, Model: p.model, Effort: p.effort, Requested: p.requestedServiceTier, Actual: p.actualServiceTier, Credential: p.credential, Instructions: p.instructions, Completed: p.completedTurns, Seen: p.seenRequests, Expires: p.expires, History: prefixSnapshot{p.history.count, p.history.sum}, Last: prefixSnapshot{p.lastOutput.count, p.lastOutput.sum}}
 	v.UsageSeen = make(map[aeonDigest]bool, len(p.usageSeen)+1)
 	for id := range p.usageSeen {
 		v.UsageSeen[id] = true
@@ -96,7 +97,7 @@ func snapshotPark(p *aeonParked) parkedSnapshot {
 	return v
 }
 func (v parkedSnapshot) restore() *aeonParked {
-	p := &aeonParked{owner: v.Owner, account: v.Account, thread: v.Thread, turn: v.Turn, model: v.Model, effort: v.Effort, requestedServiceTier: v.Requested, actualServiceTier: v.Actual, credential: v.Credential, instructions: v.Instructions, completedTurns: v.Completed, seenRequests: v.Seen, usageSeen: v.UsageSeen, expires: v.Expires, history: aeonHistoryDigest{v.History.Count, v.History.Digest}, lastOutput: aeonHistoryDigest{v.Last.Count, v.Last.Digest}}
+	p := &aeonParked{ephemeral: v.Ephemeral, owner: v.Owner, account: v.Account, thread: v.Thread, turn: v.Turn, model: v.Model, effort: v.Effort, requestedServiceTier: v.Requested, actualServiceTier: v.Actual, credential: v.Credential, instructions: v.Instructions, completedTurns: v.Completed, seenRequests: v.Seen, usageSeen: v.UsageSeen, expires: v.Expires, history: aeonHistoryDigest{v.History.Count, v.History.Digest}, lastOutput: aeonHistoryDigest{v.Last.Count, v.Last.Digest}}
 	p.kinds = make(map[string]aeonToolKind, len(v.Tools))
 	for k, t := range v.Tools {
 		p.kinds[k] = aeonToolKind{name: t.Name, namespace: t.Namespace, nonemptySource: t.Source, custom: t.Custom, additional: t.Additional, disabled: t.Disabled, schema: t.Schema, strict: t.Strict.restore()}

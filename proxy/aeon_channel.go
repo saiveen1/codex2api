@@ -175,6 +175,10 @@ func aeonValidateResponsesReasoning(root gjson.Result) error {
 	if err != nil || reasoning.Type != gjson.Null && !reasoning.IsObject() {
 		return errors.New("ASB reasoning must be an object")
 	}
+	summary, err := aeonUniqueFileField(reasoning, "summary")
+	if err != nil || summary.Type != gjson.Null && (summary.Type != gjson.String || summary.Str != "auto") {
+		return errors.New("ASB supports only automatic reasoning.summary")
+	}
 	effort, err := aeonUniqueFileField(reasoning, "effort")
 	if err != nil {
 		return errors.New("duplicate ASB reasoning.effort")

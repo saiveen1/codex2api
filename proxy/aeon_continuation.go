@@ -117,6 +117,7 @@ type aeonParked struct {
 	actualServiceTier           string
 	credential                  string // one-way fingerprint, never the token
 	instructions                aeonDigest
+	ephemeral                   bool // Prewarm supplied the live thread ID
 	completedTurns              map[aeonDigest]bool
 	kinds                       map[string]aeonToolKind
 	history, lastOutput         aeonHistoryDigest
@@ -135,12 +136,13 @@ type aeonAnswer struct {
 	values []any
 }
 type aeonResume struct {
-	park         *aeonParked
-	answers      []aeonAnswer
-	outputHashes []aeonDigest
-	chat         bool
-	slot         *aeonParkSlot
-	values       []any // validated new message, never stored in the cache
+	interruptedUsage map[string]any // same HTTP request, after a read-only reattach
+	park             *aeonParked
+	answers          []aeonAnswer
+	outputHashes     []aeonDigest
+	chat             bool
+	slot             *aeonParkSlot
+	values           []any // validated new message, never stored in the cache
 }
 
 // Kept separate so ordinary chats cannot exhaust pending tool capacity.

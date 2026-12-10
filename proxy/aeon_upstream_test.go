@@ -82,6 +82,9 @@ func fakeASBServer(t *testing.T, reply string, afterFirstDelta ...func(context.C
 
 		case aeonMethodAddMessage:
 			atomic.AddInt32(&addCalls, 1)
+			if got := gjson.GetBytes(raw, "request.summary.string").String(); got != "REASONING_SUMMARY_STRING_AUTO" {
+				t.Errorf("unexpected summary sent to AddUserMessage: %q", got)
+			}
 			if _, err := uuid.Parse(gjson.GetBytes(raw, "request.clientUserMessageId").String()); err != nil || gjson.GetBytes(raw, "request.effort").String() != "medium" {
 				t.Error("AddUserMessage must include a message UUID and default effort")
 			}
@@ -551,6 +554,9 @@ func TestAeonHandlerUsesExistingCodexAccount(t *testing.T) {
 	if models.Code != http.StatusOK || gjson.Get(models.Body.String(), "data.0.id").String() != "gpt-6.2-sol" {
 		t.Fatalf("ASB model list: %d %s", models.Code, models.Body)
 	}
+	if rec := request(http.MethodPost, "/v1/responses", `{"model":"gpt-6.2-sol","input":"ping","reasoning":{"summary":"detailed"}}`); rec.Code != 400 || gjson.Get(rec.Body.String(), "error.code").String() != "unsupported_parameter" || atomic.LoadInt32(addCalls) != 0 {
+		t.Fatalf("unsupported summary reached ASB: %d %s", rec.Code, rec.Body)
+	}
 	for _, rec := range []*httptest.ResponseRecorder{
 		request(http.MethodGet, "/v1/responses", ""),
 		request(http.MethodPost, "/v1/responses", `{"model":"gpt-6.2-sol","input":"ping","tools":[{"type":"unknown_tool"}]}`),
@@ -564,7 +570,7 @@ func TestAeonHandlerUsesExistingCodexAccount(t *testing.T) {
 	globalAeonPool.standby = nil
 	globalAeonPool.mu.Unlock()
 
-	recorder := request(http.MethodPost, "/v1/responses", `{"model":"gpt-6.2-sol","input":"ping","stream":true}`)
+	recorder := request(http.MethodPost, "/v1/responses", `{"model":"gpt-6.2-sol","input":"ping","stream":true,"reasoning":{"summary":"auto"}}`)
 
 	if recorder.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200; body=%s", recorder.Code, recorder.Body.String())

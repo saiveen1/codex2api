@@ -45,6 +45,36 @@ func aeonTailFrames(ctx context.Context, scanner *bufio.Scanner) <-chan []byte {
 	return frames
 }
 
+// Each distinct last receipt describes one model call within the turn.
+func (r *AeonResponsesResult) addUsage(usage map[string]any) bool {
+	if r.Usage == nil {
+		r.Usage = usage
+		return true
+	}
+	return addAeonCounts(r.Usage, usage)
+}
+
+func addAeonCounts(dst, src map[string]any) bool {
+	for key, value := range src {
+		switch count := value.(type) {
+		case int64:
+			prior, _ := dst[key].(int64)
+			if count > (1<<63-1)-prior {
+				return false
+			}
+			dst[key] = prior + count
+		case map[string]any:
+			prior, ok := dst[key].(map[string]any)
+			if !ok {
+				dst[key] = count
+			} else if !addAeonCounts(prior, count) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 func aeonUsageFingerprint(params gjson.Result, usage map[string]any) aeonDigest {
 	// The cumulative snapshot distinguishes successive equally sized model calls.
 	// Without it identical receipts on reattach have ambiguous ownership.

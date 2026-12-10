@@ -429,7 +429,7 @@ func executeAeonResponsesRequestForTier(ctx context.Context, account *auth.Accou
 		}
 		storeChat := len(result.ToolCalls) == 0 && canStoreChat
 		if len(result.ToolCalls) > 0 || storeChat {
-			p := &aeonParked{owner: owner, account: account.DBID, credential: credential, thread: strings.Clone(result.ThreadID), turn: strings.Clone(result.TurnID), model: strings.Clone(model), kinds: kinds, completedTurns: result.previousTurns,
+			p := &aeonParked{ephemeral: resume == nil || resume.park.ephemeral, owner: owner, account: account.DBID, credential: credential, thread: strings.Clone(result.ThreadID), turn: strings.Clone(result.TurnID), model: strings.Clone(model), kinds: kinds, completedTurns: result.previousTurns,
 				effort: effort, requestedServiceTier: requestedTier, actualServiceTier: result.ActualServiceTier}
 			if storeChat {
 				if err := slot.saveChat(responseID, p); err != nil {
@@ -451,9 +451,6 @@ func executeAeonResponsesRequestForTier(ctx context.Context, account *auth.Accou
 			} else {
 				p.seenText, p.seenRequests = result.seenText, result.seenRequests
 				p.late, p.usageSeen = result.late, result.usageSeen
-				if result.Usage != nil {
-					p.usageSeen[result.usageID] = true
-				}
 				if resume != nil && !resume.chat {
 					p.instructions = resume.park.instructions
 					p.history = resume.park.history
