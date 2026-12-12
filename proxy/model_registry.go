@@ -72,6 +72,7 @@ type ModelSyncResult struct {
 }
 
 var builtinModelInfos = []ModelInfo{
+	modelInfoForID("gpt-6.3-astra", ModelSourceBuiltin),
 	// gpt-6.2 系列（Astra/Sol）：6.2 代旗舰，先内置兜底，保证冷启动 / 未同步的
 	// 部署也能直接调用，不必等一次同步或一次带清单的请求。官方文档同步与
 	// manifest 学习同样能发现它们（major 6 > 5 放行）。

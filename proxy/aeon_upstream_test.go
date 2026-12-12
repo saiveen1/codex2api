@@ -495,6 +495,9 @@ func TestAeonChannelSupportsModel(t *testing.T) {
 	if !aeonAccountSupportsModel(acc, "gpt-6.2-sol") {
 		t.Fatal("默认模型应可路由")
 	}
+	if !aeonAccountSupportsModel(acc, "aeon/gpt-6.3-astra") {
+		t.Fatal("default catalog must route GPT-6.3 Astra")
+	}
 	if !aeonAccountSupportsModel(acc, "aeon/gpt-6.1-terra") {
 		t.Fatal("带前缀的可见模型应可路由")
 	}
@@ -503,7 +506,7 @@ func TestAeonChannelSupportsModel(t *testing.T) {
 	}
 	// 显式列表收窄
 	acc.Models = []string{"gpt-6-luna"}
-	if aeonAccountSupportsModel(acc, "gpt-6.2-sol") {
+	if aeonAccountSupportsModel(acc, "gpt-6.2-sol") || aeonAccountSupportsModel(acc, "gpt-6.3-astra") {
 		t.Fatal("显式列表外的模型不应路由")
 	}
 	if !aeonAccountSupportsModel(acc, "gpt-6-luna") {

@@ -100,7 +100,7 @@ func TestGPT61SolUsesIndependentSolPricing(t *testing.T) {
 	assertFloatEqual(t, long.OutputPricePerMToken, 15)
 }
 
-func TestGPT62SolAndAstraUseIndependentPricing(t *testing.T) {
+func TestVersionedSolAndAstraUseIndependentPricing(t *testing.T) {
 	previous := currentModelPricingOverrides()
 	SetModelPricingOverrides(nil)
 	t.Cleanup(func() { SetModelPricingOverrides(previous) })
@@ -114,6 +114,7 @@ func TestGPT62SolAndAstraUseIndependentPricing(t *testing.T) {
 	}{
 		{"gpt-6.2-sol", 2, 0.1, 10, 4, 0.2, 15, 3, 6},
 		{"gpt-6.2-astra", 8, 0.4, 40, 16, 0.8, 60, 3, 6},
+		{"gpt-6.3-astra", 8, 0.4, 40, 16, 0.8, 60, 0, 0},
 	} {
 		for _, model := range []string{
 			tc.model,
@@ -143,6 +144,29 @@ func TestGPT62SolAndAstraUseIndependentPricing(t *testing.T) {
 				assertFloatEqual(t, p.UltrafastMultiplierAfter, tc.ultrafastAfter)
 			})
 		}
+	}
+}
+
+func TestGPT63AstraContextBoundaryAndFastPricing(t *testing.T) {
+	previous := currentModelPricingOverrides()
+	SetModelPricingOverrides(nil)
+	t.Cleanup(func() { SetModelPricingOverrides(previous) })
+	for _, tc := range []struct {
+		tokens                                       int
+		tier                                         string
+		input, cached, writeShort, writeLong, output float64
+	}{
+		{272000, "", 8, 0.4, 10, 20, 40},
+		{272000, "fast", 16, 0.8, 20, 40, 80},
+		{272001, "", 16, 0.8, 20, 40, 60},
+		{272001, "fast", 32, 1.6, 40, 80, 120},
+	} {
+		got := CalculateCostBreakdownWithCacheWrites(tc.tokens, 1, 1, 1, 1, "gpt-6.3-astra", tc.tier)
+		assertFloatEqual(t, got.InputPricePerMToken, tc.input)
+		assertFloatEqual(t, got.CacheReadPricePerMToken, tc.cached)
+		assertFloatEqual(t, got.CacheWrite5mPricePerMToken, tc.writeShort)
+		assertFloatEqual(t, got.CacheWrite1hPricePerMToken, tc.writeLong)
+		assertFloatEqual(t, got.OutputPricePerMToken, tc.output)
 	}
 }
 

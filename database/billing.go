@@ -25,6 +25,8 @@ type ModelPricing struct {
 	// to use CacheReadPricePerMToken for cached input tokens.
 	CacheWrite5mPricePerMToken float64
 	CacheWrite1hPricePerMToken float64
+	// Applied only to explicit cache-write rates; derived rates already use the context-tier input price.
+	LongCacheWriteMultiplier float64
 
 	LongInputPricePerMToken             float64
 	LongInputPricePerMTokenPriority     float64
@@ -149,6 +151,19 @@ var (
 			LongCacheReadPricePerMToken: 0.8,
 			UltrafastMultiplier:         3.0,
 			UltrafastMultiplierAfter:    6.0,
+		}},
+		// GPT-6.3 Astra supports Fast but not the GPT-6.2 Ultrafast promotion.
+		{model: "gpt-6.3-astra", pricing: ModelPricing{
+			LongContextThresholdTokens:  272001, // The short tier includes exactly 272,000 input tokens.
+			LongCacheWriteMultiplier:    2,
+			InputPricePerMToken:         8.0,
+			OutputPricePerMToken:        40.0,
+			CacheReadPricePerMToken:     0.4,
+			CacheWrite5mPricePerMToken:  10.0,
+			CacheWrite1hPricePerMToken:  20.0,
+			LongInputPricePerMToken:     16.0,
+			LongOutputPricePerMToken:    60.0,
+			LongCacheReadPricePerMToken: 0.8,
 		}},
 		{model: "gpt-6-luna", pricing: ModelPricing{
 			InputPricePerMToken:         0.1,
@@ -562,10 +577,14 @@ func CalculateCostBreakdownWithCacheWritesAt(inputTokens, outputTokens, cachedTo
 	cacheWrite5mPrice := pricing.CacheWrite5mPricePerMToken
 	if cacheWrite5mPrice <= 0 {
 		cacheWrite5mPrice = inputPrice * 1.25
+	} else if longContextApplied && pricing.LongCacheWriteMultiplier > 0 {
+		cacheWrite5mPrice *= pricing.LongCacheWriteMultiplier
 	}
 	cacheWrite1hPrice := pricing.CacheWrite1hPricePerMToken
 	if cacheWrite1hPrice <= 0 {
 		cacheWrite1hPrice = inputPrice * 2
+	} else if longContextApplied && pricing.LongCacheWriteMultiplier > 0 {
+		cacheWrite1hPrice *= pricing.LongCacheWriteMultiplier
 	}
 
 	uncachedInputTokens := inputTokens
@@ -635,6 +654,8 @@ func normalizeCodexBillingModel(model string) (string, bool) {
 		return "gpt-6.2-sol", true
 	case strings.HasPrefix(compact, "gpt-6.2-astra") || strings.HasPrefix(compact, "gpt6.2-astra"):
 		return "gpt-6.2-astra", true
+	case strings.HasPrefix(compact, "gpt-6.3-astra") || strings.HasPrefix(compact, "gpt6.3-astra"):
+		return "gpt-6.3-astra", true
 	case strings.HasPrefix(compact, "gpt-6-luna") || strings.HasPrefix(compact, "gpt6-luna"):
 		return "gpt-6-luna", true
 	// 未知 gpt-6 变体按 astra 兜底，避免掉进 $1/$2 的默认价严重低估。
