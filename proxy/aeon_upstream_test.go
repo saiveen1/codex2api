@@ -553,6 +553,38 @@ func TestAeonHandlerUsesExistingCodexAccount(t *testing.T) {
 		router.ServeHTTP(rec, req)
 		return rec
 	}
+	if enabled, err := db.ASBEnabled(t.Context()); err != nil || !enabled {
+		t.Fatalf("ASB must default to enabled, got %v (%v)", enabled, err)
+	}
+	if err := db.SetASBEnabled(t.Context(), false); err != nil {
+		t.Fatal(err)
+	}
+	// A separate key on the same gateway must still use ordinary Codex.
+	const ordinaryKey = "sk-test-non-asb"
+	if _, err := db.InsertAPIKeyWithOptions(t.Context(), database.APIKeyInput{
+		Key: ordinaryKey, Name: "Codex", Limits: database.APIKeyLimits{UpstreamChannel: database.UpstreamChannelCodex},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ordinaryReq := httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+	ordinaryReq.Header.Set("Authorization", "Bearer "+ordinaryKey)
+	ordinary := httptest.NewRecorder()
+	router.ServeHTTP(ordinary, ordinaryReq)
+	if ordinary.Code != http.StatusOK {
+		t.Fatalf("ordinary Codex key blocked: %d %s", ordinary.Code, ordinary.Body)
+	}
+	for _, route := range [][2]string{
+		{"GET", "/v1/models"}, {"POST", "/responses"}, {"POST", "/v1/chat/completions"},
+		{"POST", "/v1/messages"}, {"POST", "/v1/files"}, {"DELETE", "/files/example"},
+	} {
+		rec := request(route[0], route[1], "{}")
+		if rec.Code != http.StatusServiceUnavailable || gjson.GetBytes(rec.Body.Bytes(), "error.code").String() != "asb_disabled" || atomic.LoadInt32(addCalls) != 0 {
+			t.Fatalf("disabled ASB %v: %d %s", route, rec.Code, rec.Body)
+		}
+	}
+	if err := db.SetASBEnabled(t.Context(), true); err != nil {
+		t.Fatal(err)
+	}
 	models := request(http.MethodGet, "/v1/models", "")
 	if models.Code != http.StatusOK || gjson.Get(models.Body.String(), "data.0.id").String() != "gpt-6.2-sol" {
 		t.Fatalf("ASB model list: %d %s", models.Code, models.Body)

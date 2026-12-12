@@ -5576,6 +5576,7 @@
     }
   },
   "settings": {
+    "asb": { "title": "ASB master switch", "description": "Turning this off blocks new ASB requests, preserves existing configuration, and does not affect normal Codex requests.", "enabled": "Enable ASB", "working": "Loading or saving…", "loadError": "Could not load ASB settings. Changes are disabled.", "saveError": "Save result unknown. Reload before making changes.", "retry": "Reload" },
     "codexModelSync": {
       "title": "Automatic account model sync",
       "description": "On import or refresh, save the account’s own upstream model list as its allowlist. Manual lists take priority. Failed or empty responses preserve the previous list.",

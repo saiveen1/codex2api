@@ -5544,6 +5544,7 @@
     }
   },
   "settings": {
+    "asb": { "title": "ASB 总开关", "description": "关闭后阻止新的 ASB 请求，保留现有配置，不影响普通 Codex 请求。", "enabled": "启用 ASB", "working": "正在读取或保存…", "loadError": "读取 ASB 设置失败，无法更改。", "saveError": "保存结果未知，请重新读取后再操作。", "retry": "重新读取" },
     "codexModelSync": {
       "title": "自动同步账号模型",
       "description": "导入或刷新时，将账号自身的上游模型清单保存为白名单。手工白名单优先，获取失败或清单为空时保留原名单。",

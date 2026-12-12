@@ -27,9 +27,36 @@ func isAeonRequest(c *gin.Context) bool {
 	return requestUpstreamChannel(c) == database.UpstreamChannelAeon
 }
 
-func rejectAeonEndpoint(c *gin.Context) bool {
+// Direct relay calls and asynchronous standby creation do not carry a Handler.
+// The service binds its shared settings database once, before starting any workers.
+var asbRuntimeDB atomic.Pointer[database.DB]
+
+func BindASBSettingsDB(db *database.DB) { asbRuntimeDB.Store(db) }
+
+func asbAdmissionError(ctx context.Context, db *database.DB) *AeonRPCError {
+	if db == nil { // Standalone executor without a settings store.
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	enabled, err := db.ASBEnabled(ctx)
+	if err != nil {
+		return &AeonRPCError{HTTPStatus: http.StatusServiceUnavailable, Method: "/Settings_Unavailable", Message: "Cannot read the ASB channel setting"}
+	}
+	if !enabled {
+		return &AeonRPCError{HTTPStatus: http.StatusServiceUnavailable, Method: "/Disabled", Message: "Codex ASB is disabled by the administrator"}
+	}
+	return nil
+}
+
+func (h *Handler) rejectAeonEndpoint(c *gin.Context) bool {
 	if !isAeonRequest(c) {
 		return false
+	}
+	if err := asbAdmissionError(c.Request.Context(), h.db); err != nil {
+		writeOpenAICodedError(c, err.HTTPStatus, "asb_"+strings.ToLower(strings.TrimPrefix(err.Method, "/")), err.Message)
+		c.Abort()
+		return true
 	}
 	switch c.Request.Method + " " + c.FullPath() {
 	case "POST /v1/responses", "POST /responses", "POST /v1/chat/completions", "POST /chat/completions", "POST /v1/messages", "POST /messages",

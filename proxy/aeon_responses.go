@@ -322,6 +322,9 @@ const aeonRequestedTierHeader = "X-Aeon-Requested-Service-Tier"
 const aeonActualTierHeader = "X-Aeon-Actual-Service-Tier"
 
 func executeAeonResponsesRequestForTier(ctx context.Context, account *auth.Account, requestBody []byte, proxyOverride, requestedTier string, onText func()) (resp *http.Response, err error) {
+	if denied := asbAdmissionError(ctx, asbRuntimeDB.Load()); denied != nil {
+		return aeonErrorResponse(denied)
+	}
 	defer func() {
 		if resp != nil && requestedTier != "" {
 			resp.Header.Set(aeonRequestedTierHeader, requestedTier)

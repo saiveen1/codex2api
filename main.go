@@ -77,6 +77,7 @@ func main() {
 		log.Fatalf("数据库初始化失败: %v", err)
 	}
 	defer db.Close()
+	proxy.BindASBSettingsDB(db)
 	if migrateOnlyEnabled() {
 		log.Println("数据库迁移完成，CODEX_MIGRATE_ONLY 已启用，进程退出")
 		return

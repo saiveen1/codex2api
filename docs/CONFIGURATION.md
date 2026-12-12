@@ -448,6 +448,8 @@ Claude / Grok / Antigravity 等中继型账号不经 Resin，始终按第 2、3 
 
 ### 创建 Codex ASB 专用 Key（实验）
 
+**全局停用：**管理员可在「系统设置 → Codex → 额度与探测 → ASB 总开关」关闭 Codex ASB，无需重启。关闭后，ASB Key 的新请求（包括工具续接、模型列表和附件操作）返回 `503 asb_disabled`，不回退到普通 Codex；新后台预热也会跳过。已开始的操作不强制中断。开关默认开启，状态保存在数据库中；恢复时无需重新配置账号或 Key，已过期的续接记录不会因此恢复。普通 Codex 和其他渠道不受影响。
+
 在 **账号管理 → Codex OAuth 账号详情 → 调度与配置 → Codex ASB** 打开开关，再在 **API 密钥 → 新建或编辑 → 上游渠道** 选 **Codex ASB**。普通 OAuth 账号默认不加入 ASB 池；开启后仍可走普通 Codex。ASB Key 自动从已开启且符合分组、额度和调度条件的账号中选择。日常使用无需开启外部调度、传账号 ID、重导凭据或填写另外的地址。
 
 Codex / Responses 客户端使用 `POST /v1/responses`；Chat Completions 和 Anthropic Messages 客户端分别使用 `POST /v1/chat/completions` 和 `POST /v1/messages`。均使用同一 ASB 账号池，支持 JSON 或 SSE，Chat 入口仍受 Key 的 Chat Completions 策略限制。模型目录为 `GET /v1/models`。支持文本、图文混排、客户端工具往返，以及 UTF-8 文本/代码附件。用量页和仪表盘可筛选 **Codex ASB**。失败不会静默重发到普通 Codex。

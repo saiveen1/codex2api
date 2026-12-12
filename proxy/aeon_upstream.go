@@ -453,6 +453,9 @@ func (p *aeonSessionPool) replenishAsync(client *http.Client, cfg auth.AeonAccou
 		}()
 		ctx, cancel := context.WithTimeout(context.Background(), time.Duration(auth.AeonRPCTimeoutMS)*time.Millisecond)
 		defer cancel()
+		if asbAdmissionError(ctx, asbRuntimeDB.Load()) != nil {
+			return
+		}
 		thread, err := aeonPrewarm(ctx, client, cfg, model, tier, dynamicTools)
 		if err != nil {
 			return

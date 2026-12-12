@@ -1071,6 +1071,69 @@ function KiroSettingsCard() {
   )
 }
 
+function ASBSettingsCard() {
+  const { t } = useTranslation()
+  const [enabled, setEnabled] = useState<boolean | null>(null)
+  const [busy, setBusy] = useState(true)
+  const [error, setError] = useState<'load' | 'save' | null>(null)
+  const inFlight = useRef(false)
+  const mounted = useRef(false)
+
+  const load = useCallback(async () => {
+    if (inFlight.current) return
+    inFlight.current = true
+    setBusy(true)
+    setError(null)
+    try {
+      const result = await api.getASBSettings()
+      if (typeof result?.enabled !== 'boolean') throw new Error('Invalid ASB settings')
+      if (mounted.current) setEnabled(result.enabled)
+    } catch {
+      if (mounted.current) { setEnabled(null); setError('load') }
+    } finally {
+      inFlight.current = false
+      if (mounted.current) setBusy(false)
+    }
+  }, [])
+
+  useEffect(() => {
+    mounted.current = true
+    void load()
+    return () => { mounted.current = false }
+  }, [load])
+
+  const save = async (value: boolean) => {
+    if (inFlight.current || enabled === null) return
+    inFlight.current = true
+    setBusy(true)
+    setError(null)
+    try {
+      const result = await api.updateASBSettings(value)
+      if (typeof result?.enabled !== 'boolean') throw new Error('Invalid ASB settings')
+      if (mounted.current) setEnabled(result.enabled)
+    } catch {
+      // A failed response does not prove the server rejected the change.
+      if (mounted.current) { setEnabled(null); setError('save') }
+    } finally {
+      inFlight.current = false
+      if (mounted.current) setBusy(false)
+    }
+  }
+
+  return (
+    <SettingsCard title={t('settings.asb.title')} description={t('settings.asb.description')} icon={<SlidersHorizontal className="size-4" />}>
+      <SettingField label={t('settings.asb.enabled')} layout="row">
+        <Switch aria-label={t('settings.asb.enabled')} checked={enabled ?? false} disabled={busy || enabled === null} onCheckedChange={(value) => void save(value)} />
+      </SettingField>
+      {busy && <p className="mt-3 text-xs text-muted-foreground" role="status">{t('settings.asb.working')}</p>}
+      {error && <div className="mt-3 flex items-center gap-3" role="alert">
+        <span className="text-xs text-destructive">{t(error === 'load' ? 'settings.asb.loadError' : 'settings.asb.saveError')}</span>
+        <Button type="button" variant="outline" size="sm" onClick={() => void load()}>{t('settings.asb.retry')}</Button>
+      </div>}
+    </SettingsCard>
+  )
+}
+
 // Antigravity 模型重定向:下游请求不带思考强度后缀的逻辑模型(gemini-3.8-flash)时,
 // 自动落到配置的固定档位(gemini-3.8-flash-high)。候选档位由后端按模型目录给出。
 function AntigravityModelRedirectCard() {
@@ -4475,6 +4538,7 @@ export default function Settings() {
   }, [activeTab, highlightSection, showInitialSkeleton, tabParam])
 
   const quickSearchEntries = useMemo<ReadonlyArray<SettingsQuickJumpEntry<SettingsTabKey>>>(() => [
+    { tab: 'codex', tabLabel: t('settings.nav.codex'), sectionId: 'settings-codex-quota', title: t('settings.asb.title'), keywords: 'ASB' },
     { tab: 'codex', tabLabel: t('settings.nav.codex'), sectionId: 'settings-codex-quota', title: t('settings.probeScheduling'), keywords: 'codex quota probe lazy 惰性 巡检 暂停 探针 测活 连通性 额度' },
     { tab: 'codex', tabLabel: t('settings.nav.codex'), sectionId: 'settings-codex-quota', title: t('settings.importUsageProbe'), keywords: 'import usage probe 导入 用量 探测' },
     { tab: 'codex', tabLabel: t('settings.nav.codex'), sectionId: 'settings-codex-quota', title: t('settings.importTrainingOptOut'), keywords: 'import training opt-out consent 导入 训练 退出' },
@@ -4774,6 +4838,7 @@ export default function Settings() {
           {activeTab === 'codex' ? (
             <>
               <SettingsSection id="settings-codex-quota" title={t('settings.nav.codexQuota')} description={t('settings.nav.codexQuotaDesc')} icon={<Gauge className="size-4" />}>
+                <ASBSettingsCard />
                 <SettingsCard title={t('settings.probeScheduling')} icon={<RefreshCw className="size-4" />}>
                   <div className="space-y-4">
                     <div className="grid grid-cols-1 gap-x-4 gap-y-4 sm:grid-cols-2 xl:grid-cols-4">

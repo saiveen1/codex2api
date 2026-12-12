@@ -3665,7 +3665,7 @@ func (h *Handler) authMiddlewareWithQuotaRead(allowQuotaRead bool) gin.HandlerFu
 		c.Set(contextAPIKeyName, strings.TrimSpace(apiKeyRow.Name))
 		c.Set(contextAPIKeyMasked, security.MaskAPIKey(apiKeyRow.Key))
 		c.Set(contextAPIKeyRow, apiKeyRow)
-		if rejectChatGPTWebEndpoint(c) || rejectAeonEndpoint(c) {
+		if rejectChatGPTWebEndpoint(c) || h.rejectAeonEndpoint(c) {
 			return
 		}
 		if rejectExternalSchedulerIngress(c, apiKeyRow) {

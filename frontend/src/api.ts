@@ -1347,6 +1347,9 @@ export const api = {
       method: 'PUT',
       body: JSON.stringify(patch),
     }),
+  getASBSettings: () => request<{ enabled: boolean }>('/asb/settings'),
+  updateASBSettings: (enabled: boolean) =>
+    request<{ enabled: boolean }>('/asb/settings', { method: 'PUT', body: JSON.stringify({ enabled }) }),
   getInviteGuideSettings: () => request<{ enabled: boolean }>('/settings/invite-guide'),
   updateInviteGuideSettings: (enabled: boolean) =>
     request<{ enabled: boolean }>('/settings/invite-guide', {
