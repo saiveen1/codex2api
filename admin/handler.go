@@ -1366,6 +1366,9 @@ func (h *Handler) RegisterRoutes(r *gin.Engine) {
 	api.GET("/modeltrace/bank", h.GetModelTraceBank)
 	api.POST("/modeltrace/bank/update", h.UpdateModelTraceBank)
 	api.DELETE("/modeltrace/bank", h.ResetModelTraceBank)
+	api.GET("/ip-geo", h.GetIPGeoDatabase)
+	api.POST("/ip-geo/update", h.UpdateIPGeoDatabase)
+	api.DELETE("/ip-geo", h.DeleteIPGeoDatabase)
 	api.GET("/accounts/:id/quality-test/options", h.QualityTestOptions)
 	api.POST("/accounts/:id/quality-test", h.CreateQualityTestJob)
 	h.registerIntelligenceCheckRoutes(api)
@@ -9133,6 +9136,7 @@ func (h *Handler) GetUsageLogs(c *gin.Context) {
 				writeInternalError(c, err)
 				return
 			}
+			h.enrichUsageLogLocations(ctx, result.Logs)
 			c.JSON(http.StatusOK, result)
 			return
 		}
@@ -9165,6 +9169,7 @@ func (h *Handler) GetUsageLogs(c *gin.Context) {
 	if logs == nil {
 		logs = []*database.UsageLog{}
 	}
+	h.enrichUsageLogLocations(ctx, logs)
 	c.JSON(http.StatusOK, usageLogsResponse{Logs: logs})
 }
 

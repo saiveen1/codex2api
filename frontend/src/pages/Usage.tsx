@@ -174,11 +174,17 @@ function InternalRequestBadge({ log }: { log: UsageLog }) {
 function UsageClientIP({ log, mobile = false }: { log: UsageLog; mobile?: boolean }) {
   const { t } = useTranslation()
   const label = formatUsageClientIP(log, t('usage.localCall'))
-  if (!mobile) return <span className={label === '-' ? 'text-muted-foreground/45' : 'text-muted-foreground'} title={label}>{label === '-' ? '—' : label}</span>
   return (
-    <div className="truncate font-mono" title={label}>
-      <span className="font-sans font-semibold text-foreground/80">{t('usage.tableClientIP')}: </span>
-      {label}
+    <div title={label}>
+      {mobile ? (
+        <div className="truncate font-mono">
+          <span className="font-sans font-semibold text-foreground/80">{t('usage.tableClientIP')}: </span>
+          {label}
+        </div>
+      ) : (
+        <span className={label === '-' ? 'text-muted-foreground/45' : 'text-muted-foreground'}>{label === '-' ? '—' : label}</span>
+      )}
+      {log.client_ip_location && <div className="mt-0.5 font-sans text-[11px] text-muted-foreground/80">{log.client_ip_location}</div>}
     </div>
   )
 }

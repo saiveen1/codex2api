@@ -10,6 +10,7 @@ import CodexPresetSystemSelect from '../components/CodexPresetSystemSelect'
 import { bindCodexPreset, readCodexPreset } from '../lib/codexPresetSystem'
 import CodexPlanModelAllowlists from '../components/CodexPlanModelAllowlists'
 import BackgroundQuietHoursEditor from '../components/BackgroundQuietHoursEditor'
+import IPGeoDatabasePanel from '../components/IPGeoDatabasePanel'
 import SettingsQuickSearch, { type SettingsQuickJumpEntry } from '../components/SettingsQuickSearch'
 import StateShell from '../components/StateShell'
 import { useDataLoader } from '../hooks/useDataLoader'
@@ -7578,6 +7579,10 @@ export default function Settings() {
                     </Button>
                   </div>
                 ) : null}
+              </SettingsCard>
+
+              <SettingsCard title={t('settings.ipGeo.title')} description={t('settings.ipGeo.desc')} icon={<Globe className="size-4" />}>
+                <IPGeoDatabasePanel />
               </SettingsCard>
 
               <SettingsCard title={t('settings.autoCleanup')} icon={<Trash2 className="size-4" />} tone="danger" channels={ALL_UPSTREAM_CHANNELS}>

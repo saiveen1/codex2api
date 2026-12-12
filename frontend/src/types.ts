@@ -3922,6 +3922,7 @@ export interface UsageLog {
   // 上游渠道(codex/grok),写入时固化;历史行回填,可能为空
   channel?: string
   client_ip: string
+  client_ip_location?: string
   client_user_agent: string
   upstream_user_agent: string
   upstream_ua_state?: 'observed' | 'explicit_empty' | 'not_observed' | null

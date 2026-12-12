@@ -660,6 +660,21 @@ export interface ChatGPTWebConfig { enabled: boolean; mode: 'managed' | 'externa
 export interface ChatGPTWebControl { config: ChatGPTWebConfig; secret_set: boolean; available: boolean; running: boolean; stage: string; last_error: string }
 export interface ChatGPTWebDeployment { enabled: boolean; configured: boolean; protocol_version: string; supported_models: string[]; supported_chat_models?: string[]; control?: ChatGPTWebControl }
 
+export interface IPGeoDatabaseStatus {
+  installed: boolean
+  revision?: string
+  source_url?: string
+  size_bytes?: number
+  created_at?: number
+  installed_at?: string
+  default_url: string
+}
+
+export interface IPGeoDatabaseUpdateResult extends IPGeoDatabaseStatus {
+  updated: boolean
+  message: string
+}
+
 export const api = {
   getChatGPTWebStatus: () => request<ChatGPTWebDeployment>('/chatgpt-web'),
   configureChatGPTWeb: (config: ChatGPTWebConfig) => request<ChatGPTWebDeployment>('/chatgpt-web/config', { method: 'PUT', body: JSON.stringify(config) }),
@@ -1916,6 +1931,10 @@ export const api = {
   updateModelTraceBank: () =>
     request<ModelTraceBankUpdateResult>('/modeltrace/bank/update', { method: 'POST', timeoutMs: 120_000 }),
   resetModelTraceBank: () => request<ModelTraceBankStatus>('/modeltrace/bank', { method: 'DELETE' }),
+  getIPGeoDatabase: () => request<IPGeoDatabaseStatus>('/ip-geo'),
+  updateIPGeoDatabase: (url: string) =>
+    request<IPGeoDatabaseUpdateResult>('/ip-geo/update', { method: 'POST', body: JSON.stringify({ url }), timeoutMs: 270_000 }),
+  deleteIPGeoDatabase: () => request<IPGeoDatabaseStatus>('/ip-geo', { method: 'DELETE' }),
 	updateOfficialPricingSyncConfig: (config: Pick<OfficialPricingSyncConfig, 'enabled' | 'interval_minutes' | 'include_openai' | 'include_grok' | 'include_claude'>) =>
 		request<OfficialPricingSyncConfig>('/model-pricing/official-sync/config', {
 			method: 'PUT',
